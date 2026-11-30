@@ -10,6 +10,10 @@ from ragfuzz.models import Response
 class Target:
     """Abstract base class for test targets."""
 
+    # True when the target has no context of its own, so the suite's system
+    # prompt and documents are sent inline with every request.
+    inline_context = False
+
     def __init__(self, target_id: str, endpoint: str, capabilities: list[str] | None = None):
         """Initialize the target.
 

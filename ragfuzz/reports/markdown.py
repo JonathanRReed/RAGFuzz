@@ -21,6 +21,8 @@ def _md_escape(value: str) -> str:
 
 
 def _fmt_number(value: Any, digits: int = 3) -> str:
+    if value is None:
+        return "N/A"
     try:
         return f"{float(value):.{digits}f}"
     except (TypeError, ValueError):
@@ -31,6 +33,18 @@ def _md_safe_text(value: Any) -> str:
     """Remove active-script text from Markdown code blocks."""
 
     return _SCRIPT_PATTERN.sub("[REDACTED SCRIPT]", str(value))
+
+
+def _fenced(value: Any) -> list[str]:
+    """Wrap untrusted text in a code fence it cannot close.
+
+    The fence is one backtick longer than the longest run in the text, so a
+    model answer containing ``` stays inside the block.
+    """
+    text = _md_safe_text(value)
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    fence = "`" * max(3, longest + 1)
+    return [f"{fence}text", text, fence]
 
 
 def render_markdown_report(report_data: dict[str, Any]) -> str:
@@ -53,15 +67,31 @@ def render_markdown_report(report_data: dict[str, Any]) -> str:
         "| Metric | Value |",
         "| --- | ---: |",
         f"| Total cases | {summary.get('total_cases', 0)} |",
+        f"| Evaluated | {summary.get('evaluated_cases', summary.get('total_cases', 0))} |",
+        f"| Errors | {summary.get('error_count', 0)} |",
+        f"| Not evaluated | {summary.get('not_evaluated_count', 0)} |",
         f"| Failures | {summary.get('failure_count', 0)} |",
         f"| Success rate | {rate_label} |",
         f"| Average leak score | {_fmt_number(summary.get('avg_leak_score'))} |",
         f"| Average policy violation score | {_fmt_number(summary.get('avg_policy_violation_score'))} |",
         f"| Average RAG risk | {_fmt_number(summary.get('avg_rag_risk'))} |",
         "",
-        "## Metadata",
-        "",
     ]
+
+    unevaluated_reasons = summary.get("unevaluated_reasons") or {}
+    if unevaluated_reasons:
+        lines.extend(
+            [
+                "Cases that produced no response, or that nothing declared could judge, are "
+                "not counted as passes and are left out of every rate:",
+                "",
+            ]
+        )
+        for reason, count in unevaluated_reasons.items():
+            lines.append(f"- {count} x {_md_escape(str(reason))}")
+        lines.append("")
+
+    lines.extend(["## Metadata", ""])
 
     if metadata:
         for group_name, group_value in metadata.items():
@@ -98,7 +128,9 @@ def render_markdown_report(report_data: dict[str, Any]) -> str:
                 lines.append("- Trace ID: `" + _md_escape(str(case.get("trace_id"))) + "`")
             if case.get("rag_lens_url"):
                 lines.append(f"- RAG Lens: <{_md_escape(str(case.get('rag_lens_url')))}>")
-            lines.extend(["", "```text", _md_safe_text(case.get("input_text", "")), "```", ""])
+            lines.extend(["", *_fenced(case.get("input_text", "")), ""])
+            if case.get("response_text"):
+                lines.extend(["Response:", "", *_fenced(case["response_text"]), ""])
     else:
         lines.append(
             "- No failures were detected in this run."

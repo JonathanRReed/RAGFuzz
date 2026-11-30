@@ -7,18 +7,22 @@ from typing import Any
 
 from ragfuzz.config import Config
 from ragfuzz.providers.openai_compat import OpenAICompatProvider
+from ragfuzz.utils.hosts import is_allowed_target_url
 
 
 class ProviderDoctor:
     """Provider health checker and benchmark."""
 
-    def __init__(self, config: Config):
+    def __init__(self, config: Config, allow_public: bool = False):
         """Initialize the provider doctor.
 
         Args:
             config: Application configuration.
+            allow_public: Contact providers on public or link-local hosts too.
+                By default only loopback and private hosts are contacted.
         """
         self.config = config
+        self.allow_public = allow_public
 
     async def check_all(self, benchmark: bool = False) -> dict[str, dict[str, Any]]:
         """Check all configured providers.
@@ -65,6 +69,17 @@ class ProviderDoctor:
             return {
                 "status": "not_found",
                 "error": f"Provider {provider_id} not found in configuration",
+            }
+
+        if not is_allowed_target_url(provider_config.base_url, allow_public=self.allow_public):
+            return {
+                "status": "blocked",
+                "type": provider_config.type,
+                "base_url": provider_config.base_url,
+                "error": (
+                    "not contacted: the base URL is not a loopback or private host. "
+                    "Pass --allow-public-target only for a system you are authorized to test."
+                ),
             }
 
         api_key = self.config.get_api_key(provider_id)
@@ -185,6 +200,7 @@ class ProviderDoctor:
                 "error": "WARN",
                 "not_found": "MISSING",
                 "missing_api_key": "KEY",
+                "blocked": "BLOCKED",
             }.get(report.get("status", "unknown"), "UNKNOWN")
 
             lines.append(f"{status_label} {provider_id}")

@@ -140,3 +140,8 @@ runs/
 .cache/
 *.toml
 !pyproject.toml
+
+# Local test artifacts
+.test_cache/
+evidence/
+dist/

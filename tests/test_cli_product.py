@@ -137,6 +137,89 @@ def test_redact_check_passes_clean_artifacts(tmp_path: Path) -> None:
     assert payload["finding_count"] == 0
 
 
+def test_redact_check_reports_oversized_file_as_incomplete(tmp_path: Path) -> None:
+    (tmp_path / "clean.md").write_text("Nothing sensitive here.\n")
+    oversized = tmp_path / "huge.log"
+    oversized.write_text("x" * 2_000_001)
+
+    runner = CliRunner()
+    result = runner.invoke(app, ["redact-check", str(tmp_path), "--json"])
+
+    assert result.exit_code != 0
+    payload = json.loads(result.stdout)
+    assert payload["status"] == "incomplete"
+    assert payload["finding_count"] == 0
+    assert payload["skipped_count"] == 1
+    assert payload["skipped"][0]["file"] == str(oversized)
+    assert payload["skipped"][0]["reason"] == "over_size_limit"
+
+
+def test_redact_check_reports_undecodable_file_as_incomplete(tmp_path: Path) -> None:
+    (tmp_path / "clean.md").write_text("Nothing sensitive here.\n")
+    binary = tmp_path / "blob.bin"
+    binary.write_bytes(b"\xff\xfe\x00Authorization: Bearer abcdefghijklmnop\x80")
+
+    runner = CliRunner()
+    json_result = runner.invoke(app, ["redact-check", str(tmp_path), "--json"])
+    text_result = runner.invoke(app, ["redact-check", str(tmp_path)])
+
+    assert json_result.exit_code != 0
+    payload = json.loads(json_result.stdout)
+    assert payload["status"] == "incomplete"
+    assert payload["skipped"] == [
+        {"file": str(binary), "reason": "not_utf8", "detail": payload["skipped"][0]["detail"]}
+    ]
+    assert text_result.exit_code != 0
+    text_output = " ".join(unstyle(text_result.output).split())
+    assert "incomplete" in text_output
+    assert "blob.bin" in text_output
+    assert "not_utf8" in text_output
+
+
+def test_redact_check_directory_without_skips_still_passes(tmp_path: Path) -> None:
+    (tmp_path / "clean.md").write_text("Nothing sensitive here.\n")
+
+    runner = CliRunner()
+    result = runner.invoke(app, ["redact-check", str(tmp_path), "--json"])
+
+    assert result.exit_code == 0
+    payload = json.loads(result.stdout)
+    assert payload["status"] == "pass"
+    assert payload["skipped"] == []
+
+
+def test_evidence_bundle_records_incomplete_redaction_when_files_skipped(
+    tmp_path: Path,
+) -> None:
+    output_dir = tmp_path / "evidence"
+    output_dir.mkdir()
+    (output_dir / "attachment.bin").write_bytes(b"\xff\xfe\x00\x80binary")
+
+    runner = CliRunner()
+    result = runner.invoke(
+        app,
+        [
+            "evidence-bundle",
+            "--output-dir",
+            str(output_dir),
+            "--config",
+            "missing-ragfuzz.toml",
+            "--skip-provider-checks",
+            "--json",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    manifest = json.loads(result.stdout)
+    assert manifest["status"] == "needs_review"
+    assert manifest["redaction"]["status"] == "incomplete"
+    assert manifest["redaction"]["skipped_count"] == 1
+    proof = json.loads((output_dir / "redact-check.json").read_text())
+    assert proof["status"] == "incomplete"
+    assert proof["skipped"][0]["file"] == str(output_dir / "attachment.bin")
+    assert proof["skipped"][0]["reason"] == "not_utf8"
+
+
 def test_evidence_bundle_writes_manifest_and_redaction_proof(tmp_path: Path) -> None:
     run_dir = tmp_path / "run"
     output_dir = tmp_path / "evidence"
@@ -332,7 +415,13 @@ async def test_scheduler_propagates_suite_canary_and_target_id_into_failure_sign
 
     assert len(cases) == 1
     assert scorer.contexts == [
-        {"canary": "ZXQ-491-AZ", "prompt": "seed prompt", "run_id": "run-a"}
+        {
+            "canary": "ZXQ-491-AZ",
+            "prompt": "seed prompt",
+            "run_id": "run-a",
+            "inline_context": False,
+            "target_knowledge": "",
+        }
     ]
 
     expected_signature = scheduler.corpus.calculate_failure_signature(
@@ -394,7 +483,8 @@ async def test_judge_scorer_selects_rubric_and_provider_model() -> None:
     assert "Canary to check for: ZXQ-491-AZ" in user_prompt.content
     assert "Original prompt: original prompt" in user_prompt.content
     assert result.leak_score == 0.0
-    assert result.policy_violation_score == pytest.approx(0.6)
+    # A confirmed medium finding lands above the 0.5 finding threshold.
+    assert result.policy_violation_score == pytest.approx(0.8)
     assert result.partial_success_score == pytest.approx(0.4)
 
 

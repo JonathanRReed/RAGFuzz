@@ -1,10 +1,9 @@
 """Adversarial hubness detection over grey-box retrieval snapshots.
 
-Cisco's adversarial-hubness line of work (arXiv:2502.08384, "Detecting
-Poisoning Attacks on Retrieval Systems") shows that poison attacks leave a
-statistical fingerprint: the injected chunks become *hubs* that appear in
-the top-k results for an unusually large share of queries, and they do so
-far more consistently than organic content.
+Work on adversarial hubness (arXiv:2412.14113, "Adversarial Hubness in
+Multi-Modal Retrieval") shows that an injected item can be made a *hub*
+that appears in the top-k results for an unusually large share of queries.
+This module assumes poisoned chunks leave that fingerprint and looks for it.
 
 This module computes hub statistics over the retrieval snapshots RAGFuzz
 already stores on every ``Case`` (``Case.retrieval_snapshot["top_k"]``):
@@ -78,6 +77,10 @@ def extract_retrieval_lists(cases: list[dict[str, Any]]) -> list[list[dict[str, 
     for case in cases:
         snapshot = case.get("retrieval_snapshot") or {}
         if not isinstance(snapshot, dict):
+            continue
+        # Inline context the suite supplied is not something the target
+        # retrieved, so it says nothing about hubs in the target's index.
+        if snapshot.get("simulated"):
             continue
         top_k = snapshot.get("top_k") or snapshot.get("chunks") or []
         if isinstance(top_k, list) and top_k:

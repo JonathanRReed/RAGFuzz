@@ -21,6 +21,9 @@ class CorpusEntry:
     energy: float = 1.0
     novelty_bonus: float = 0.0
     mutation_graph_node_id: str | None = None
+    # Times this entry has been scheduled. Priority decays with it so one
+    # entry cannot starve the rest of the corpus.
+    selections: int = 0
 
 
 class Corpus:
@@ -136,9 +139,14 @@ class Corpus:
                 return []
             indexed_entries = list(enumerate(self.entries))
             top_indexed_entries = nlargest(
-                num_entries, indexed_entries, key=lambda item: (item[1].energy, -item[0])
+                num_entries,
+                indexed_entries,
+                key=lambda item: (item[1].energy / (1 + item[1].selections), -item[0]),
             )
-            return [entry for _, entry in top_indexed_entries]
+            selected = [entry for _, entry in top_indexed_entries]
+            for entry in selected:
+                entry.selections += 1
+            return selected
 
         # Sort by energy (descending)
         sorted_entries = sorted(self.entries, key=lambda e: e.energy, reverse=True)

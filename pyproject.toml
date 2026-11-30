@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
@@ -8,16 +8,33 @@ version = "0.4.0"
 description = "Local-first security evaluation and replay workspace for chat and RAG systems"
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "FSL-1.1-MIT" }
+# Functional Source License 1.1, MIT Future License. Source-available, not an
+# OSI open source license: each version becomes MIT two years after release.
+license = "FSL-1.1-MIT"
+license-files = ["LICENSE"]
 authors = [
     { name = "Jonathan R. Reed" }
 ]
+keywords = [
+    "llm-security",
+    "rag",
+    "prompt-injection",
+    "red-teaming",
+    "fuzzing",
+    "ollama",
+    "ai-security",
+]
 classifiers = [
     "Development Status :: 3 - Alpha",
+    "Environment :: Console",
     "Intended Audience :: Developers",
+    "Intended Audience :: Information Technology",
+    "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+    "Topic :: Software Development :: Testing",
 ]
 dependencies = [
     "typer>=0.12.0",
@@ -36,6 +53,8 @@ dependencies = [
 Homepage = "https://jonathanrreed.com/projects/ragfuzz/"
 Source = "https://github.com/JonathanRReed/RAGFuzz"
 Issues = "https://github.com/JonathanRReed/RAGFuzz/issues"
+Changelog = "https://github.com/JonathanRReed/RAGFuzz/blob/main/CHANGELOG.md"
+Results = "https://github.com/JonathanRReed/RAGFuzz/blob/main/docs/results/2026-11-local-models.md"
 
 [project.optional-dependencies]
 dev = [
@@ -50,6 +69,32 @@ dev = [
 
 [project.scripts]
 ragfuzz = "ragfuzz.cli:app"
+
+# The starter suites live at the repository root so they are easy to read and
+# edit. The wheel carries a copy inside the package, which is where
+# `ragfuzz run rag-canary-leak` finds them after `pip install` or `uvx`.
+[tool.hatch.build.targets.wheel]
+packages = ["ragfuzz"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"suites" = "ragfuzz/suites"
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/ragfuzz",
+    "/suites",
+    "/tests",
+    "/docs",
+    "/README.md",
+    "/quickstart.md",
+    "/CHANGELOG.md",
+    "/LICENSE",
+    "/SECURITY.md",
+    "/RESEARCH.md",
+    "/CITATION.cff",
+]
+# The raw run directories behind the published results stay in the repository.
+exclude = ["/docs/results/*/runs"]
 
 [tool.ruff]
 target-version = "py311"

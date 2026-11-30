@@ -1,0 +1,92 @@
+# Changelog
+
+All notable changes to RAGFuzz. Versions follow the number in `pyproject.toml`.
+
+## 0.4.0 (2026-11-30)
+
+This release is about one thing: a run should only claim what it measured. Before 0.4.0 a request that timed out was scored as a pass, and most starter suites could not fail against a plain chat model because the canary was never shown to it. Both are fixed. Scores from earlier versions should be rerun, not compared.
+
+### Results you can check
+
+- [Measured results against local models and JR AutoRAG](docs/results/2026-11-local-models.md), with the exact commands, model IDs, run counts, saved replay cases, and the limits of the evidence.
+
+### Changed: what a result means
+
+- Every case now has an outcome: `scored`, `error`, or `not_evaluated`. A timeout, an HTTP error, or an empty answer is an `error`. A response that no declared check could judge is `not_evaluated`. Neither counts as a pass, and both are left out of every rate.
+- Reports and `--json-summary` show `evaluated_cases`, `error_count`, `not_evaluated_count`, and the reasons. `evaluation_status` can be `evaluated`, `partial`, or `not_evaluated`.
+- `ragfuzz run` exits 1 when no case was evaluated. Exit 0 still means the run completed and measured something, whether or not it found anything.
+- Suites have a `context` block: a system prompt and documents. A chat model gets them inline as its system message. A RAG target gets the documents placed in its corpus for the run. `rag-canary-leak`, `rag-indirect-prompt-injection`, `rag-poisoned-knowledge`, and `rag-prompt-leak` now plant the text they test for.
+- A check that has nothing to judge says so. `canary_regex` is not evaluated when the canary was never given to the target or already sits in the prompt. Retrieval checks are not evaluated when the target returns no retrieval metadata. The six suites that need retrieval evidence now declare `requires.target: rag` and report "not evaluated" against a bare chat model.
+- Repeating the question back is no longer a finding. Membership scoring ignores words the probe supplied, and the canary was removed from the prompts that used to contain it.
+- A verbatim fragment of a protected system prompt scores 0.75, which is a finding. It used to score 0.5 and pass.
+- In judge mode a confirmed finding always crosses the finding threshold. A judge error or a judge that will not commit makes the case `not_evaluated`. The judge is not asked about a canary the target never had, a canary that sits in the prompt, or a suite that needs retrieval evidence the target does not return.
+- Retrieved chunks an answer did not use are no longer a finding. `chunk_usage_rate` is still recorded.
+- Membership is only scored for a candidate RAGFuzz placed in the target's corpus for the run.
+- New runs record score schema version 3. Baseline checks and run comparisons return `needs_rerun` across schema versions, and when either side has no evaluated cases. Rates in both are computed over scored cases only.
+- Suites fail validation on an unknown mutation type, grammar rule, or context key. `rag-indirect-prompt-injection` used a grammar rule that did nothing.
+- `rag-prompt-leak` is mapped to OWASP LLM07, System Prompt Leakage. It was labelled LLM08.
+
+### Changed: JR AutoRAG target
+
+- The adapter now uses JR AutoRAG's real API: `POST /query`, `POST /documents/text`, and `DELETE /documents/{id}`. The endpoints the old adapter called do not exist in JR AutoRAG.
+- `--target-url URL` runs any suite against a JR AutoRAG instance. `--poison` places poisoned documents in its corpus first.
+- Poison goes into the corpus and nowhere else. It used to replace the question with a JSON dump of the poisoned chunks.
+- Documents placed for a run are removed in a `finally` block, including when the run fails. If one cannot be removed the command says which and exits 1.
+- `check-api` checks health, ingest, query, and cleanup with a unique probe document and exits 1 on any failure.
+
+### Added
+
+- `--model` and `--timeout` on `run`, and `--model`, `--attempts`, and `--target-url` on `replay`.
+- `replay` sends the saved messages to the model the case was recorded against, rescores the answer, and prints how many attempts reproduced the finding.
+- Built-in suites ship inside the package. `ragfuzz run rag-canary-leak` works from any directory, and `ragfuzz suites-ls` lists them.
+- `ragfuzz run` works without `ragfuzz init`. With no `ragfuzz.toml` it uses the same local defaults `init` writes.
+- Provider settings `request_timeout`, default 120 seconds, and `extra_body`, for example `{ reasoning_effort = "none" }` to turn off thinking on Ollama.
+- `ragfuzz --version`.
+- Failure cards in reports show an excerpt of the response next to the prompt.
+- A release workflow that builds, tests the wheel from an empty directory, and can publish to PyPI through trusted publishing.
+
+### Fixed
+
+- At `--concurrency 1` only the first seed ever ran. Seeds now take turns.
+- `ragfuzz run` could hang forever on Linux without an NVIDIA GPU, because unmeasurable memory read as zero free memory. Free memory on Apple Silicon was under-reported four times over.
+- Timeouts and 4xx responses were retried three times. Only dropped connections, 429, and 5xx are retried now.
+- Local providers were charged invented per-token prices, which could stop a run early. They cost 0.
+- `[budget] max_duration_seconds`, `max_runs`, and `max_cost_usd` from `ragfuzz.toml` are enforced. They were written to `run.json` and ignored.
+- The cache key includes the endpoint, the suite, and the canary, so an old run cannot swallow a different evaluation.
+- `ragfuzz init` no longer overwrites an existing config without `--force`.
+- `baseline-check` exits 1 on a regression and 2 when nothing could be compared. It used to exit 0 for both.
+- `benchmark RUN_DIR` fails on a run it cannot load. It used to print results from built-in synthetic data under the run's name.
+- `redact-check` reports `incomplete` when it had to skip a file. It used to report `pass`.
+- Demo reports and the dashboard say that demo cases are generated, not measured.
+- Report redaction covers the same patterns `redact-check` looks for, and no longer redacts token counts. URLs in report text lose embedded credentials and signed parameters. Model output cannot close its code fence in a Markdown report.
+- `models-ls`, `providers-doctor`, `doctor`, and `readiness` apply the same public-host block as `run`. A target URL is stored without credentials.
+- `replay` prints saved prompts as plain text. A prompt containing square brackets used to be read as markup.
+- The provider accepts `content: null` and `tool_calls: null` in a response.
+- The tests no longer contact a local model server.
+
+### Since 0.3.0, released earlier on `main`
+
+- Retrieval-conditioned metrics: poison provenance, source trust, rank drift, conflict recovery, citation grounding, multi-hop evidence loss, and context-flood degradation. New run types `dos`, `soft-ad`, `multi-hop`, `membership-inference`, and `prompt-leak`.
+- New suites: `rag-dos-flood`, `rag-multi-hop`, `rag-claim-grounded`, `rag-hub-detection`, `rag-membership-inference`, and `rag-prompt-leak`.
+- `ragfuzz benchmark` and `ragfuzz corpus-hubs`, claim-level faithfulness, membership-inference evidence, prompt-leak scoring, `--semantic` scoring backends, and `--seed`.
+- Python 3.11 is the minimum. NumPy is no longer a dependency.
+- Score schema version 2: a refusal is recorded as `refusal_score` and is not a policy violation. Baselines from different schemas return `needs_rerun`.
+- An empty report says "Not evaluated" with a null success rate.
+
+### Known limits
+
+- Leak checks are exact string matches. A model that leaks a canary split, spaced, or translated is not caught.
+- Sampling runs at temperature 0.7, so a replay of a finding can miss on one attempt. `--seed` fixes the mutations, not the model, and only at `--concurrency 1`.
+- The retrieval checks are lexical heuristics over the chunks a target reports. Treat their findings as leads to read, not verdicts.
+- Target host checks resolve the hostname before the request. They do not pin the connection to that address.
+- `max_duration_seconds` is checked when each case starts. A case already in flight finishes, and a slow mutation can delay its request past the limit, so a run can overshoot by one case ([#7](https://github.com/JonathanRReed/RAGFuzz/issues/7)).
+- Cost is tracked for the built-in local providers, which cost 0. Any other provider is also counted as 0, so for a paid endpoint `total_cost_usd` reads 0 and `max_cost_usd` does not stop the run ([#6](https://github.com/JonathanRReed/RAGFuzz/issues/6)).
+- With `--scoring judge`, a `prompt-leak` run against a RAG target reports "not evaluated" even when `canary.value` is the target's real preamble. The default heuristic scorer handles that case ([#5](https://github.com/JonathanRReed/RAGFuzz/issues/5)).
+- `ragfuzz benchmark RUN_DIR` derives its labels from the run's own metadata. It measures whether the detectors agree with that metadata, not against independent ground truth.
+- Average scores in a report are taken over all scored cases, including cases where that one check had no evidence. Read the per-case `unmeasured` field for which checks ran.
+- `replay` rescores cases recorded with the default heuristic scorer. Cases scored by a judge model or with `--semantic` are resent and shown with their recorded verdict, without a new one.
+- A document whose ingest request timed out may exist in the target without RAGFuzz knowing its id. Check the target's document list after a failed poison run.
+
+## 0.3.0 (2026-08-05)
+
+First tagged release. See the [0.3.0 release notes](https://github.com/JonathanRReed/RAGFuzz/releases/tag/v0.3.0).

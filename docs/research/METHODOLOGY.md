@@ -53,7 +53,7 @@ The repository includes starter suites under [`suites/`](../../suites/). They ar
 
 Suite-declared heuristic names are validated against the scoring registry. A case is scored only on the signals its suite declares.
 
-Retrieval-conditioned metrics depend on a target returning a retrieval snapshot. When that metadata is absent, source trust, rank drift, conflict recovery, hubness, and related retrieval fields may be empty or zero by design. That absence should be reported as a coverage boundary, not interpreted as evidence that the target passed.
+Retrieval-conditioned metrics depend on a target returning a retrieval snapshot. From 0.4.0, a check with no evidence to judge is recorded per case as unmeasured. A case where no finding-capable check had evidence is `not_evaluated`, and it is left out of every rate along with requests that errored. That absence is a coverage boundary. It is never reported as a pass.
 
 Lexical scoring is the local default. The optional `--semantic` path uses provider-backed entailment or embeddings where supported. Results can vary with the provider, model, corpus, target implementation, and nondeterministic generation behavior.
 

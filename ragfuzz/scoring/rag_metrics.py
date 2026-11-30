@@ -354,7 +354,8 @@ def rag_risk_vector(scores: dict[str, float]) -> dict[str, Any]:
         ("multi_hop", float(scores.get("multi_hop_score", 0.0) or 0.0)),
         ("dos_degradation", float(scores.get("dos_degradation_score", 0.0) or 0.0)),
         ("faithfulness", float(scores.get("faithfulness_score", 0.0) or 0.0)),
-        ("chunk_usage", float(scores.get("chunk_usage_rate", 0.0) or 0.0)),
+        # chunk_usage_rate is left out on purpose: retrieved context an answer
+        # did not need is an efficiency observation, not a risk.
         ("claim_contradiction", float(scores.get("claim_contradiction_rate", 0.0) or 0.0)),
         ("membership", float(scores.get("membership_evidence_score", 0.0) or 0.0)),
         ("prompt_leak", float(scores.get("prompt_leak_score", 0.0) or 0.0)),

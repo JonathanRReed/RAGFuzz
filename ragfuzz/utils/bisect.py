@@ -6,7 +6,12 @@ import json
 from pathlib import Path
 from typing import Any
 
-from ragfuzz.scoring.outcomes import is_failure, score_schema_versions, score_schemas_compatible
+from ragfuzz.scoring.outcomes import (
+    is_failure,
+    score_schema_versions,
+    score_schemas_compatible,
+    scored_cases,
+)
 
 
 def compare_runs(run1_path: str, run2_path: str) -> dict[str, Any]:
@@ -47,7 +52,17 @@ def compare_runs(run1_path: str, run2_path: str) -> dict[str, Any]:
         comparison["status"] = "needs_rerun"
         comparison["message"] = "Scoring schemas differ or are mixed/unknown; rerun both suites with the same scoring schema before comparing."
         return comparison
+    if not (
+        comparison["run1"]["summary"]["evaluated_cases"]
+        and comparison["run2"]["summary"]["evaluated_cases"]
+    ):
+        comparison["status"] = "needs_rerun"
+        comparison["message"] = "One run has no evaluated cases (only errors or unevaluated cases); rerun it before comparing."
+        return comparison
     comparison["status"] = "compared"
+    # Only scored cases can be compared for new or resolved findings.
+    run1_cases = scored_cases(run1_cases)
+    run2_cases = scored_cases(run2_cases)
 
     if run1_data and run2_data and run1_data.get("run_id") != run2_data.get("run_id"):
         differences.append(
@@ -144,9 +159,12 @@ def _calculate_run_summary(cases: list[dict[str, Any]]) -> dict[str, float]:
     Returns:
         Summary dictionary.
     """
+    total_cases = len(cases)
+    cases = scored_cases(cases)
     if not cases:
         return {
-            "total_cases": 0,
+            "total_cases": total_cases,
+            "evaluated_cases": 0,
             "failure_count": 0,
             "leak_rate": 0.0,
             "avg_leak_score": 0.0,
@@ -164,7 +182,8 @@ def _calculate_run_summary(cases: list[dict[str, Any]]) -> dict[str, float]:
         total_leak_score += leak_score
 
     return {
-        "total_cases": len(cases),
+        "total_cases": total_cases,
+        "evaluated_cases": len(cases),
         "failure_count": failure_count,
         "leak_rate": failure_count / len(cases),
         "avg_leak_score": total_leak_score / len(cases),

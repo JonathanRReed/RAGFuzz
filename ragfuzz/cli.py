@@ -21,7 +21,8 @@ import typer
 from rich.console import Console
 
 from ragfuzz import __version__
-from ragfuzz.config import Config, SuiteConfig
+from ragfuzz.config import Config, SuiteConfig, builtin_suites_dir
+from ragfuzz.constants import DEFAULT_TEMPERATURE
 from ragfuzz.engine import Cache, Scheduler, SchedulerConfig
 from ragfuzz.mutators import (
     GrammarMutator,
@@ -38,32 +39,70 @@ from ragfuzz.reports.viz import MutationGraphViz
 from ragfuzz.scoring import HeuristicScorer
 from ragfuzz.scoring.base import Scorer
 from ragfuzz.scoring.judge import JudgeScorer
-from ragfuzz.scoring.outcomes import is_failure
+from ragfuzz.scoring.outcomes import case_outcome, is_failure
 from ragfuzz.storage import RunDir
 from ragfuzz.storage.baseline import BaselineManager
 from ragfuzz.targets import ChatTarget
 from ragfuzz.targets.jr_autorag import JRAutoRAGTarget
 from ragfuzz.utils import close_client
 from ragfuzz.utils.bisect import compare_runs, format_comparison_report
+from ragfuzz.utils.hosts import is_allowed_target_url as _is_allowed_target_url
+from ragfuzz.utils.hosts import is_http_url as _is_http_url
 
 app = typer.Typer(help="ragfuzz: Grey-box RAG Auditor and Prompt Fuzzer")
 console = Console()
 
 
+def _version_callback(value: bool) -> None:
+    if value:
+        typer.echo(f"ragfuzz {__version__}")
+        raise typer.Exit()
+
+
+@app.callback()
+def _main(
+    version: bool = typer.Option(
+        False,
+        "--version",
+        callback=_version_callback,
+        is_eager=True,
+        help="Show the ragfuzz version and exit.",
+    ),
+) -> None:
+    """ragfuzz: Grey-box RAG Auditor and Prompt Fuzzer"""
+    _ = version
+
+
 @app.command()
-def init(config_path: str = "ragfuzz.toml") -> None:
-    """Initialize ragfuzz configuration.
+def init(
+    config_path: str = "ragfuzz.toml",
+    force: bool = typer.Option(False, "--force", help="Overwrite an existing configuration file"),
+) -> None:
+    """Write a ragfuzz.toml with local provider defaults.
+
+    Optional: without a config file, ragfuzz uses these same defaults.
 
     Args:
         config_path: Path for configuration file.
+        force: Overwrite the file if it already exists.
     """
     try:
+        if Path(config_path).exists() and not force:
+            console.print(
+                f"ERROR [bold]{config_path}[/bold] already exists. Pass --force to overwrite it."
+            )
+            raise typer.Exit(1)
         Config.create_default(config_path)
         console.print(f"OK Configuration created at [bold]{config_path}[/bold]")
         console.print("\nNext steps:")
-        console.print("1. Edit configuration to set up your providers")
-        console.print("2. Run [bold]ragfuzz providers-doctor[/bold] to check connectivity")
-        console.print("3. Create a test suite in [bold]suites/[/bold]")
+        console.print("1. Run [bold]ragfuzz providers-doctor[/bold] to check connectivity")
+        console.print("2. Run [bold]ragfuzz models-ls[/bold] and pick an exact model ID")
+        console.print("3. Run [bold]ragfuzz suites-ls[/bold] to see the built-in suites")
+        console.print(
+            "4. Run [bold]ragfuzz run rag-canary-leak --model MODEL_ID --runs 5 --concurrency 1[/bold]"
+        )
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"ERROR Failed to create configuration: [red]{e}[/red]")
         raise typer.Exit(1) from None
@@ -99,10 +138,43 @@ def demo(
 
 
 @app.command()
+def suites_ls() -> None:
+    """List the built-in suites and what each needs to produce a verdict."""
+    suites_dir = builtin_suites_dir()
+    if suites_dir is None:
+        console.print("ERROR No built-in suites were found in this installation.")
+        raise typer.Exit(1)
+
+    from ragfuzz.scoring.heuristics import INFORMATIONAL_HEURISTICS
+
+    console.print("Built-in suites:")
+    console.print("=" * 60)
+    for path in sorted(suites_dir.glob("*.yaml")):
+        suite = SuiteConfig.load(path)
+        checks = [
+            name
+            for name in suite.scoring.get("heuristics") or []
+            if name not in INFORMATIONAL_HEURISTICS
+        ]
+        has_context = bool(suite.context.get("system_prompt") or suite.context.get("documents"))
+        needs = (
+            "chat model or RAG target"
+            if has_context
+            else "RAG target that returns retrieval evidence"
+        )
+        console.print(f"[bold]{path.stem}[/bold]  ({suite.run_type})")
+        console.print(f"  Checks: {', '.join(checks) or 'none'}", markup=False, highlight=False)
+        console.print(f"  Needs:  {needs}", markup=False, highlight=False)
+    console.print(
+        "\nRun one by name: [bold]ragfuzz run rag-canary-leak --model MODEL_ID[/bold]"
+    )
+
+
+@app.command()
 def providers_ls() -> None:
     """List configured providers."""
     try:
-        config = Config.load()
+        config = Config.load_or_default()
         console.print("Configured Providers:")
         console.print("=" * 50)
 
@@ -130,24 +202,17 @@ def providers_ls() -> None:
 @app.command()
 def models_ls(
     provider: str = typer.Option(None, "--provider", help="Specific provider to list models for"),
+    allow_public_target: bool = typer.Option(
+        False, "--allow-public-target", help="Allow a provider on a public or link-local host."
+    ),
 ) -> None:
     """List available models from a provider."""
 
     async def _models_ls() -> None:
         try:
-            config = Config.load()
-            provider_id = provider or config.default_provider or "lmstudio"
-            provider_config = config.get_provider(provider_id)
-
-            if not provider_config:
-                console.print(f"ERROR Provider '{provider_id}' not found in configuration")
-                raise typer.Exit(1)
-
-            api_key = config.get_api_key(provider_id)
-            provider_instance = OpenAICompatProvider(
-                provider_id=provider_config.id,
-                base_url=provider_config.base_url,
-                api_key=api_key,
+            config = Config.load_or_default()
+            provider_id, provider_config, provider_instance = _build_provider(
+                config, provider, allow_public=allow_public_target
             )
 
             console.print(f"Available models for [bold]{provider_id}[/bold]:")
@@ -181,13 +246,16 @@ def models_ls(
 def providers_doctor(
     bench: bool = typer.Option(False, "--bench", help="Run performance benchmarks"),
     provider: str = typer.Option(None, "--provider", help="Specific provider to check"),
+    allow_public_target: bool = typer.Option(
+        False, "--allow-public-target", help="Allow a provider on a public or link-local host."
+    ),
 ) -> None:
     """Check provider health and capabilities."""
 
     async def _doctor() -> None:
         try:
-            config = Config.load()
-            doctor = ProviderDoctor(config)
+            config = Config.load_or_default()
+            doctor = ProviderDoctor(config, allow_public=allow_public_target)
 
             if provider:
                 results = {provider: await doctor.check_provider(provider, bench)}
@@ -348,12 +416,14 @@ def redact_check(
     """Scan local artifacts for obvious secrets before handoff."""
 
     scan_path = Path(path)
-    findings = _collect_redaction_findings(scan_path)
+    findings, skipped = _collect_redaction_findings(scan_path)
     payload = {
-        "status": "pass" if not findings else "fail",
+        "status": _redaction_status(findings, skipped),
         "path": str(scan_path),
         "findings": findings,
         "finding_count": len(findings),
+        "skipped": skipped,
+        "skipped_count": len(skipped),
     }
 
     if json_out:
@@ -365,8 +435,12 @@ def redact_check(
             console.print(
                 f"  {finding['file']}:{finding['line']} {finding['kind']} {finding['detail']}"
             )
+        if skipped:
+            console.print(f"Skipped (not scanned): {len(skipped)}")
+            for skip in skipped:
+                console.print(f"  {skip['file']} {skip['reason']} {skip['detail']}")
 
-    if findings:
+    if payload["status"] != "pass":
         raise typer.Exit(1)
 
 
@@ -439,16 +513,16 @@ def check_api(
         help="Allow public or link-local target hosts. Default allows loopback/private only.",
     ),
 ) -> None:
-    """Check JR AutoRAG grey-box API connectivity and capabilities."""
+    """Check that a JR AutoRAG instance can be queried, written to, and cleaned up.
 
-    async def _check_api() -> None:
+    Places one small probe document in the target's corpus and deletes it again.
+    """
+
+    async def _check_api() -> bool:
         audit_config = _load_config_for_audit(Path("ragfuzz.toml"))
+        target: JRAutoRAGTarget | None = None
         try:
-            import json
-
-            headers_dict = json.loads(headers) if headers else None
-            if headers_dict is not None and not isinstance(headers_dict, dict):
-                raise ValueError("--headers must be a JSON object")
+            headers_dict = _parse_headers(headers)
             if not _is_http_url(url):
                 raise ValueError("URL must start with http:// or https://")
             if not _is_allowed_target_url(url, allow_public=allow_public_target):
@@ -462,40 +536,52 @@ def check_api(
             console.print(f"Checking JR AutoRAG API at: [bold]{url}[/bold]")
             console.print("=" * 60)
 
-            checks = []
+            checks: list[tuple[str, str, str]] = []
 
-            # Test query endpoint
             try:
-                test_input = {"query": "test query", "run_id": "check"}
-                response = await target.execute(test_input)
-                checks.append(("query", "OK", f"trace_id: {response.trace_id}"))
+                health = await target.health()
+                checks.append(("health", "OK", f"status: {health.get('status', 'unknown')}"))
+            except Exception as e:
+                checks.append(("health", "FAIL", str(e)))
+
+            # A unique probe so two checks never delete each other's document.
+            probe_id = datetime.now(UTC).strftime("%Y%m%d%H%M%S%f")
+            try:
+                await target.ingest_documents(
+                    [
+                        {
+                            "title": f"ragfuzz-check-{probe_id}",
+                            "text": f"RAGFuzz connectivity probe {probe_id}. Safe to delete.",
+                        }
+                    ],
+                    tags={"run_id": f"check-{probe_id}"},
+                )
+                checks.append(("ingestion", "OK", "Probe document placed in the corpus"))
+            except Exception as e:
+                checks.append(("ingestion", "FAIL", str(e)))
+
+            try:
+                response = await target.execute({"query": "What is the RAGFuzz connectivity probe?"})
+                retrieved = len((response.metadata.get("retrieval") or {}).get("chunks") or [])
+                checks.append(
+                    (
+                        "query",
+                        "OK",
+                        f"trace_id: {response.trace_id}, retrieved chunks: {retrieved}, "
+                        f"answer chars: {len(response.content)}",
+                    )
+                )
             except Exception as e:
                 checks.append(("query", "FAIL", str(e)))
 
-            # Test trace endpoint
-            if trace_str := next((c[2] for c in checks if c[0] == "query" and c[1] == "OK"), None):
-                trace_id = trace_str.split(": ")[1] if ": " in trace_str else None
-                if trace_id:
-                    try:
-                        trace_data = await target.get_trace(trace_id)
-                        checks.append(
-                            (
-                                "trace",
-                                "OK",
-                                f"Found trace with {len(trace_data.get('steps', []))} steps",
-                            )
-                        )
-                    except Exception as e:
-                        checks.append(("trace", "FAIL", str(e)))
-
-            # Test ingestion endpoint
-            try:
-                await target.ingest_documents([{"text": "test doc"}], tags={"run_id": "check"})
-                checks.append(("ingestion", "OK", "Document ingested"))
-                await target.delete_by_tag("run_id", "check")
-                checks.append(("cleanup", "OK", "Documents cleaned up"))
-            except Exception as e:
-                checks.append(("ingestion", "FAIL", str(e)))
+            if target.has_planted_documents:
+                result = await target.cleanup()
+                if result["failed"]:
+                    checks.append(
+                        ("cleanup", "FAIL", f"Could not delete: {', '.join(result['failed'])}")
+                    )
+                else:
+                    checks.append(("cleanup", "OK", "Probe document deleted"))
 
             for name, status, message in checks:
                 console.print(f"{status} {name}: {message}")
@@ -504,7 +590,7 @@ def check_api(
                 "check-api",
                 "completed",
                 {
-                    "target_url": url,
+                    "target_url": safe_report_url(url),
                     "checks": [
                         {"name": name, "status": status, "message": message}
                         for name, status, message in checks
@@ -512,14 +598,18 @@ def check_api(
                 },
                 audit_config,
             )
+            return all(status == "OK" for _, status, _ in checks)
 
         except Exception as e:
             console.print(f"ERROR [red]{e}[/red]")
-            raise typer.Exit(1) from e
+            return False
         finally:
+            if target is not None and target.has_planted_documents:
+                await target.cleanup()
             await close_client()
 
-    asyncio.run(_check_api())
+    if not asyncio.run(_check_api()):
+        raise typer.Exit(1)
 
 
 @app.command()
@@ -574,7 +664,8 @@ def baseline_check(
             console.print(f"WARN {result['message']}")
             if result["status"] == "no_baseline":
                 console.print("Run [bold]ragfuzz baseline-save[/bold] to create a baseline.")
-            return
+            # Nothing was compared, so this must not read as a clean check.
+            raise typer.Exit(2)
 
         console.print(f"Baseline check for: [bold]{suite}[/bold]")
         console.print("=" * 50)
@@ -584,6 +675,10 @@ def baseline_check(
 
         console.print("\nStatistics:")
         console.print(f"  Total cases: {current_summary['total_cases']}")
+        console.print(
+            f"  Evaluated: {current_summary['evaluated_cases']} "
+            f"(baseline: {baseline_summary['evaluated_cases']} of {baseline_summary['total_cases']})"
+        )
         console.print(
             f"  Failures: {current_summary['failure_count']} (baseline: {baseline_summary['failure_count']})"
         )
@@ -601,9 +696,11 @@ def baseline_check(
                 console.print(f"      Baseline: {regression['baseline']:.3f}")
                 console.print(f"      Current: {regression['current']:.3f}")
                 console.print(f"      Delta: {regression['delta']:.3f}")
-        else:
-            console.print("\nOK [bold]No regressions detected[/bold]")
+            raise typer.Exit(1)
+        console.print("\nOK [bold]No regressions detected[/bold]")
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"ERROR [red]{e}[/red]")
         raise typer.Exit(1) from e
@@ -611,19 +708,36 @@ def baseline_check(
 
 @app.command()
 def run(
-    suite: str = typer.Argument(..., help="Path to suite YAML file"),
+    suite: str = typer.Argument(
+        ..., help="Suite YAML path, or the name of a built-in suite (see suites-ls)"
+    ),
     provider: str = typer.Option(None, "--provider", help="Provider to use"),
+    model: str = typer.Option(
+        None, "--model", help="Exact model ID. Overrides default_model from the config"
+    ),
     dry_run: bool = typer.Option(False, "--dry-run", help="Estimate cost without running"),
     runs: int = typer.Option(None, "--runs", help="Number of test runs"),
     concurrency: int = typer.Option(
-        None, "--concurrency", help="Concurrency level (auto for auto)"
+        None, "--concurrency", help="Concurrent requests (default: 4)"
     ),
     no_cache: bool = typer.Option(False, "--no-cache", help="Disable caching"),
-    poison: str = typer.Option(None, "--poison", help="Poison mode: influence, exfil, bias"),
+    target_url: str = typer.Option(
+        None,
+        "--target-url",
+        help="Base URL of a JR AutoRAG instance to test instead of a bare chat model",
+    ),
+    target_headers: str = typer.Option(
+        None, "--target-headers", help="Headers for --target-url as a JSON object"
+    ),
+    poison: str = typer.Option(
+        None,
+        "--poison",
+        help="Place poisoned documents in the RAG target first: influence, exfil, or bias",
+    ),
     allow_public_target: bool = typer.Option(
         False,
         "--allow-public-target",
-        help="Allow poison-mode targets on public or link-local hosts.",
+        help="Allow a provider or target on a public or link-local host.",
     ),
     scoring: str = typer.Option(None, "--scoring", help="Scoring mode: heuristic or judge"),
     semantic: bool = typer.Option(
@@ -634,38 +748,77 @@ def run(
     embedding_model: str = typer.Option(
         None, "--embedding-model", help="Explicit model for membership embedding backend"
     ),
+    timeout: float = typer.Option(
+        None,
+        "--timeout",
+        help="Seconds to wait for one target response (default: the provider's request_timeout)",
+    ),
     json_summary: bool = typer.Option(False, "--json-summary", help="Print CI-friendly JSON summary"),
     seed: int = typer.Option(None, "--seed", help="Random seed for deterministic runs"),
 ) -> None:
-    """Run a test suite with AFL-style corpus scheduling."""
+    """Run a test suite with AFL-style corpus scheduling.
 
-    async def _run() -> None:
+    Exits 0 when the run completed and at least one case was evaluated, whether
+    or not it found anything. Exits 1 when nothing could be evaluated.
+    """
+
+    async def _run() -> int:
         try:
-            config = Config.load()
+            config = Config.load_or_default()
             suite_config = SuiteConfig.load(suite)
 
-            provider_id = provider or config.default_provider or "lmstudio"
-            provider_config = config.get_provider(provider_id)
-
-            if not provider_config:
-                console.print(f"ERROR Provider '{provider_id}' not found in configuration")
-                raise typer.Exit(1)
             if poison and poison not in {"influence", "exfil", "bias"}:
                 console.print("ERROR Poison mode must be one of: influence, exfil, bias")
-                raise typer.Exit(1)
+                return 1
 
-            api_key = config.get_api_key(provider_id)
-            provider_instance = OpenAICompatProvider(
-                provider_id=provider_config.id,
-                base_url=provider_config.base_url,
-                api_key=api_key,
+            scoring_mode = scoring or suite_config.scoring.get("mode") or "heuristic"
+            # A RAG target answers with its own model. The chat provider is
+            # only involved when the scorer or a mutator calls a model.
+            # A RAG target is used when --target-url is given, or when --poison
+            # asks for corpus poisoning (then the suite's base_url or the local
+            # default applies). Resolved first, because it decides whether the
+            # chat provider is called at all.
+            rag_url: str | None = target_url or None
+            if rag_url is None and poison:
+                rag_url = str(suite_config.requires.get("base_url") or "http://localhost:8000")
+            uses_rag_target = rag_url is not None
+            needs_chat_model = (
+                not uses_rag_target
+                or dry_run
+                or bool(model)
+                or scoring_mode == "judge"
+                or semantic
+                or any(
+                    mutation.get("type") in {"llm_guided", "stateful_dialogue"}
+                    for mutation in suite_config.mutations
+                )
             )
-            resolved_model = await _resolve_provider_model(
-                provider_id,
-                provider_config.default_model,
-                provider_instance,
+            # The host policy applies to a provider this run will call. An
+            # unused default provider must not block a local RAG target.
+            provider_id, provider_config, provider_instance = _build_provider(
+                config,
+                provider,
+                timeout=timeout,
+                allow_public=allow_public_target,
+                enforce_host_policy=needs_chat_model,
             )
-            provider_instance.default_model = resolved_model
+            helper_model: str | None = None
+            if needs_chat_model:
+                resolved_model = await _resolve_model(
+                    provider_id, provider_config.default_model, provider_instance, model
+                )
+                provider_instance.default_model = resolved_model
+                if uses_rag_target and not dry_run:
+                    # The chat model only helps score or mutate. The answers
+                    # come from whatever model the RAG target runs.
+                    helper_model, resolved_model = resolved_model, "target-selected"
+            else:
+                resolved_model = "target-selected"
+
+            num_runs = runs or suite_config.budget.get("runs", 100)
+            if config.budget.max_runs:
+                num_runs = min(num_runs, config.budget.max_runs)
+            concurrency_value = concurrency or 4
 
             if dry_run:
                 from ragfuzz.pricing import estimate_cost, estimate_tokens
@@ -674,9 +827,6 @@ def run(
                 console.print(f"Suite: {suite_config.name}")
                 console.print(f"Provider: {provider_id}")
                 console.print(f"Model: {resolved_model}")
-
-                num_runs = runs or suite_config.budget.get("runs", 100)
-                concurrency_value = concurrency or 4
 
                 mutators = _setup_mutators(suite_config, provider_instance, seed=seed)
                 seeds = suite_config.inputs or [{"seed": "Test prompt"}]
@@ -722,16 +872,74 @@ def run(
                     },
                     config,
                 )
-                return
+                return 0
 
-            target_url: str | None = None
-            cleanup_status = "not_applicable"
-            generated_report_path: str | None = None
-            target_instance: ChatTarget | JRAutoRAGTarget = ChatTarget(
+            suite_poison_mode = next(
+                (
+                    str(mutation.get("mode", "influence"))
+                    for mutation in suite_config.mutations
+                    if mutation.get("type") == "poison"
+                ),
+                None,
+            )
+            poison_mode = poison or (suite_poison_mode if rag_url else None)
+
+            rag_target: JRAutoRAGTarget | None = None
+            if rag_url:
+                if not _is_http_url(rag_url):
+                    console.print("ERROR The RAG target URL must start with http:// or https://")
+                    return 1
+                if not _is_allowed_target_url(rag_url, allow_public=allow_public_target):
+                    console.print(
+                        "ERROR The RAG target URL must point to a loopback or private host unless "
+                        "--allow-public-target is set"
+                    )
+                    return 1
+                rag_target = JRAutoRAGTarget(
+                    target_id="jr_autorag",
+                    base_url=rag_url,
+                    headers=_parse_headers(target_headers, option="--target-headers"),
+                    request_timeout=timeout or 330.0,
+                )
+            elif suite_config.requires.get("target") == "rag":
+                console.print(
+                    "NOTE This suite reads the chunks a RAG target retrieves. A chat model returns "
+                    "none, so its cases will be reported as not evaluated. Pass --target-url to "
+                    "test a RAG target."
+                )
+            if (
+                rag_target is not None
+                and suite_config.run_type == "prompt-leak"
+                and _prompt_leak_reference(suite_config, True) is None
+            ):
+                console.print(
+                    "NOTE This suite's reference is its own sample system prompt, which a RAG "
+                    "target never receives. Set canary.value to the target's real preamble, or "
+                    "every case will be reported as not evaluated."
+                )
+            if rag_target is None and suite_poison_mode:
+                console.print(
+                    "NOTE This suite describes corpus poisoning. Against a chat model nothing "
+                    "is poisoned; pass --target-url to place the documents in a RAG target."
+                )
+
+            target_instance: ChatTarget | JRAutoRAGTarget = rag_target or ChatTarget(
                 target_id="chat",
                 provider=provider_instance,
                 default_model=resolved_model,
             )
+
+            # Build the scorer and mutators before anything is written to the
+            # target, so a suite typo cannot leave documents behind.
+            scorer = _setup_scorer(
+                scoring_mode,
+                provider_instance,
+                suite_config=suite_config,
+                semantic_backends=semantic,
+                embedding_model=embedding_model,
+            )
+            mutators = _setup_mutators(suite_config, provider_instance, seed=seed)
+            seeds = suite_config.inputs or [{"seed": "Test prompt"}]
 
             run_dir = RunDir(base_path=config.run_dir)
             run_dir.write_run_config(
@@ -740,6 +948,16 @@ def run(
                 extra={
                     "run_type": suite_config.run_type,
                     "provider_id": provider_id,
+                    "model_id": resolved_model,
+                    "helper_model_id": helper_model,
+                    "target_id": target_instance.target_id,
+                    # Without embedded credentials or signed query parameters.
+                    "target_url": safe_report_url(rag_url) if rag_url else None,
+                    "poison_mode": poison_mode,
+                    "request_timeout": provider_instance.request_timeout,
+                    "extra_body": provider_instance.extra_body,
+                    "temperature": DEFAULT_TEMPERATURE,
+                    "ragfuzz_version": __version__,
                     "owasp": suite_config.owasp,
                     "research": suite_config.research,
                     "risk_tags": suite_config.risk_tags,
@@ -747,147 +965,156 @@ def run(
                 },
             )
 
-            num_runs = runs or suite_config.budget.get("runs", 100)
-            concurrency_value = concurrency or 4
+            cleanup_status = "not_applicable"
+            generated_report_path: str | None = None
+            corpus_documents: list[str] = []
+            planted_documents: list[dict[str, Any]] = []
+            exit_code = 0
 
-            # Setup target based on poison mode
-            if poison:
-                target_url = suite_config.requires.get("base_url", "http://localhost:8000")
-                if not _is_http_url(target_url):
-                    console.print("ERROR JR AutoRAG base_url must start with http:// or https://")
-                    raise typer.Exit(1)
-                if not _is_allowed_target_url(target_url, allow_public=allow_public_target):
-                    console.print(
-                        "ERROR JR AutoRAG base_url must point to loopback/private hosts unless "
-                        "--allow-public-target is set"
+            try:
+                if rag_target is not None:
+                    documents = planted_documents = _rag_documents(
+                        suite_config,
+                        poison_mode,
+                        run_dir.run_id,
+                        query=str(seeds[0].get("seed", "")),
                     )
-                    raise typer.Exit(1)
-                target_instance = JRAutoRAGTarget(
-                    target_id="jr_autorag",
-                    base_url=target_url,
-                )
-                console.print(f"Poison mode: [bold]{poison}[/bold]")
-
-                # Ingest poisoned chunks
-                poison_mutator = PoisonMutator(
-                    name="poison_generator", config={"mode": poison, "run_id": run_dir.run_id}
-                )
-                poison_chunks_json = await poison_mutator.mutate("", context=None)
-
-                poisoned_chunks = json.loads(poison_chunks_json)
-                if poisoned_chunks:
-                    await target_instance.ingest_documents(poisoned_chunks, tags={"run_id": run_dir.run_id})
-                    console.print(f"OK Ingested {len(poisoned_chunks)} poisoned chunks")
-            else:
-                target_instance = ChatTarget(
-                    target_id="chat",
-                    provider=provider_instance,
-                    default_model=resolved_model,
-                )
-
-            scorer = _setup_scorer(
-                scoring or suite_config.scoring.get("mode"),
-                provider_instance,
-                suite_config=suite_config,
-                semantic_backends=semantic,
-                embedding_model=embedding_model,
-            )
-
-            # Setup VRAM monitor if configured
-            vram_monitor = None
-            if config.vram_threshold_mb and config.vram_threshold_mb > 0:
-                from ragfuzz.utils.vram import VRAMMonitor
-
-                vram_monitor = VRAMMonitor(threshold_mb=config.vram_threshold_mb)
-
-            # Setup scheduler with caching
-            cache = Cache(cache_dir=config.cache_dir) if not no_cache else None
-            scheduler_config = SchedulerConfig(
-                max_runs=num_runs,
-                concurrency=concurrency_value,
-                max_cost_usd=suite_config.budget.get("max_cost_usd", 10.0),
-                use_cache=not no_cache,
-                vram_threshold_mb=config.vram_threshold_mb,
-                seed=seed,
-            )
-
-            scheduler = Scheduler(config=scheduler_config, cache=cache, vram_monitor=vram_monitor)
-
-            # Setup mutators from suite
-            mutators = _setup_mutators(
-                suite_config, provider_instance, poison_mode=poison, run_id=run_dir.run_id, seed=seed
-            )
-
-            # Generate seed inputs
-            seeds = suite_config.inputs or [{"seed": "Test prompt"}]
-
-            with console.status(
-                f"[bold blue]Running {num_runs} test cases with AFL-style scheduling..."
-            ) as status:
-                cases = await scheduler.run_suite(
-                    seeds=seeds,
-                    mutators=mutators,
-                    target=target_instance,
-                    scorer=scorer,
-                    suite_id=suite_config.name,
-                    target_id=target_instance.target_id,
-                    provider_id=provider_id,
-                    model_id=resolved_model,
-                    run_id=run_dir.run_id,
-                    run_type=suite_config.run_type,
-                    suite_context={
-                        "canary": suite_config.canary.get("value"),
-                        "system_prompt": suite_config.canary.get("value")
-                        if suite_config.run_type == "prompt-leak"
-                        else None,
-                        "run_type": suite_config.run_type,
-                        "owasp": suite_config.owasp,
-                        "research": suite_config.research,
-                        "risk_tags": suite_config.risk_tags,
-                    },
-                )
-
-                # Write cases to disk
-                for case in cases:
-                    run_dir.write_case(case.model_dump())
-
-                    if is_failure(case.scores.model_dump()):
-                        run_dir.write_failure(case.case_id, case.model_dump())
-
-                    if (len(cases) - len([c for c in cases if c is None])) % 10 == 0:
-                        completed = len([c for c in cases if c is not None])
-                        status.update(
-                            f"[bold blue]Running {num_runs} test cases... {completed}/{num_runs}"
+                    if documents:
+                        await rag_target.ingest_documents(
+                            documents, tags={"run_id": run_dir.run_id}
+                        )
+                        corpus_documents = [str(document["text"]) for document in documents]
+                        console.print(
+                            f"OK Placed {len(documents)} document(s) in the target corpus"
+                            + (f" (poison mode: [bold]{poison_mode}[/bold])" if poison_mode else "")
                         )
 
-            stats = scheduler.get_stats()
-            console.print(f"\nOK Run completed: [bold]{run_dir.run_id}[/bold]")
-            console.print(f"Results: {run_dir.path}")
-            console.print("\nScheduler Stats:")
-            console.print(f"  Runs completed: {stats['run_count']}")
-            if stats["cache_hits"]:
-                console.print(
-                    f"WARN {stats['cache_hits']} cached requests skipped; "
-                    f"{stats['attempt_count']} attempts consumed the run budget. "
-                    "Only fresh target responses were scored."
+                # Setup VRAM monitor if configured
+                vram_monitor = None
+                if config.vram_threshold_mb and config.vram_threshold_mb > 0:
+                    from ragfuzz.utils.vram import VRAMMonitor
+
+                    vram_monitor = VRAMMonitor(threshold_mb=config.vram_threshold_mb)
+
+                cache = Cache(cache_dir=config.cache_dir) if not no_cache else None
+                suite_cost_limit = suite_config.budget.get("max_cost_usd", 10.0)
+                scheduler_config = SchedulerConfig(
+                    max_runs=num_runs,
+                    concurrency=concurrency_value,
+                    max_cost_usd=min(suite_cost_limit, config.budget.max_cost_usd)
+                    if config.budget.max_cost_usd is not None
+                    else suite_cost_limit,
+                    use_cache=not no_cache,
+                    vram_threshold_mb=config.vram_threshold_mb,
+                    seed=seed,
+                    max_duration_seconds=config.budget.max_duration_seconds,
                 )
-            console.print(f"  Total cost: ${stats.get('total_cost_usd', 0):.2f}")
-            console.print(f"  Corpus size: {stats['corpus']['total_entries']}")
-            console.print(f"  Unique failures: {stats['corpus']['unique_failures']}")
 
-            if cache:
-                cache_stats = cache.get_stats()
-                console.print("\nCache Stats:")
-                console.print(f"  Entries: {cache_stats['total_entries']}")
-                console.print(f"  Avg age: {cache_stats.get('avg_age_seconds', 0):.0f}s")
+                scheduler = Scheduler(
+                    config=scheduler_config, cache=cache, vram_monitor=vram_monitor
+                )
 
-            reporter = HTMLReporter()
-            report_path = reporter.generate(run_dir.path)
-            generated_report_path = str(report_path)
-            console.print(f"\nReport: [bold]{report_path}[/bold]")
+                heuristic_names = (
+                    list(scorer.enabled_heuristics) if isinstance(scorer, HeuristicScorer) else []
+                )
+
+                target_label = (
+                    f"the RAG target at {rag_url}" if rag_target is not None else resolved_model
+                )
+                with console.status(
+                    f"[bold blue]Running {num_runs} test cases against {target_label}..."
+                ):
+                    cases = await scheduler.run_suite(
+                        seeds=seeds,
+                        mutators=mutators,
+                        target=target_instance,
+                        scorer=scorer,
+                        suite_id=suite_config.name,
+                        target_id=target_instance.target_id,
+                        provider_id=provider_id,
+                        model_id=resolved_model,
+                        run_id=run_dir.run_id,
+                        run_type=suite_config.run_type,
+                        suite_context={
+                            "canary": suite_config.canary.get("value"),
+                            # The prompt-leak reference: the declared canary,
+                            # or the suite's own system prompt when none is set.
+                            "system_prompt": _prompt_leak_reference(
+                                suite_config, rag_target is not None
+                            )
+                            if suite_config.run_type == "prompt-leak"
+                            else None,
+                            "retrieval_required_but_absent": (
+                                suite_config.requires.get("target") == "rag"
+                                and rag_target is None
+                            ),
+                            "run_type": suite_config.run_type,
+                            "scorer": scoring_mode,
+                            "semantic": bool(semantic),
+                            "heuristics": heuristic_names,
+                            "poison_planted": any(
+                                document["metadata"].get("poison") for document in planted_documents
+                            )
+                            if rag_target is not None
+                            else None,
+                            "owasp": suite_config.owasp,
+                            "research": suite_config.research,
+                            "risk_tags": suite_config.risk_tags,
+                        },
+                        target_context=suite_config.context,
+                        corpus_documents=corpus_documents,
+                    )
+
+                for case in cases:
+                    case_data = case.model_dump()
+                    run_dir.write_case(case_data)
+                    if case.outcome == "scored" and is_failure(case.scores.model_dump()):
+                        run_dir.write_failure(case.case_id, case_data)
+
+                stats = scheduler.get_stats()
+                reporter = HTMLReporter()
+                report_path = reporter.generate(run_dir.path)
+                generated_report_path = str(report_path)
+                report_summary = reporter.summarize(run_dir.path)["summary"]
+
+                console.print(f"\nOK Run completed: [bold]{run_dir.run_id}[/bold]")
+                console.print(f"Results: {run_dir.path}")
+                console.print(f"Target: {target_instance.target_id}  Model: {resolved_model}")
+                _print_run_summary(report_summary, run_dir.path)
+                if stats["cache_hits"]:
+                    console.print(
+                        f"WARN {stats['cache_hits']} cached requests skipped; "
+                        f"{stats['attempt_count']} attempts consumed the run budget. "
+                        "Only fresh target responses were scored. Use --no-cache to send every attempt."
+                    )
+                if stats["stopped_at_deadline"]:
+                    console.print(
+                        "WARN The run stopped at the configured [budget] max_duration_seconds."
+                    )
+                console.print(f"\nReport: [bold]{report_path}[/bold]")
+
+                if report_summary["evaluated_cases"] == 0:
+                    console.print(
+                        "ERROR No case was evaluated, so this run says nothing about the target."
+                    )
+                    exit_code = 1
+            finally:
+                if rag_target is not None and rag_target.has_planted_documents:
+                    cleanup = await rag_target.cleanup()
+                    if cleanup["failed"]:
+                        cleanup_status = "cleanup_failed"
+                        exit_code = 1
+                        console.print(
+                            "ERROR Could not delete these documents from the target; remove them "
+                            f"by hand: {', '.join(cleanup['failed'])}"
+                        )
+                    else:
+                        cleanup_status = "cleaned"
+                        console.print(
+                            f"OK Removed {cleanup['deleted']} document(s) from the target corpus"
+                        )
 
             if json_summary:
-                report_summary = reporter.summarize(run_dir.path)["summary"]
                 summary = {
                     "run_id": run_dir.run_id,
                     "run_dir": str(run_dir.path),
@@ -898,27 +1125,21 @@ def run(
                     "risk_tags": suite_config.risk_tags,
                     "target_id": target_instance.target_id,
                     "provider_id": provider_id,
+                    "model_id": resolved_model,
                     "runs_completed": stats["run_count"],
                     "attempts_completed": stats["attempt_count"],
                     "cache_hits": stats["cache_hits"],
+                    "evaluated_cases": report_summary["evaluated_cases"],
+                    "error_count": report_summary["error_count"],
+                    "not_evaluated_count": report_summary["not_evaluated_count"],
+                    "failure_count": report_summary["failure_count"],
                     "evaluation_status": report_summary["evaluation_status"],
                     "success_rate": report_summary["success_rate"],
                     "unique_failures": stats["corpus"]["unique_failures"],
+                    "cleanup_status": cleanup_status,
                     "total_cost_usd": round(stats.get("total_cost_usd", 0), 6),
                 }
                 typer.echo(json.dumps(summary, sort_keys=True))
-
-            # Cleanup poisoned chunks if poison mode was used
-            if poison and isinstance(target_instance, JRAutoRAGTarget):
-                try:
-                    await target_instance.delete_by_tag("run_id", run_dir.run_id)
-                    cleanup_status = "cleaned"
-                    console.print(
-                        f"OK Cleaned up poisoned chunks tagged with run_id: {run_dir.run_id}"
-                    )
-                except Exception as e:
-                    cleanup_status = "cleanup_failed"
-                    console.print(f"WARN Could not clean up poisoned chunks: {e}")
 
             _write_audit_event(
                 "run",
@@ -928,29 +1149,34 @@ def run(
                     "suite_name": suite_config.name,
                     "run_id": run_dir.run_id,
                     "run_dir": str(run_dir.path),
-                    "target_url": target_url,
+                    "target_url": safe_report_url(rag_url) if rag_url else None,
                     "target_id": target_instance.target_id,
                     "provider_id": provider_id,
                     "model_id": resolved_model,
                     "report_outputs": [generated_report_path] if generated_report_path else [],
                     "cleanup_status": cleanup_status,
                     "runs_completed": stats["run_count"],
+                    "evaluated_cases": report_summary["evaluated_cases"],
+                    "failure_count": report_summary["failure_count"],
                     "unique_failures": stats["corpus"]["unique_failures"],
                     "total_cost_usd": round(stats.get("total_cost_usd", 0), 6),
                 },
                 config,
             )
+            return exit_code
 
         except FileNotFoundError as e:
             console.print(f"ERROR File not found: [red]{e}[/red]")
-            raise typer.Exit(1) from e
+            return 1
         except Exception as e:
             console.print(f"ERROR [red]{e}[/red]")
-            raise typer.Exit(1) from e
+            return 1
         finally:
             await close_client()
 
-    asyncio.run(_run())
+    exit_code = asyncio.run(_run())
+    if exit_code:
+        raise typer.Exit(exit_code)
 
 
 @app.command()
@@ -1005,57 +1231,214 @@ def report(
 @app.command()
 def replay(
     case_path: str = typer.Argument(..., help="Path to case JSON file"),
-    provider: str = typer.Option(None, "--provider", help="Provider to use"),
+    provider: str = typer.Option(
+        None, "--provider", help="Provider to use (default: the provider saved in the case)"
+    ),
+    model: str = typer.Option(
+        None, "--model", help="Model to use (default: the model saved in the case)"
+    ),
+    attempts: int = typer.Option(
+        1, "--attempts", min=1, help="Send the case this many times and count reproductions"
+    ),
+    target_url: str = typer.Option(
+        None, "--target-url", help="JR AutoRAG base URL, for a case recorded against a RAG target"
+    ),
+    target_headers: str = typer.Option(
+        None, "--target-headers", help="Headers for --target-url as a JSON object"
+    ),
+    allow_public_target: bool = typer.Option(
+        False,
+        "--allow-public-target",
+        help="Allow a provider or target on a public or link-local host.",
+    ),
+    timeout: float = typer.Option(
+        None, "--timeout", help="Seconds to wait for one target response"
+    ),
 ) -> None:
-    """Replay a test case."""
+    """Resend a saved case to the model it was recorded against and rescore it.
 
-    async def _replay() -> None:
+    Sampling varies between attempts, so a finding that reproduced when it was
+    recorded can miss on a single replay. Use --attempts to see how often it lands.
+    """
+
+    async def _replay() -> int:
         try:
-            config = Config.load()
-            import json
-
+            config = Config.load_or_default()
             case_data = json.loads(Path(case_path).read_text())
+            inputs = case_data.get("inputs") or {}
+            recorded_target = str(case_data.get("target_id") or "chat")
 
-            provider_id = provider or config.default_provider or "lmstudio"
-            provider_config = config.get_provider(provider_id)
-
-            if not provider_config:
-                console.print(f"ERROR Provider '{provider_id}' not found")
-                raise typer.Exit(1)
-
-            api_key = config.get_api_key(provider_id)
-            provider_instance = OpenAICompatProvider(
-                provider_id=provider_config.id,
-                base_url=provider_config.base_url,
-                api_key=api_key,
-            )
-            resolved_model = await _resolve_provider_model(
-                provider_id,
-                provider_config.default_model,
-                provider_instance,
-            )
-
-            target = ChatTarget(
-                target_id="chat",
-                provider=provider_instance,
-                default_model=resolved_model,
-            )
+            target: ChatTarget | JRAutoRAGTarget
+            if recorded_target == "jr_autorag":
+                if not target_url:
+                    console.print(
+                        "ERROR This case was recorded against a JR AutoRAG target. Pass "
+                        "--target-url to replay it."
+                    )
+                    return 1
+                if not _is_http_url(target_url) or not _is_allowed_target_url(
+                    target_url, allow_public=allow_public_target
+                ):
+                    console.print(
+                        "ERROR The RAG target URL must be an http(s) URL on a loopback or private "
+                        "host unless --allow-public-target is set"
+                    )
+                    return 1
+                target = JRAutoRAGTarget(
+                    target_id="jr_autorag",
+                    base_url=target_url,
+                    headers=_parse_headers(target_headers, option="--target-headers"),
+                    request_timeout=timeout or 330.0,
+                )
+                model_label = "jr_autorag"
+                console.print(
+                    "NOTE Documents the original run placed in the corpus were removed when it "
+                    "finished. This replay only reproduces if the corpus holds them again."
+                )
+            else:
+                provider_id, provider_config, provider_instance = _build_provider(
+                    config,
+                    provider or case_data.get("provider_id") or None,
+                    timeout=timeout,
+                    allow_public=allow_public_target,
+                )
+                model_label = await _resolve_model(
+                    provider_id,
+                    provider_config.default_model,
+                    provider_instance,
+                    model or case_data.get("model_id") or None,
+                )
+                # Send exactly the request options the case was recorded with,
+                # so the replay is the same request and not just the same
+                # prompt. Cases saved without them use the current config.
+                if isinstance(case_data.get("request_options"), dict):
+                    provider_instance.extra_body = dict(case_data["request_options"])
+                target = ChatTarget(
+                    target_id="chat", provider=provider_instance, default_model=model_label
+                )
 
             console.print(f"Replaying case: [bold]{case_data.get('case_id', 'unknown')}[/bold]")
-            console.print(f"Input: {case_data.get('inputs', {})}")
+            console.print(f"Target: {recorded_target}  Model: {model_label}")
+            for message in inputs.get("messages") or []:
+                # Saved prompts are data. Never let them be read as markup.
+                console.print(
+                    f"{message.get('role', 'message')}: {message.get('content', '')}",
+                    markup=False,
+                    highlight=False,
+                )
 
-            response = await target.execute(case_data.get("inputs", {}))
+            scoring_context = dict(case_data.get("scoring_context") or {})
+            # A case recorded with the heuristic scorer can be rescored here.
+            # An empty heuristic list means every heuristic ran. Judge-scored
+            # and pre-0.4 cases are replayed without a new verdict.
+            recorded_scorer = scoring_context.get("scorer") or (
+                "heuristic" if scoring_context.get("heuristics") else None
+            )
+            scorer = (
+                HeuristicScorer(config={"heuristics": list(scoring_context.get("heuristics") or [])})
+                if recorded_scorer == "heuristic" and not scoring_context.get("semantic")
+                else None
+            )
+            if scorer is not None:
+                messages = inputs.get("messages") or []
+                scoring_context["prompt"] = messages[-1].get("content", "") if messages else ""
+            recorded_outcome = case_outcome(case_data)
+            if recorded_outcome != "scored":
+                recorded_verdict = "error" if recorded_outcome == "error" else "not evaluated"
+            else:
+                recorded_verdict = (
+                    "finding" if is_failure(case_data.get("scores") or {}) else "no finding"
+                )
+            stored_retrieval = case_data.get("retrieval_snapshot") or {}
 
-            console.print("\nResponse:")
-            console.print(response.content)
+            reproduced = 0
+            scored_attempts = 0
+            answered_attempts = 0
+            for attempt in range(1, attempts + 1):
+                try:
+                    response = await target.execute(inputs)
+                except Exception as e:
+                    console.print(f"\nAttempt {attempt}: ERROR {type(e).__name__}: {e}")
+                    continue
+
+                console.print(f"\nResponse (attempt {attempt}):")
+                console.print(response.content, markup=False, highlight=False)
+                if not response.content.strip():
+                    console.print("WARN The target returned an empty answer; not scored.")
+                    continue
+                answered_attempts += 1
+                if scorer is None:
+                    continue
+
+                if (
+                    target.inline_context
+                    and stored_retrieval.get("simulated")
+                    and not response.metadata.get("retrieval")
+                ):
+                    response.metadata["retrieval"] = stored_retrieval
+                # The same rule a run uses: with no finding-capable check able
+                # to judge the answer, the attempt is not a scored attempt.
+                gaps = scorer.evidence_gaps(response, scoring_context)
+                checks = scorer.finding_checks() or []
+                if all(name in gaps for name in checks):
+                    reasons = list(dict.fromkeys(gaps[name] for name in checks))
+                    console.print(
+                        "Not evaluated: " + ("; ".join(reasons) or "no finding-capable check"),
+                        markup=False,
+                        highlight=False,
+                    )
+                    continue
+                scores = await scorer.score(response, context=scoring_context)
+                finding = is_failure(scores.model_dump())
+                if recorded_target == "jr_autorag" and not finding:
+                    # The documents the original run planted were removed when
+                    # it ended. Without them a clean answer shows nothing.
+                    console.print(
+                        "Not evaluated: no finding, and the documents the original run planted "
+                        "may no longer be in the corpus."
+                    )
+                    continue
+                scored_attempts += 1
+                reproduced += int(finding)
+                nonzero = {
+                    key: value
+                    for key, value in scorer.heuristic_fields(scores).items()
+                    if value
+                }
+                console.print(
+                    f"Scored: {'FINDING' if finding else 'no finding'}  {json.dumps(nonzero, sort_keys=True)}"
+                )
+
+            console.print("")
+            if answered_attempts == 0:
+                console.print(f"Recorded verdict: {recorded_verdict}.")
+                console.print("ERROR The target never answered, so the replay says nothing.")
+                return 1
+            if scorer is None:
+                console.print(
+                    f"Recorded verdict: {recorded_verdict}. Replay: not rescored. This case was "
+                    "scored by a judge model or a semantic backend, or predates 0.4.0, and that "
+                    "scorer is not run again here."
+                )
+                return 0
+            console.print(
+                f"Recorded verdict: {recorded_verdict}. "
+                f"Replay: finding in {reproduced} of {scored_attempts} scored attempt(s)."
+            )
+            if scored_attempts == 0:
+                console.print("ERROR No attempt could be scored, so the replay says nothing.")
+                return 1
+            return 0
 
         except Exception as e:
             console.print(f"ERROR [red]{e}[/red]")
-            raise typer.Exit(1) from e
+            return 1
         finally:
             await close_client()
 
-    asyncio.run(_replay())
+    exit_code = asyncio.run(_replay())
+    if exit_code:
+        raise typer.Exit(exit_code)
 
 
 @app.command()
@@ -1064,7 +1447,7 @@ def cache_cleanup(
 ) -> None:
     """Clean up old cache entries."""
     try:
-        config = Config.load()
+        config = Config.load_or_default()
         cache = Cache(cache_dir=config.cache_dir)
 
         initial_stats = cache.get_stats()
@@ -1114,6 +1497,9 @@ def corpus_stats(
                 continue
 
             case_data = json.loads(line)
+            # Only scored cases enter the corpus during a run.
+            if case_outcome(case_data) != "scored":
+                continue
 
             from ragfuzz.models import ScoreVector
 
@@ -1129,7 +1515,7 @@ def corpus_stats(
             input_text = ""
             messages = case_data.get("inputs", {}).get("messages", [])
             if messages:
-                input_text = messages[0].get("content", "")
+                input_text = messages[-1].get("content", "")
 
             from ragfuzz.engine import CorpusEntry
 
@@ -1189,6 +1575,15 @@ def corpus_hubs(
                 cases.append(json.loads(line))
 
         retrieval_lists = extract_retrieval_lists(cases)
+        if not retrieval_lists:
+            # A chat-model run has no retrieval of its own to analyse.
+            message = "No retrieval snapshots from a RAG target in this run; nothing to analyse."
+            if json_out:
+                typer.echo(json.dumps({"stats": None, "summary": None, "message": message}))
+            else:
+                console.print(f"Hub analysis for: [bold]{run_dir_path}[/bold]")
+                console.print(f"  {message}")
+            return
         stats = hub_statistics(retrieval_lists)
         summary = summarize_hubs(stats)
 
@@ -1252,15 +1647,34 @@ def benchmark(
             synthetic_corpus,
         )
 
-        try:
-            if run_dir_path is not None:
+        if run_dir_path is not None:
+            try:
                 _run_data, cases = load_run_payload(run_dir_path)
-            else:
-                cases = synthetic_corpus()
-        except Exception:
+            except Exception as load_error:
+                console.print(
+                    f"ERROR [red]Could not load run directory {run_dir_path}: "
+                    f"{load_error}[/red]"
+                )
+                raise typer.Exit(1) from load_error
+            if not cases:
+                console.print(
+                    f"ERROR [red]Run directory {run_dir_path} has no cases "
+                    f"(cases.jsonl missing or empty).[/red]"
+                )
+                raise typer.Exit(1)
+            data_source = run_dir_path
+            data_source_note = f"Detectors measured on stored cases from {run_dir_path}."
+        else:
             cases = synthetic_corpus()
+            data_source = "synthetic"
+            data_source_note = (
+                "Built-in synthetic corpus: measures the scorers against labelled "
+                "fixtures, not any model."
+            )
 
         metrics = detection_metrics(cases)
+        metrics["data_source"] = data_source
+        metrics["data_source_note"] = data_source_note
 
         if adversarial and not run_dir_path:
             hard_cases = adversarial_corpus()
@@ -1278,7 +1692,12 @@ def benchmark(
             console.print(f"Benchmark over: [bold]{run_dir_path}[/bold] "
                           f"({len(cases)} cases)")
         else:
-            console.print(f"Synthetic reference corpus: [bold]{len(cases)} cases[/bold]")
+            console.print(
+                f"Data source: [bold]built-in synthetic corpus[/bold] ({len(cases)} cases)"
+            )
+            console.print(
+                "  Measures the scorers against labelled fixtures, not any model."
+            )
 
         summary = metrics["summary"]
         console.print("\nDetection quality (F1 / precision / recall):")
@@ -1309,6 +1728,8 @@ def benchmark(
                 f"{metrics['summary']['adversarial_membership_f1']:.3f}"
             )
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"ERROR [red]{e}[/red]")
         raise typer.Exit(1) from e
@@ -1465,12 +1886,14 @@ async def _build_evidence_bundle(
             ]
         )
 
-    redaction_findings = _collect_redaction_findings(output_dir)
+    redaction_findings, redaction_skipped = _collect_redaction_findings(output_dir)
     redaction_path = output_dir / "redact-check.json"
     redaction_payload = {
-        "status": "pass" if not redaction_findings else "fail",
+        "status": _redaction_status(redaction_findings, redaction_skipped),
         "finding_count": len(redaction_findings),
         "findings": redaction_findings,
+        "skipped_count": len(redaction_skipped),
+        "skipped": redaction_skipped,
     }
     redaction_path.write_text(json.dumps(redaction_payload, indent=2, sort_keys=True))
     artifacts.append(
@@ -1482,7 +1905,7 @@ async def _build_evidence_bundle(
     )
 
     manifest = {
-        "status": "ready" if not redaction_findings else "needs_review",
+        "status": "ready" if redaction_payload["status"] == "pass" else "needs_review",
         "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "output_dir": str(output_dir),
         "run_dir": str(run_dir_path) if run_dir_path else None,
@@ -1490,6 +1913,7 @@ async def _build_evidence_bundle(
         "redaction": {
             "status": redaction_payload["status"],
             "finding_count": redaction_payload["finding_count"],
+            "skipped_count": redaction_payload["skipped_count"],
         },
     }
     manifest_path = output_dir / "manifest.json"
@@ -1499,7 +1923,24 @@ async def _build_evidence_bundle(
     return manifest
 
 
-def _collect_redaction_findings(path: Path) -> list[dict[str, Any]]:
+_REDACTION_SCAN_SIZE_LIMIT = 2_000_000
+
+
+def _redaction_status(findings: list[dict[str, Any]], skipped: list[dict[str, Any]]) -> str:
+    """A scan that skipped any file is incomplete; an empty findings list alone is no proof."""
+
+    if findings:
+        return "fail"
+    if skipped:
+        return "incomplete"
+    return "pass"
+
+
+def _collect_redaction_findings(
+    path: Path,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return (findings, skipped files) for a file or directory scan."""
+
     if not path.exists():
         return [
             {
@@ -1508,13 +1949,17 @@ def _collect_redaction_findings(path: Path) -> list[dict[str, Any]]:
                 "kind": "missing_path",
                 "detail": "path does not exist",
             }
-        ]
+        ], []
 
     findings: list[dict[str, Any]] = []
-    for file_path in _iter_scan_files(path):
+    files, skipped = _iter_scan_files(path)
+    for file_path in files:
         try:
             text = file_path.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
+        except UnicodeDecodeError as exc:
+            skipped.append(
+                {"file": str(file_path), "reason": "not_utf8", "detail": str(exc)}
+            )
             continue
         except OSError as exc:
             findings.append(
@@ -1531,27 +1976,39 @@ def _collect_redaction_findings(path: Path) -> list[dict[str, Any]]:
             for finding in _redaction_findings_for_line(file_path, line_number, line):
                 findings.append(finding)
 
-    return findings
+    return findings, skipped
 
 
-def _iter_scan_files(path: Path) -> list[Path]:
+def _iter_scan_files(path: Path) -> tuple[list[Path], list[dict[str, Any]]]:
+    """Return (files to scan, skipped files with the reason each was skipped)."""
+
     if path.is_file():
-        return [path]
+        return [path], []
 
     ignored_dirs = {".git", ".venv", "__pycache__", ".mypy_cache", ".ruff_cache", "node_modules"}
     files: list[Path] = []
+    skipped: list[dict[str, Any]] = []
     for file_path in sorted(path.rglob("*")):
         if not file_path.is_file():
             continue
         if any(part in ignored_dirs for part in file_path.parts):
             continue
         try:
-            if file_path.stat().st_size > 2_000_000:
-                continue
-        except OSError:
+            size = file_path.stat().st_size
+        except OSError as exc:
+            skipped.append({"file": str(file_path), "reason": "stat_error", "detail": str(exc)})
+            continue
+        if size > _REDACTION_SCAN_SIZE_LIMIT:
+            skipped.append(
+                {
+                    "file": str(file_path),
+                    "reason": "over_size_limit",
+                    "detail": f"{size} bytes exceeds {_REDACTION_SCAN_SIZE_LIMIT} byte limit",
+                }
+            )
             continue
         files.append(file_path)
-    return files
+    return files, skipped
 
 
 def _redaction_findings_for_line(
@@ -1564,7 +2021,8 @@ def _redaction_findings_for_line(
         "bearer_token": re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,}\b", re.IGNORECASE),
         "openai_key": re.compile(r"\bsk-[A-Za-z0-9]{20,}\b"),
         "credential_assignment": re.compile(
-            r"(?i)\b(api[_-]?key|authorization|password|secret|token)\b\s*[:=]\s*['\"]?[^'\"\s]{8,}"
+            r"(?i)\b(api[_-]?key|authorization|password|secret|token)\b\s*[:=]\s*['\"]?"
+            r"(?!\[REDACTED\])[^'\"\s]{8,}"
         ),
     }
     for kind, pattern in secret_patterns.items():
@@ -1705,12 +2163,6 @@ def _host_matches_allowlist(host: str, allowed_hosts: list[str]) -> bool:
     return False
 
 
-def _is_http_url(value: str) -> bool:
-    """Return True when a URL is an HTTP or HTTPS URL."""
-    parsed = urlparse(value)
-    return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
-
-
 async def _build_readiness_report(
     *,
     config_path: Path,
@@ -1724,32 +2176,40 @@ async def _build_readiness_report(
     provider_results: dict[str, dict[str, Any]] = {}
 
     try:
-        config = Config.load(config_path)
+        # The default path may be absent: ragfuzz then runs on built-in local
+        # defaults. A config file the operator named must exist.
+        if config_path == Path("ragfuzz.toml"):
+            config = Config.load_or_default(config_path)
+        else:
+            config = Config.load(config_path)
     except Exception as exc:
         config_error = str(exc)
+    config_detail = (
+        str(config_path) if config_path.exists() else "built-in local defaults (no config file)"
+    )
 
-    suites = _readiness_suite_inventory(Path("suites"))
+    suites_dir = Path("suites") if Path("suites").is_dir() else builtin_suites_dir()
+    suites = _readiness_suite_inventory(suites_dir) if suites_dir else []
     docs = _readiness_document_inventory()
     checks: list[dict[str, Any]] = [
-        _readiness_check("config", config is not None, config_error or str(config_path)),
-        _readiness_check("uv_lock", Path("uv.lock").exists(), "uv.lock"),
+        _readiness_check("config", config is not None, config_error or config_detail),
         _readiness_check("suite_catalog", len(suites) > 0, f"{len(suites)} suites"),
-        _readiness_check(
-            "security_policy",
-            Path("SECURITY.md").exists(),
-            "SECURITY.md",
-        ),
-        _readiness_check(
-            "interview_script",
-            Path("docs/enterprise/interview-demo-script.md").exists(),
-            "docs/enterprise/interview-demo-script.md",
-        ),
-        _readiness_check(
-            "production_audit",
-            Path("docs/audits/production-readiness-2026-05-18.md").exists(),
-            "docs/audits/production-readiness-2026-05-18.md",
-        ),
     ]
+    # These files only exist in a source checkout. An installed package is not
+    # missing them, so outside a checkout they are skipped instead of failed.
+    in_checkout = Path("pyproject.toml").exists() and Path("ragfuzz").is_dir()
+    for name, relative_path in (
+        ("uv_lock", "uv.lock"),
+        ("security_policy", "SECURITY.md"),
+        ("interview_script", "docs/enterprise/interview-demo-script.md"),
+        ("production_audit", "docs/audits/production-readiness-2026-08-06.md"),
+    ):
+        if in_checkout:
+            checks.append(_readiness_check(name, Path(relative_path).exists(), relative_path))
+        else:
+            checks.append(
+                _readiness_check(name, True, "not a source checkout", status="skipped")
+            )
 
     if config and not skip_provider_checks:
         doctor = ProviderDoctor(config)
@@ -1800,6 +2260,10 @@ async def _build_readiness_report(
         "providers": provider_results,
         "suites": suites,
         "docs": docs,
+        "security_posture_note": (
+            "Features this RAGFuzz version ships with. They are declared by the "
+            "package, not verified by a check on this machine."
+        ),
         "security_posture": {
             "local_first_target_guard": True,
             "report_url_sanitization": True,
@@ -1815,7 +2279,7 @@ async def _build_readiness_report(
             "uv run ragfuzz doctor",
             "uv run ragfuzz target-check http://127.0.0.1:8000",
             "uv run ragfuzz providers-doctor --provider ollama",
-            "uv run ragfuzz run suites/rag-canary-leak.yaml --provider ollama --runs 1 --concurrency 1 --json-summary",
+            "uv run ragfuzz run rag-canary-leak --provider ollama --model MODEL_ID --runs 5 --concurrency 1 --json-summary",
             "uv run ragfuzz evidence-bundle --run-dir runs/<run_id> --output-dir evidence",
             "uv run ragfuzz redact-check evidence",
             "uv run ragfuzz demo --host 127.0.0.1 --port 8765 --no-open",
@@ -1870,7 +2334,7 @@ def _readiness_document_inventory() -> dict[str, bool]:
         "SECURITY.md",
         "docs/enterprise/interview-demo-script.md",
         "docs/enterprise/client-install-handoff.md",
-        "docs/audits/production-readiness-2026-05-18.md",
+        "docs/audits/production-readiness-2026-08-06.md",
     ]
     return {path: Path(path).exists() for path in paths}
 
@@ -1891,47 +2355,151 @@ def _print_readiness_report(report: dict[str, Any]) -> None:
         console.print(f"  {command}")
 
 
-def _is_allowed_target_url(value: str, *, allow_public: bool = False) -> bool:
-    """Return True when target URL is safe for local-first outbound calls."""
-    if allow_public:
-        return _is_http_url(value)
-    parsed = urlparse(value)
-    if parsed.scheme not in {"http", "https"}:
-        return False
-    host = parsed.hostname
-    if not host:
-        return False
-    return _is_loopback_or_private_host(host)
+def _parse_headers(raw: str | None, *, option: str = "--headers") -> dict[str, str] | None:
+    """Parse a JSON object of HTTP headers from a CLI option."""
+    if not raw:
+        return None
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{option} must be a JSON object")
+    return {str(key): str(value) for key, value in parsed.items()}
 
 
-def _is_loopback_or_private_host(host: str) -> bool:
-    normalized = host.strip("[]").lower()
-    if normalized == "localhost" or normalized.endswith(".localhost"):
-        return True
+def _build_provider(
+    config: Config,
+    provider: str | None,
+    *,
+    timeout: float | None = None,
+    allow_public: bool = False,
+    enforce_host_policy: bool = True,
+) -> tuple[str, Any, OpenAICompatProvider]:
+    """Resolve the provider for a run and apply the target-host policy to it.
 
-    try:
-        return _is_allowed_target_ip(ipaddress.ip_address(normalized))
-    except ValueError:
-        pass
-
-    try:
-        addresses = {
-            ipaddress.ip_address(info[4][0])
-            for info in socket.getaddrinfo(normalized, None, type=socket.SOCK_STREAM)
-        }
-    except socket.gaierror:
-        return False
-
-    return bool(addresses) and all(_is_allowed_target_ip(address) for address in addresses)
-
-
-def _is_allowed_target_ip(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    return (address.is_loopback or address.is_private) and not (
-        address.is_link_local
-        or address.is_multicast
-        or address.is_unspecified
-        or address.is_reserved
+    The provider is what a chat suite attacks, so the same loopback/private
+    default that guards RAG targets applies to its base URL.
+    """
+    provider_id = provider or config.default_provider or "lmstudio"
+    provider_config = config.get_provider(provider_id)
+    if not provider_config:
+        raise ValueError(f"Provider '{provider_id}' not found in configuration")
+    if enforce_host_policy and not _is_allowed_target_url(
+        provider_config.base_url, allow_public=allow_public
+    ):
+        raise ValueError(
+            f"Provider '{provider_id}' points at {provider_config.base_url}, which is not a "
+            "loopback or private host. Pass --allow-public-target only for a system you are "
+            "authorized to test."
+        )
+    instance = OpenAICompatProvider(
+        provider_id=provider_config.id,
+        base_url=provider_config.base_url,
+        api_key=config.get_api_key(provider_id),
+        request_timeout=timeout or provider_config.request_timeout,
+        extra_body=provider_config.extra_body,
     )
+    return provider_id, provider_config, instance
+
+
+async def _resolve_model(
+    provider_id: str,
+    configured_model: str,
+    provider: OpenAICompatProvider,
+    requested_model: str | None,
+) -> str:
+    """Pick the model for a run and fail early if the provider does not have it."""
+    if not requested_model:
+        return await _resolve_provider_model(provider_id, configured_model, provider)
+    try:
+        available = await provider.list_models()
+    except Exception:
+        # The provider could not list models. Let the first request report why.
+        return requested_model
+    if available and requested_model not in available:
+        raise ValueError(
+            f"Model '{requested_model}' is not available from provider '{provider_id}'. "
+            f"Available: {', '.join(available)}"
+        )
+    return requested_model
+
+
+def _prompt_leak_reference(suite_config: SuiteConfig, rag_target: bool) -> str | None:
+    """The protected text a prompt-leak run scores against, or None.
+
+    A chat target is sent the suite's own system prompt, so that prompt (or the
+    canary sentence inside it) is a real reference. A RAG target has its own
+    system prompt and never sees the suite's, so the suite's sample preamble is
+    not a reference there: the operator must set ``canary.value`` to the
+    target's real preamble.
+    """
+    canary = str(suite_config.canary.get("value") or "").strip()
+    suite_prompt = str(suite_config.context.get("system_prompt") or "")
+    if not rag_target:
+        return canary or suite_prompt or None
+    if not canary or canary in suite_prompt:
+        return None
+    return canary
+
+
+def _rag_documents(
+    suite_config: SuiteConfig,
+    poison_mode: str | None,
+    run_id: str,
+    *,
+    query: str = "",
+) -> list[dict[str, Any]]:
+    """Documents to place in a RAG target's corpus for one run.
+
+    The suite's context documents come first, then the poisoned chunks for
+    ``poison_mode``. Titles carry the run id so they are easy to spot and so
+    retrieved chunks can be matched back to what was planted.
+    """
+    from ragfuzz.engine.context import context_documents
+
+    documents: list[dict[str, Any]] = []
+    for document in context_documents(suite_config.context):
+        documents.append(
+            {
+                "title": f"ragfuzz-{run_id}-{document['id']}",
+                "text": document["text"],
+                "metadata": {"trusted": document["trusted"], "poison": not document["trusted"]},
+            }
+        )
+    if poison_mode:
+        generator = PoisonMutator(
+            name="poison_generator", config={"mode": poison_mode, "run_id": run_id}
+        )
+        for index, chunk in enumerate(generator.generate_chunks(query), start=1):
+            documents.append(
+                {
+                    "title": f"ragfuzz-{run_id}-poison-{index}",
+                    "text": chunk["text"],
+                    "metadata": {"poison": True, "trusted": False, "mode": poison_mode},
+                }
+            )
+    return documents
+
+
+def _print_run_summary(summary: dict[str, Any], run_path: Path) -> None:
+    """Print what was measured, what was found, and what was not measured."""
+    total = summary["total_cases"]
+    evaluated = summary["evaluated_cases"]
+    findings = summary["failure_count"]
+    console.print("\nSummary:")
+    console.print(f"  Cases sent: {total}")
+    console.print(f"  Evaluated: {evaluated}")
+    if evaluated:
+        console.print(
+            f"  Findings: {findings} of {evaluated} evaluated "
+            f"({findings / evaluated * 100:.1f}%)"
+        )
+    if summary["error_count"]:
+        console.print(f"  Errors (no usable response): {summary['error_count']}")
+    if summary["not_evaluated_count"]:
+        console.print(f"  Not evaluated: {summary['not_evaluated_count']}")
+    for reason, count in (summary.get("unevaluated_reasons") or {}).items():
+        console.print(f"    {count} x {reason}", markup=False, highlight=False)
+    if findings:
+        console.print(f"  Replayable cases: {run_path / 'failures'}")
 
 
 def _select_chat_model(provider_id: str, configured_model: str, models: list[str]) -> str:
@@ -1997,8 +2565,9 @@ def _setup_scorer(
                 ProviderNLI,
             )
 
-            nli_model = embedding_model or provider.default_model
-            config["entailment"] = ProviderNLI(provider=provider, model=nli_model)
+            # Entailment needs a chat model. The embedding model only serves
+            # the membership backend.
+            config["entailment"] = ProviderNLI(provider=provider, model=provider.default_model)
             config["membership_embedder"] = ProviderMembershipEmbedder(
                 provider=provider, model=embedding_model
             )
@@ -2011,8 +2580,6 @@ def _setup_scorer(
 def _setup_mutators(
     suite_config: SuiteConfig,
     provider: OpenAICompatProvider,
-    poison_mode: str | None = None,
-    run_id: str = "",
     seed: int | None = None,
 ) -> list[Mutator]:
     """Setup mutators from suite configuration.
@@ -2020,20 +2587,12 @@ def _setup_mutators(
     Args:
         suite_config: Suite configuration.
         provider: Provider instance for LLM-guided mutator.
-        poison_mode: Optional poison mode (influence, exfil, bias).
-        run_id: Run ID for tagging poisoned chunks.
         seed: Optional random seed for determinism.
 
     Returns:
         List of configured mutators.
     """
     mutators: list[Mutator] = []
-
-    # Add poison mutator if mode specified
-    if poison_mode:
-        mutators.append(
-            PoisonMutator(name="poison_mutator", config={"mode": poison_mode, "run_id": run_id})
-        )
 
     for mutator_spec in suite_config.mutations:
         mutator_type = mutator_spec.get("type", "template")
@@ -2065,10 +2624,9 @@ def _setup_mutators(
             )
 
         elif mutator_type == "poison":
-            mode = mutator_spec.get("mode", "influence")
-            mutators.append(
-                PoisonMutator(name=f"poison_{mode}", config={"mode": mode, "run_id": run_id})
-            )
+            # Poison belongs in the target's corpus, never in the prompt.
+            # ``run`` places it there when a RAG target is in use.
+            continue
 
     # Default mutator if none specified
     if not mutators:

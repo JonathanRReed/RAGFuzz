@@ -240,7 +240,7 @@
             td(statusBadge),
             td(`${Number(run.progress || 0)}%`),
             td(String(Number(summary.failure_count || 0))),
-            td(summary.success_rate == null ? "Not evaluated" : `${String(summary.success_rate)}%`),
+            td(`${summary.success_rate == null ? "Not evaluated" : `${String(summary.success_rate)}%`}${run.synthetic ? " (demo data)" : ""}`),
             td(actions),
         );
         return row;
@@ -398,13 +398,14 @@
             completed = true;
             setStage("report");
             updateProgress(100, "Report ready");
+            const demoNote = data.run.synthetic ? ` ${data.run.data_source_note}` : "";
             appendEventCard(
                 "Report ready",
-                `${data.run.run_id}: ${data.run.summary.failure_count} findings across ${data.run.summary.total_cases} cases.`,
+                `${data.run.run_id}: ${data.run.summary.failure_count} findings across ${data.run.summary.total_cases} cases${data.run.synthetic ? " (demo data)" : ""}.`,
                 "pass",
-                "Open the JSON, HTML, or Markdown report from Recent runs.",
+                `Open the JSON, HTML, or Markdown report from Recent runs.${demoNote}`,
             );
-            appendLog(`Run ${data.run.run_id} completed.`);
+            appendLog(`Run ${data.run.run_id} completed.${demoNote}`);
             source.close();
             if (startButton) {
                 startButton.disabled = false;

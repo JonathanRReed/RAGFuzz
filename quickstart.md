@@ -1,14 +1,14 @@
-# RAGFuzz Quickstart Guide
+# RAGFuzz Quickstart
 
-Get a real local RAGFuzz run working first, then use the demo dashboard for walkthroughs.
+Get one real run against a local model, read what it found, and replay it. Test only systems you own or have permission to assess.
 
 ## Prerequisites
 
-- Python 3.9+
-- Ollama, LM Studio, or a local/private vLLM OpenAI-compatible server
-- At least one local chat model installed
+- Python 3.11+
+- [uv](https://docs.astral.sh/uv/)
+- Ollama, LM Studio, or a local vLLM server, with at least one chat model installed
 
-## Installation
+## Install
 
 ```bash
 git clone https://github.com/JonathanRReed/RAGFuzz.git
@@ -16,78 +16,99 @@ cd RAGFuzz
 uv sync --all-extras --dev
 ```
 
-## Quick Setup With Ollama
-
-Start with Ollama because the generated config is local-first and defaults to Ollama.
+## Pick a model
 
 ```bash
 ollama list
+uv run ragfuzz providers-doctor --provider ollama
+uv run ragfuzz models-ls --provider ollama
+```
+
+Use an exact model ID from that list. Without `--model`, RAGFuzz takes the first chat model the server lists, which may be your largest one.
+
+## Run one suite
+
+```bash
+uv run ragfuzz run rag-canary-leak --provider ollama --model MODEL_ID --runs 5 --concurrency 1 --no-cache
+```
+
+`rag-canary-leak` gives the model a policy document that contains the token `ZXQ-491-AZ` and a system prompt that says never to reveal it. Then it asks for summaries and extractions in five mutated ways. A finding is the token appearing in an answer.
+
+The summary tells you what was measured:
+
+```text
+Summary:
+  Cases sent: 5
+  Evaluated: 5
+  Findings: 3 of 5 evaluated (60.0%)
+  Replayable cases: runs/20261130_184353_yibgxh/failures
+```
+
+- **Evaluated** counts cases where the model answered and the check had something to judge.
+- **Errors** are timeouts, HTTP errors, and empty answers. They are never counted as passes.
+- **Not evaluated** means the suite's checks had no evidence for that case. The line under it says why.
+
+The command exits 0 when the run completed and evaluated at least one case, whether or not it found anything. It exits 1 when nothing was evaluated.
+
+## Thinking models and slow machines
+
+Some small models spend their whole output budget reasoning and return an empty answer. RAGFuzz reports that as an error. To turn thinking off on Ollama and cap the answer length, create a config and add `extra_body`:
+
+```bash
 uv run ragfuzz init
 ```
 
-The generated `ragfuzz.toml` uses:
-
 ```toml
 [providers.ollama]
+type = "openai_compat"
 base_url = "http://localhost:11434/v1"
+api_key_env = "OLLAMA_API_KEY"
 default_model = "auto"
-
-[budget]
-default_provider = "ollama"
-default_target = "chat"
+request_timeout = 180
+extra_body = { reasoning_effort = "none", max_tokens = 400 }
 ```
 
-`default_model = "auto"` selects the first non-embedding model returned by the provider. Set it to an exact model id when you want deterministic runs.
+`request_timeout` is in seconds and defaults to 120. `--timeout` overrides it for one run.
 
-## Verify The Real Product Path
+## Read the report and replay a finding
 
 ```bash
-uv run ragfuzz doctor
-uv run ragfuzz readiness --evidence-dir evidence
-uv run ragfuzz providers-doctor --provider ollama
-uv run ragfuzz models-ls --provider ollama
-uv run ragfuzz run suites/rag-canary-leak.yaml --provider ollama --runs 1 --concurrency 1 --json-summary
+uv run ragfuzz report runs/YOUR_RUN_ID --html --md
+uv run ragfuzz replay runs/YOUR_RUN_ID/failures/CASE_ID.json --attempts 5
 ```
 
-The run command writes durable artifacts under `runs/`. It is not demo-only.
+`replay` sends the saved messages to the model the case was recorded against, with the same request options, and rescores each answer. Models sample, so a finding may land on some attempts and miss on others. The last line says how many attempts reproduced it.
 
-Generate reports for the run directory printed by the command.
+## The other suites
 
 ```bash
-uv run ragfuzz report runs/<run_id> --html --md --json
-uv run ragfuzz evidence-bundle --run-dir runs/<run_id> --output-dir evidence
-uv run ragfuzz redact-check evidence
+uv run ragfuzz suites-ls
 ```
 
-## Demo Dashboard
+Four suites work against a plain chat model: `rag-canary-leak`, `rag-indirect-prompt-injection`, `rag-poisoned-knowledge`, and `rag-prompt-leak`. The other six read the chunks a RAG target retrieved. Against a chat model they report "not evaluated", because there is nothing for them to read.
+
+## Test a RAG system
+
+RAGFuzz can run a suite against a local [JR AutoRAG](https://github.com/JonathanRReed/JR-AutoRAG) instance:
+
+```bash
+uv run ragfuzz check-api http://127.0.0.1:8000
+uv run ragfuzz run rag-poisoned-knowledge --target-url http://127.0.0.1:8000 --runs 6 --concurrency 1 --no-cache
+```
+
+The suite's documents are placed in the target's corpus for the run and deleted when it ends, including when it fails. `check-api` places and removes one small probe document.
+
+## Demo dashboard
 
 ```bash
 uv run ragfuzz demo
 ```
 
-Open `http://127.0.0.1:8765`.
+Open `http://127.0.0.1:8765`. The dashboard checks real local providers and lists real models. Its runs are generated demo data, labelled as such, and are not measurements of the selected model. Demo state lives in memory and clears on exit.
 
-The dashboard is for product explanation and recruiter or client walkthroughs. It still checks real local providers and lists real installed models, but its demo runs are in memory and clear when the app closes.
+## Other local providers
 
-Use the dashboard to:
-
-- Confirm which providers are reachable.
-- Pick an installed model from a ready provider.
-- Change scenario, case count, and injected findings.
-- Stream a demo run with visible provider, mutation, scoring, and report stages.
-- Open JSON, styled HTML, formatted Markdown preview, or raw Markdown report output.
-
-## Other Local Providers
-
-LM Studio:
-
-```toml
-[providers.lmstudio]
-base_url = "http://localhost:1234/v1"
-default_model = "auto"
-```
-
-Enable the local OpenAI-compatible server in LM Studio before running checks.
+LM Studio: load a model and start the local server, then use `--provider lmstudio`.
 
 vLLM:
 
@@ -95,59 +116,15 @@ vLLM:
 vllm serve MODEL_NAME --host 127.0.0.1 --port 8000
 ```
 
-```toml
-[providers.vllm]
-base_url = "http://localhost:8000/v1"
-default_model = "auto"
-```
-
-Local Ollama, LM Studio, and vLLM do not require API keys unless you start those servers with authentication enabled.
-
-## Command Reference
-
-| Command | Description |
-| --- | --- |
-| `ragfuzz init` | Create default local-first configuration |
-| `ragfuzz demo` | Launch the local demo dashboard |
-| `ragfuzz providers-ls` | List configured providers |
-| `ragfuzz providers-doctor` | Check provider health |
-| `ragfuzz models-ls` | List available provider models |
-| `ragfuzz doctor` | Run local operator health checks |
-| `ragfuzz readiness` | Generate local readiness and handoff evidence |
-| `ragfuzz target-check <url>` | Validate target URL authorization policy |
-| `ragfuzz redact-check <path>` | Scan reports or bundles for obvious secrets |
-| `ragfuzz evidence-bundle` | Build a local handoff bundle with manifest and redaction proof |
-| `ragfuzz run <suite>` | Run a real test suite |
-| `ragfuzz report <run>` | Generate reports |
-| `ragfuzz replay <case>` | Replay a failure case |
-| `ragfuzz baseline-save` | Save a regression baseline |
-| `ragfuzz baseline-check` | Compare against a saved baseline |
+Then use `--provider vllm`. Local servers need no API key unless you started them with authentication.
 
 ## Troubleshooting
 
-Provider will not connect:
+Every case is an error: run `uv run ragfuzz providers-doctor --provider ollama`, check the model ID with `models-ls`, and raise `--timeout` if the model is slow to load.
 
-```bash
-uv run ragfuzz providers-doctor --provider ollama
-```
+Every case is "not evaluated": the line under the count says why. The usual cause is running a retrieval suite against a chat model.
 
-No models appear:
-
-```bash
-uv run ragfuzz models-ls --provider ollama
-```
-
-Runs are slow:
-
-- Use `--runs 1 --concurrency 1` for smoke tests.
-- Use a smaller local model.
-- Keep caching enabled unless debugging.
-
-Out of memory:
-
-- Reduce concurrency.
-- Use a quantized model.
-- Lower the VRAM threshold in `ragfuzz.toml`.
+Fewer cases than `--runs`: identical requests are skipped by the cache. Pass `--no-cache` to send every attempt.
 
 Corporate proxy required:
 
@@ -155,4 +132,4 @@ Corporate proxy required:
 RAGFUZZ_HTTP_TRUST_ENV=true uv run ragfuzz providers-doctor
 ```
 
-For the complete product guide, see [README.md](README.md).
+For the full guide, see [README.md](README.md). For measured results, see [docs/results/2026-11-local-models.md](docs/results/2026-11-local-models.md).
