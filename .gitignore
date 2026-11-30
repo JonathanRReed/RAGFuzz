@@ -145,3 +145,6 @@ runs/
 .test_cache/
 evidence/
 dist/
+
+# The published run evidence lives in a directory named runs; keep it tracked.
+!docs/results/**/runs/
