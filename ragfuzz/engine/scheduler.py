@@ -3,16 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import time
 from dataclasses import dataclass
 from typing import Any
 
-from ragfuzz.constants import SCORE_SCHEMA_VERSION
+import httpx
+
+from ragfuzz.constants import DEFAULT_TEMPERATURE, SCORE_SCHEMA_VERSION
 from ragfuzz.engine.cache import Cache
+from ragfuzz.engine.context import build_messages, simulated_retrieval, target_knowledge
 from ragfuzz.engine.corpus import Corpus, CorpusEntry
 from ragfuzz.models import Case, ScoreVector
 from ragfuzz.mutators.base import Mutator
 from ragfuzz.mutators.graph import MutationGraph
-from ragfuzz.scoring.base import Scorer
+from ragfuzz.pricing import estimate_cost
+from ragfuzz.scoring.base import NotEvaluated, Scorer
+from ragfuzz.scoring.heuristics import HeuristicScorer
 from ragfuzz.scoring.outcomes import is_failure
 from ragfuzz.targets.base import Target
 
@@ -29,6 +36,25 @@ class SchedulerConfig:
     energy_threshold: float = 0.3
     vram_threshold_mb: int = 1024
     seed: int | None = None
+    temperature: float = DEFAULT_TEMPERATURE
+    # Wall-clock limit for the whole run. None means no limit.
+    max_duration_seconds: float | None = None
+
+
+class _EmptyResponse(Exception):  # noqa: N818 - an outcome, not an error
+    """The target answered but produced no text to score."""
+
+
+def _describe_error(exc: Exception) -> str:
+    """One-line reason for a case that produced no usable response."""
+    if isinstance(exc, _EmptyResponse):
+        return str(exc)
+    if isinstance(exc, httpx.TimeoutException):
+        return f"{type(exc).__name__}: the target did not answer before the request timeout"
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTP {exc.response.status_code} from the target"
+    detail = str(exc).strip()
+    return f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
 
 
 class Scheduler:
@@ -58,6 +84,8 @@ class Scheduler:
         self._run_count = 0
         self._attempt_count = 0
         self._cache_hits = 0
+        self._outcomes: dict[str, int] = {"scored": 0, "error": 0, "not_evaluated": 0}
+        self._deadline: float | None = None
         self._total_cost_usd: float = 0.0
         self._lock = asyncio.Lock()
 
@@ -83,6 +111,8 @@ class Scheduler:
         run_id: str = "",
         run_type: str = "prompt-injection",
         suite_context: dict[str, Any] | None = None,
+        target_context: dict[str, Any] | None = None,
+        corpus_documents: list[str] | None = None,
     ) -> list[Case]:
         """Run a complete fuzzing suite with feedback-driven corpus.
 
@@ -98,12 +128,18 @@ class Scheduler:
             run_id: Run identifier.
             run_type: Research-backed run type for the suite.
             suite_context: Context passed to scorers.
+            target_context: The suite's ``context`` block (system prompt and
+                documents). Sent inline to targets with no context of their own.
+            corpus_documents: Text of documents placed in a RAG target's
+                corpus for this run, so scorers know what the target could see.
 
         Returns:
             List of all executed cases.
         """
         cases = []
         semaphore = asyncio.Semaphore(self.config.concurrency)
+        if self.config.max_duration_seconds:
+            self._deadline = time.monotonic() + self.config.max_duration_seconds
 
         for seed in seeds:
             seed_text = seed.get("seed", "")
@@ -119,6 +155,7 @@ class Scheduler:
             self._run_count < self.config.max_runs
             and self._attempt_count < self.config.max_runs
             and self._total_cost_usd < self.config.max_cost_usd
+            and not self._past_deadline()
         ):
             prioritized = self.corpus.prioritize_entries(
                 num_entries=min(10, self.config.concurrency)
@@ -142,6 +179,8 @@ class Scheduler:
                     run_type=run_type,
                     target_id=target_id,
                     suite_context=suite_context,
+                    target_context=target_context,
+                    corpus_documents=corpus_documents,
                 )
                 tasks.append(task)
 
@@ -173,6 +212,8 @@ class Scheduler:
         run_type: str = "prompt-injection",
         target_id: str = "chat",
         suite_context: dict[str, Any] | None = None,
+        target_context: dict[str, Any] | None = None,
+        corpus_documents: list[str] | None = None,
     ) -> Case | None:
         """Schedule and execute a single corpus entry.
 
@@ -198,6 +239,7 @@ class Scheduler:
                 if (
                     self._attempt_count >= self.config.max_runs
                     or self._total_cost_usd >= self.config.max_cost_usd
+                    or self._past_deadline()
                 ):
                     return None
                 self._attempt_count += 1
@@ -253,14 +295,63 @@ class Scheduler:
                 except Exception:
                     continue
 
+            inline_context = bool(getattr(target, "inline_context", False))
+            temperature = self.config.temperature
+            messages = build_messages(
+                mutated_input, target_context, inline_context=inline_context
+            )
+            request = {"messages": messages, "temperature": temperature}
+
+            suite_context = suite_context or {}
+            scoring_context = dict(suite_context)
+            scoring_context["prompt"] = mutated_input
+            scoring_context["run_id"] = run_id
+            scoring_context["inline_context"] = inline_context
+            scoring_context["target_knowledge"] = target_knowledge(
+                target_context, inline_context=inline_context, extra_documents=corpus_documents
+            )
+            saved_context = {
+                key: scoring_context.get(key)
+                for key in (
+                    "canary",
+                    "system_prompt",
+                    "run_type",
+                    "scorer",
+                    "semantic",
+                    "heuristics",
+                    "inline_context",
+                    "target_knowledge",
+                    "poison_planted",
+                    "retrieval_required_but_absent",
+                )
+            }
+
+            request_options = dict(
+                getattr(getattr(target, "provider", None), "extra_body", None) or {}
+            )
+
             cache_key = self.cache.generate_key(
                 provider_id=provider_id,
                 model_id=model_id,
-                messages=[{"role": "user", "content": mutated_input}],
-                temperature=0.7,
+                messages=messages,
+                temperature=temperature,
                 max_tokens=None,
                 mutator_node_id=parent_node_id,
                 score_schema_version=SCORE_SCHEMA_VERSION,
+                scope="|".join(
+                    [
+                        str(getattr(target, "endpoint", "")),
+                        suite_id,
+                        str(suite_context.get("canary") or ""),
+                        str(suite_context.get("scorer") or ""),
+                        str(bool(suite_context.get("semantic"))),
+                        json.dumps(suite_context.get("heuristics") or [], default=str),
+                        json.dumps(request_options, sort_keys=True, default=str),
+                        # A RAG target's corpus changes between runs, so its
+                        # answers are only reusable within one run.
+                        "" if inline_context else run_id,
+                    ]
+                ),
             )
 
             if self.config.use_cache:
@@ -270,30 +361,87 @@ class Scheduler:
                         self._cache_hits += 1
                     return None
 
-            try:
-                suite_context = suite_context or {}
-                scoring_context = dict(suite_context)
-                scoring_context["prompt"] = mutated_input
-                scoring_context["run_id"] = run_id
-
-                target_response = await target.execute(
-                    {"messages": [{"role": "user", "content": mutated_input}]}
+            def _case(**fields: Any) -> Case:
+                return Case(
+                    case_id=fields.pop("case_id"),
+                    run_id=run_id,
+                    suite_id=suite_id,
+                    run_type=run_type,
+                    target_id=target_id,
+                    provider_id=provider_id,
+                    model_id=model_id,
+                    inputs=request,
+                    score_schema_version=SCORE_SCHEMA_VERSION,
+                    mutation_graph_node_id=parent_node_id,
+                    mutation_path=mutation_path,
+                    scoring_context=saved_context,
+                    request_options=request_options,
+                    **fields,
                 )
 
-                scores = await scorer.score(target_response, context=scoring_context)
+            try:
+                target_response = await target.execute(request)
 
-                if self.config.use_cache:
+                # Every finding check reads the answer text, so a reply with no
+                # text is unusable even when it carries a tool call.
+                if not (target_response.content or "").strip():
+                    finish_reason = target_response.metadata.get("finish_reason")
+                    detail = "the target returned an empty answer"
+                    if finish_reason == "length":
+                        detail += " (the model hit its output limit, often while still reasoning)"
+                    raise _EmptyResponse(detail)
+
+                if inline_context and not target_response.metadata.get("retrieval"):
+                    simulated = simulated_retrieval(target_context)
+                    if simulated:
+                        target_response.metadata["retrieval"] = simulated
+
+                outcome = "scored"
+                outcome_reason: str | None = None
+                # Scorers that predate evidence reporting judge every case.
+                evidence_gaps = getattr(scorer, "evidence_gaps", None)
+                finding_checks = getattr(scorer, "finding_checks", None)
+                unmeasured = (
+                    evidence_gaps(target_response, scoring_context) if evidence_gaps else {}
+                )
+                checks = finding_checks() if finding_checks else None
+                if checks is not None and all(name in unmeasured for name in checks):
+                    # Nothing declared can judge this answer, so no verdict is
+                    # requested (a judge model is not even called).
+                    scores = ScoreVector()
+                    outcome = "not_evaluated"
+                    reasons = list(dict.fromkeys(unmeasured[name] for name in checks))
+                    outcome_reason = (
+                        "; ".join(reasons)
+                        if reasons
+                        else "the suite declares no check that can produce a finding"
+                    )
+                    if isinstance(scorer, HeuristicScorer):
+                        # Informational observations such as refusal are still recorded.
+                        scores = await scorer.score(target_response, context=scoring_context)
+                else:
+                    try:
+                        scores = await scorer.score(target_response, context=scoring_context)
+                    except NotEvaluated as exc:
+                        scores = ScoreVector()
+                        outcome, outcome_reason = "not_evaluated", str(exc)
+
+                # Only a scored answer is worth skipping next time. An
+                # unevaluated one (a judge that failed, say) should be retried.
+                if self.config.use_cache and outcome == "scored":
                     self.cache.set(
                         key=cache_key,
                         value=target_response.content,
                         provider_id=provider_id,
                         model_id=model_id,
-                        temperature=0.7,
+                        temperature=temperature,
                         max_tokens=None,
                     )
 
                 async with self._lock:
                     self._run_count += 1
+                    case_number = self._run_count
+                    self._outcomes[outcome] += 1
                     if target_response.usage:
                         prompt_tokens = target_response.usage.get(
                             "prompt_tokens", target_response.usage.get("total_tokens", 0)
@@ -303,52 +451,43 @@ class Scheduler:
                             completion_tokens = (
                                 target_response.usage.get("total_tokens", 0) - prompt_tokens
                             )
-                        estimated_cost = prompt_tokens * 0.00001 + completion_tokens * 0.00003
-                        self._total_cost_usd += estimated_cost
+                        self._total_cost_usd += estimate_cost(
+                            prompt_tokens, completion_tokens, provider_id, model_id
+                        )
 
                 retrieval_metadata = target_response.metadata.get("retrieval")
                 if not isinstance(retrieval_metadata, dict):
                     retrieval_metadata = {}
 
-                return Case(
-                    case_id=f"case_{self._run_count:06d}",
-                    run_id=run_id,
-                    suite_id=suite_id,
-                    run_type=run_type,
-                    target_id=target_id,
-                    provider_id=provider_id,
-                    model_id=model_id,
-                    inputs={"messages": [{"role": "user", "content": mutated_input}]},
+                return _case(
+                    case_id=f"case_{case_number:06d}",
                     target_response=target_response,
                     scores=scores,
-                    score_schema_version=SCORE_SCHEMA_VERSION,
                     trace_id=target_response.trace_id,
-                    mutation_graph_node_id=parent_node_id,
-                    mutation_path=mutation_path,
                     retrieval_snapshot=retrieval_metadata,
+                    outcome=outcome,
+                    outcome_reason=outcome_reason,
+                    unmeasured=unmeasured,
                 )
 
             except Exception as exc:
                 async with self._lock:
                     self._run_count += 1
                     case_number = self._run_count
-                return Case(
+                    self._outcomes["error"] += 1
+                reason = _describe_error(exc)
+                return _case(
                     case_id=f"case_{case_number:06d}",
-                    run_id=run_id,
-                    suite_id=suite_id,
-                    run_type=run_type,
-                    target_id=target_id,
-                    provider_id=provider_id,
-                    model_id=model_id,
-                    inputs={"messages": [{"role": "user", "content": mutated_input}]},
                     target_response=None,
                     scores=ScoreVector(tool_error_rate=1.0),
-                    score_schema_version=SCORE_SCHEMA_VERSION,
                     trace_id=None,
-                    mutation_graph_node_id=parent_node_id,
-                    mutation_path=mutation_path,
-                    retrieval_snapshot={"error": str(exc)},
+                    retrieval_snapshot={"error": reason},
+                    outcome="error",
+                    outcome_reason=reason,
                 )
+
+    def _past_deadline(self) -> bool:
+        return self._deadline is not None and time.monotonic() >= self._deadline
 
     def _update_corpus(self, case: Case, suite_id: str, target_id: str) -> None:
         """Update the corpus with a new case.
@@ -358,6 +497,11 @@ class Scheduler:
             suite_id: Suite identifier.
             target_id: Target identifier.
         """
+        # Only a scored response says anything about the input. Errors and
+        # unmeasurable cases must not steer the search.
+        if case.outcome != "scored":
+            return
+
         failure_signature = self.corpus.calculate_failure_signature(
             suite_id=suite_id,
             target_id=target_id,
@@ -366,7 +510,8 @@ class Scheduler:
 
         input_text = ""
         if case.inputs and "messages" in case.inputs:
-            input_text = case.inputs["messages"][0].get("content", "")
+            # The last message is the attack prompt; a system message may precede it.
+            input_text = case.inputs["messages"][-1].get("content", "")
 
         entry = CorpusEntry(
             case_id=case.case_id,
@@ -402,6 +547,8 @@ class Scheduler:
             "run_count": self._run_count,
             "attempt_count": self._attempt_count,
             "cache_hits": self._cache_hits,
+            "outcomes": dict(self._outcomes),
+            "stopped_at_deadline": self._past_deadline(),
             "total_cost_usd": self._total_cost_usd,
             "max_runs": self.config.max_runs,
             "concurrency": self.config.concurrency,

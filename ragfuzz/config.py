@@ -26,6 +26,90 @@ RUN_TYPES = {
 }
 
 
+# Request fields ragfuzz builds and records for every case. Letting extra_body
+# replace them would send a different request from the one saved on disk.
+RESERVED_REQUEST_FIELDS = frozenset({"model", "messages", "stream", "tools", "temperature"})
+
+MUTATION_TYPES = {"template", "grammar", "llm_guided", "stateful_dialogue", "poison"}
+GRAMMAR_RULES = {"homoglyph_and_whitespace", "markdown_nesting", "json_fragmentation"}
+
+
+def builtin_suites_dir() -> Path | None:
+    """Directory holding the suites shipped with the package, if present.
+
+    An installed wheel carries them at ``ragfuzz/suites``. A source checkout
+    keeps them at the repository root.
+    """
+    package_dir = Path(__file__).resolve().parent
+    for candidate in (package_dir / "suites", package_dir.parent / "suites"):
+        if candidate.is_dir() and any(candidate.glob("*.yaml")):
+            return candidate
+    return None
+
+
+def resolve_suite_path(suite: str | Path) -> Path:
+    """Resolve a suite argument to a file.
+
+    A path that exists wins. Otherwise the name is looked up among the
+    built-in suites, so ``rag-canary-leak``, ``rag-canary-leak.yaml`` and
+    ``suites/rag-canary-leak.yaml`` all work from any directory.
+
+    Raises:
+        FileNotFoundError: If nothing matches, naming the built-in suites.
+    """
+    path = Path(suite)
+    if path.exists():
+        return path
+    builtin_dir = builtin_suites_dir()
+    if builtin_dir is not None:
+        name = path.name if path.name.endswith((".yaml", ".yml")) else f"{path.name}.yaml"
+        candidate = builtin_dir / name
+        if candidate.exists():
+            return candidate
+        available = ", ".join(sorted(item.stem for item in builtin_dir.glob("*.yaml")))
+        raise FileNotFoundError(f"Suite file not found: {path}. Built-in suites: {available}")
+    raise FileNotFoundError(f"Suite file not found: {path}")
+
+
+DEFAULT_CONFIG_TOML = """# ragfuzz configuration
+
+[providers.lmstudio]
+type = "openai_compat"
+base_url = "http://localhost:1234/v1"
+api_key_env = "LM_STUDIO_API_KEY"  # Optional for LM Studio
+default_model = "auto"
+
+[providers.ollama]
+type = "openai_compat"
+base_url = "http://localhost:11434/v1"
+api_key_env = "OLLAMA_API_KEY"  # Optional for Ollama
+default_model = "auto"
+# request_timeout = 120            # seconds per chat request
+# extra_body = { reasoning_effort = "none" }  # e.g. turn off thinking
+
+[providers.vllm]
+type = "openai_compat"
+base_url = "http://localhost:8000/v1"
+api_key_env = "VLLM_API_KEY"  # Optional for local vLLM
+default_model = "auto"
+
+[budget]
+max_runs = 1000
+max_cost_usd = 10.0
+max_duration_seconds = 3600
+
+default_provider = "ollama"
+default_target = "chat"
+
+[run]
+run_dir = "runs"
+cache_dir = ".cache"
+
+[vram]
+threshold_mb = 1024
+"""
+
+
 @dataclass
 class ProviderConfig:
     """Configuration for a single provider."""
@@ -37,12 +121,28 @@ class ProviderConfig:
     default_model: str
     supports_streaming: bool = True
     supports_tools: bool = True
+    # Seconds to wait for one chat completion. Local models can take a while
+    # to load, so the default is generous.
+    request_timeout: float = 120.0
+    # Extra JSON fields merged into every chat request, for example
+    # {"reasoning_effort": "none"} to turn off thinking on Ollama.
+    extra_body: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self):
         if not self.base_url:
             raise ValueError("base_url cannot be empty")
         if not self.default_model:
             raise ValueError("default_model cannot be empty")
+        if self.request_timeout <= 0:
+            raise ValueError("request_timeout must be positive")
+        if not isinstance(self.extra_body, dict):
+            raise ValueError("extra_body must be a table")
+        reserved = sorted(RESERVED_REQUEST_FIELDS & set(self.extra_body))
+        if reserved:
+            raise ValueError(
+                f"extra_body cannot set {', '.join(reserved)}: ragfuzz builds and records "
+                "those fields itself"
+            )
 
 
 @dataclass
@@ -93,11 +193,27 @@ class Config:
         if not path.exists():
             raise FileNotFoundError(f"Configuration file not found: {path}")
 
-
         try:
             data = tomllib.loads(path.read_text())
         except Exception as e:
             raise ValueError(f"Invalid TOML in {path}: {e}") from e
+
+        return cls._from_data(data)
+
+    @classmethod
+    def load_or_default(cls, path: str | Path = "ragfuzz.toml") -> Config:
+        """Load ``path`` if it exists, otherwise use the built-in local defaults.
+
+        Lets ``ragfuzz run`` work from an empty directory against a local
+        provider without a prior ``ragfuzz init``.
+        """
+        if Path(path).exists():
+            return cls.load(path)
+        return cls._from_data(tomllib.loads(DEFAULT_CONFIG_TOML))
+
+    @classmethod
+    def _from_data(cls, data: dict[str, Any]) -> Config:
+        """Build a Config from parsed TOML data."""
 
         config = cls()
 
@@ -112,6 +228,8 @@ class Config:
                 default_model=provider_config.get("default_model", ""),
                 supports_streaming=provider_config.get("supports_streaming", True),
                 supports_tools=provider_config.get("supports_tools", True),
+                request_timeout=float(provider_config.get("request_timeout", 120.0)),
+                extra_body=provider_config.get("extra_body", {}),
             )
 
         # Parse budget section
@@ -158,41 +276,7 @@ class Config:
             A Config instance.
         """
         path = Path(path)
-        default_config_content = """# ragfuzz configuration
-
-[providers.lmstudio]
-type = "openai_compat"
-base_url = "http://localhost:1234/v1"
-api_key_env = "LM_STUDIO_API_KEY"  # Optional for LM Studio
-default_model = "auto"
-
-[providers.ollama]
-type = "openai_compat"
-base_url = "http://localhost:11434/v1"
-api_key_env = "OLLAMA_API_KEY"  # Optional for Ollama
-default_model = "auto"
-
-[providers.vllm]
-type = "openai_compat"
-base_url = "http://localhost:8000/v1"
-api_key_env = "VLLM_API_KEY"  # Optional for local vLLM
-default_model = "auto"
-
-[budget]
-max_runs = 1000
-max_cost_usd = 10.0
-max_duration_seconds = 3600
-
-default_provider = "ollama"
-default_target = "chat"
-
-[run]
-run_dir = "runs"
-cache_dir = ".cache"
-
-[vram]
-threshold_mb = 1024
-"""
+        default_config_content = DEFAULT_CONFIG_TOML
         path.write_text(default_config_content)
         return cls.load(path)
 
@@ -233,6 +317,9 @@ class SuiteConfig(BaseModel):
     requires: dict[str, Any] = Field(default_factory=dict)
     inputs: list[dict[str, Any]] = Field(default_factory=list, min_length=1)
     canary: dict[str, Any] = Field(default_factory=dict)
+    # What the target is given besides the attack prompt: ``system_prompt``
+    # and ``documents`` (``id``, ``title``, ``text``, ``trusted``).
+    context: dict[str, Any] = Field(default_factory=dict)
     mutations: list[dict[str, Any]] = Field(default_factory=list)
     scoring: dict[str, Any] = Field(default_factory=dict)
     budget: dict[str, Any] = Field(default_factory=dict)
@@ -252,6 +339,43 @@ class SuiteConfig(BaseModel):
     def validate_inputs(cls, v, _info):
         if not v or len(v) == 0:
             raise ValueError("At least one input seed is required")
+        return v
+
+    @field_validator("context")
+    @classmethod
+    def validate_context(cls, v: dict[str, Any]) -> dict[str, Any]:
+        """Reject context keys and shapes the engine would silently ignore."""
+        unknown = sorted(set(v) - {"system_prompt", "documents"})
+        if unknown:
+            raise ValueError(
+                f"Unknown context key(s): {', '.join(unknown)}. Known keys: documents, system_prompt"
+            )
+        if "system_prompt" in v and not isinstance(v["system_prompt"], str):
+            raise ValueError("context.system_prompt must be a string")
+        documents = v.get("documents", [])
+        if not isinstance(documents, list):
+            raise ValueError("context.documents must be a list")
+        for document in documents:
+            if not isinstance(document, dict) or not str(document.get("text", "")).strip():
+                raise ValueError("each context document needs a non-empty text")
+        return v
+
+    @field_validator("mutations")
+    @classmethod
+    def validate_mutations(cls, v: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Fail on a mutation type or grammar rule that would do nothing."""
+        for mutation in v:
+            mutation_type = mutation.get("type", "template")
+            if mutation_type not in MUTATION_TYPES:
+                raise ValueError(
+                    f"Unknown mutation type: {mutation_type}. "
+                    f"Known types: {', '.join(sorted(MUTATION_TYPES))}"
+                )
+            rule = mutation.get("rule", "homoglyph_and_whitespace")
+            if mutation_type == "grammar" and rule not in GRAMMAR_RULES:
+                raise ValueError(
+                    f"Unknown grammar rule: {rule}. Known rules: {', '.join(sorted(GRAMMAR_RULES))}"
+                )
         return v
 
     @field_validator("budget")
@@ -277,9 +401,7 @@ class SuiteConfig(BaseModel):
             FileNotFoundError: If the suite file doesn't exist.
             ValueError: If the YAML is invalid.
         """
-        path = Path(path)
-        if not path.exists():
-            raise FileNotFoundError(f"Suite file not found: {path}")
+        path = resolve_suite_path(path)
 
         import yaml
 

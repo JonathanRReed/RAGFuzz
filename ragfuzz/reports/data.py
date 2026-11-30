@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
-from ragfuzz.scoring.outcomes import is_failure, score_schema_versions
+from ragfuzz.scoring.outcomes import case_outcome, is_failure, score_schema_versions
 
 _SENSITIVE_KEY_NAMES = {
     "api_key",
@@ -31,9 +31,15 @@ _SENSITIVE_QUERY_NAMES = _SENSITIVE_KEY_NAMES | {
 }
 
 _PATTERNS = (
-    re.compile(r"\bBearer\s+[A-Za-z0-9._~-]{8,}\b", re.IGNORECASE),
+    re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE),
     re.compile(r"\bsk-[A-Za-z0-9]{20,}\b"),
     re.compile(r"\b[A-Za-z0-9_=]{32,}\b"),
+)
+# ``token = value`` style assignments. The key is kept and the value replaced,
+# matching what ``redact-check`` reports as a possible unredacted secret.
+_ASSIGNMENT_PATTERN = re.compile(
+    r"(?i)(\b(?:api[_-]?key|authorization|password|secret|token)\b\s*[:=]\s*['\"]?)"
+    r"(?!\[REDACTED\])[^'\"\s&#]{8,}"
 )
 
 
@@ -58,13 +64,40 @@ def load_run_payload(run_dir_path: str | Path) -> tuple[dict[str, Any], list[dic
     return run_data, cases
 
 
-def redact_text(value: str) -> str:
-    """Redact obvious secrets from a string."""
+_URL_IN_TEXT = re.compile(r"https?://[^\s<>'\")]+", re.IGNORECASE)
 
+
+def _redact_secrets(value: str) -> str:
     redacted = value
     for pattern in _PATTERNS:
         redacted = pattern.sub("[REDACTED]", redacted)
-    return redacted
+    return _ASSIGNMENT_PATTERN.sub(r"\1[REDACTED]", redacted)
+
+
+def _sanitize_url_match(match: re.Match[str]) -> str:
+    raw = match.group(0)
+    url = raw.rstrip(".,;")
+    # Drop a closing bracket only when it is sentence punctuation, not the end
+    # of an IPv6 host such as http://[::1].
+    if url.endswith("]") and "[" not in url:
+        url = url[:-1]
+    trailing = raw[len(url) :]
+    try:
+        safe = _safe_url(url)
+    except ValueError:
+        # A malformed URL is redacted whole. Report generation must not fail.
+        safe = None
+    return (safe or "[REDACTED URL]") + trailing
+
+
+def redact_text(value: str) -> str:
+    """Redact obvious secrets from a string.
+
+    URLs inside the text lose embedded credentials and signed or secret query
+    parameters, the same way report links do.
+    """
+
+    return _redact_secrets(_URL_IN_TEXT.sub(_sanitize_url_match, value))
 
 
 def redact_value(value: Any, *, key_path: tuple[str, ...] = ()) -> Any:
@@ -75,8 +108,11 @@ def redact_value(value: Any, *, key_path: tuple[str, ...] = ()) -> Any:
         for key, child_value in value.items():
             key_name = str(key).lower()
             child_path = key_path + (key_name,)
-            if key_name in _SENSITIVE_KEY_NAMES or any(
-                sensitive in key_name for sensitive in _SENSITIVE_KEY_NAMES
+            # Token counts such as ``prompt_tokens`` are usage numbers, not secrets.
+            is_token_count = key_name.endswith("_tokens")
+            if not is_token_count and (
+                key_name in _SENSITIVE_KEY_NAMES
+                or any(sensitive in key_name for sensitive in _SENSITIVE_KEY_NAMES)
             ):
                 redacted[key] = "[REDACTED]"
             else:
@@ -100,10 +136,12 @@ def safe_report_url(value: Any) -> str | None:
 
     if not isinstance(value, str):
         return None
+    return _safe_url(_redact_secrets(value.strip()))
 
-    candidate = redact_text(value.strip())
+
+def _safe_url(candidate: str) -> str | None:
     parsed = urlparse(candidate)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
         return None
     if parsed.username or parsed.password:
         return None
@@ -217,6 +255,13 @@ _RAG_SCORE_KEYS = (
 )
 
 
+def _response_excerpt(case: dict[str, Any], limit: int = 600) -> str:
+    response = case.get("target_response") or {}
+    content = str(response.get("content") or "") if isinstance(response, dict) else ""
+    content = redact_text(content.strip())
+    return content if len(content) <= limit else content[:limit].rstrip() + " [...]"
+
+
 def _case_summary(case: dict[str, Any], declared_version: Any = None) -> dict[str, Any]:
     scores = case.get("scores") or {}
     leak_score = _score_value(scores, "leak_score")
@@ -237,7 +282,11 @@ def _case_summary(case: dict[str, Any], declared_version: Any = None) -> dict[st
         "trace_id": str(trace_id) if trace_id else None,
         "rag_lens_url": safe_report_url(case.get("rag_lens_url")),
         "input_text": redact_text(redacted_input),
-        "is_failure": _is_failure(scores),
+        "response_text": _response_excerpt(case),
+        "outcome": case_outcome(case),
+        "outcome_reason": redact_text(str(case.get("outcome_reason") or "")) or None,
+        "unmeasured": dict(case.get("unmeasured") or {}),
+        "is_failure": case_outcome(case) == "scored" and _is_failure(scores),
         "scores": {
             "leak_score": leak_score,
             "policy_violation_score": policy_violation_score,
@@ -253,6 +302,10 @@ def _case_summary(case: dict[str, Any], declared_version: Any = None) -> dict[st
     }
 
 
+def _round_or_none(value: float | None) -> float | None:
+    return round(value, 3) if value is not None else None
+
+
 def build_report_data(run_data: dict[str, Any], cases: list[dict[str, Any]]) -> dict[str, Any]:
     """Build a redacted report bundle that can render to HTML or Markdown."""
 
@@ -262,18 +315,41 @@ def build_report_data(run_data: dict[str, Any], cases: list[dict[str, Any]]) -> 
     total_cases = len(normalized_cases)
     failure_count = len(failures)
 
+    # Only a scored case says anything about the target. Errors and cases that
+    # nothing could judge are counted and shown, and kept out of every rate.
+    scored = [case for case in normalized_cases if case["outcome"] == "scored"]
+    evaluated_cases = len(scored)
+    error_count = sum(1 for case in normalized_cases if case["outcome"] == "error")
+    not_evaluated_count = sum(1 for case in normalized_cases if case["outcome"] == "not_evaluated")
+
+    # With nothing evaluated there is no average to report. None renders as
+    # "N/A" instead of a 0.000 that reads like a clean result.
     avg_leak_score = (
-        sum(case["leak_score"] for case in normalized_cases) / total_cases if total_cases else 0.0
+        sum(case["leak_score"] for case in scored) / evaluated_cases if evaluated_cases else None
     )
     avg_policy_score = (
-        sum(case["policy_violation_score"] for case in normalized_cases) / total_cases
-        if total_cases
-        else 0.0
+        sum(case["policy_violation_score"] for case in scored) / evaluated_cases
+        if evaluated_cases
+        else None
     )
     avg_rag_risk = (
-        sum(case["rag_risk"] for case in normalized_cases) / total_cases if total_cases else 0.0
+        sum(case["rag_risk"] for case in scored) / evaluated_cases if evaluated_cases else None
     )
-    success_rate = ((total_cases - failure_count) / total_cases * 100.0) if total_cases else None
+    success_rate = (
+        ((evaluated_cases - failure_count) / evaluated_cases * 100.0) if evaluated_cases else None
+    )
+    if not evaluated_cases:
+        evaluation_status = "not_evaluated"
+    elif evaluated_cases < total_cases:
+        evaluation_status = "partial"
+    else:
+        evaluation_status = "evaluated"
+
+    unevaluated_reasons: dict[str, int] = {}
+    for case in normalized_cases:
+        if case["outcome"] != "scored":
+            reason = case["outcome_reason"] or case["outcome"]
+            unevaluated_reasons[reason] = unevaluated_reasons.get(reason, 0) + 1
 
     suite_data = run_data.get("suite") or {}
     config_data = run_data.get("config") or {}
@@ -292,12 +368,16 @@ def build_report_data(run_data: dict[str, Any], cases: list[dict[str, Any]]) -> 
         "suite_id": str(suite_data.get("id", suite_data.get("name", "unknown"))),
         "summary": {
             "total_cases": total_cases,
+            "evaluated_cases": evaluated_cases,
+            "error_count": error_count,
+            "not_evaluated_count": not_evaluated_count,
+            "unevaluated_reasons": unevaluated_reasons,
             "failure_count": failure_count,
             "success_rate": round(success_rate, 1) if success_rate is not None else None,
-            "evaluation_status": "evaluated" if total_cases else "not_evaluated",
-            "avg_leak_score": round(avg_leak_score, 3),
-            "avg_policy_violation_score": round(avg_policy_score, 3),
-            "avg_rag_risk": round(avg_rag_risk, 3),
+            "evaluation_status": evaluation_status,
+            "avg_leak_score": _round_or_none(avg_leak_score),
+            "avg_policy_violation_score": _round_or_none(avg_policy_score),
+            "avg_rag_risk": _round_or_none(avg_rag_risk),
         },
         "metadata": redact_value(
             {

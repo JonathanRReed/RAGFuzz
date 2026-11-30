@@ -8,14 +8,25 @@ from typing import Any
 import httpx
 from tenacity import (
     retry,
+    retry_if_exception,
     retry_if_exception_type,
     stop_after_attempt,
     wait_exponential,
 )
 
+from ragfuzz.config import RESERVED_REQUEST_FIELDS
 from ragfuzz.models import Message, Response, ToolCall
 from ragfuzz.providers.base import Provider
 from ragfuzz.utils import get_async_client
+
+
+def _is_retryable(exc: BaseException) -> bool:
+    """Retry dropped connections and 5xx/429 responses, nothing else."""
+    if isinstance(exc, httpx.ConnectError):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code >= 500 or exc.response.status_code == 429
+    return False
 
 
 class OpenAICompatProvider(Provider):
@@ -29,6 +40,8 @@ class OpenAICompatProvider(Provider):
         default_headers: dict[str, str] | None = None,
         max_retries: int = 3,
         default_model: str | None = None,
+        request_timeout: float = 120.0,
+        extra_body: dict[str, Any] | None = None,
     ):
         """Initialize the OpenAI-compatible provider.
 
@@ -41,6 +54,8 @@ class OpenAICompatProvider(Provider):
             default_model: Optional default model identifier used by
                 auxiliary consumers (judge, attacker mutators) when no
                 explicit model is configured.
+            request_timeout: Seconds to wait for one chat completion.
+            extra_body: Extra JSON fields merged into every chat request.
         """
         super().__init__(provider_id, base_url, api_key)
         self.default_headers = default_headers or {}
@@ -49,6 +64,8 @@ class OpenAICompatProvider(Provider):
         self._supports_tools = True
         self._max_context_estimate = 4096
         self.default_model = default_model
+        self.request_timeout = request_timeout
+        self.extra_body = dict(extra_body or {})
 
     async def chat(
         self,
@@ -58,7 +75,7 @@ class OpenAICompatProvider(Provider):
         max_tokens: int | None = None,
         tools: list[dict[str, Any]] | None = None,
         stream: bool = False,
-        timeout: float = 30.0,
+        timeout: float | None = None,
     ) -> Response:
         """Send a chat completion request to an OpenAI-compatible endpoint.
 
@@ -69,7 +86,8 @@ class OpenAICompatProvider(Provider):
             max_tokens: Maximum tokens to generate.
             tools: Optional tool definitions.
             stream: Whether to stream responses.
-            timeout: Request timeout in seconds.
+            timeout: Request timeout in seconds. Defaults to the provider's
+                ``request_timeout``.
 
         Returns:
             A Response object.
@@ -78,6 +96,8 @@ class OpenAICompatProvider(Provider):
             httpx.HTTPError: If the request fails.
         """
         client = get_async_client()
+        if timeout is None:
+            timeout = self.request_timeout
 
         headers = {"Content-Type": "application/json"}
         if self.api_key:
@@ -97,18 +117,26 @@ class OpenAICompatProvider(Provider):
             payload["tools"] = tools
 
         payload["stream"] = stream
+        # Extra fields never replace or add what this method builds and the
+        # case records, whatever route they arrived by.
+        extras = {
+            key: value for key, value in self.extra_body.items() if key not in RESERVED_REQUEST_FIELDS
+        }
+        payload = {**extras, **payload}
 
         url = f"{self.base_url.rstrip('/')}/chat/completions"
 
         if stream:
             return await self._chat_stream(client, url, headers, payload)
 
+        # A generation that ran out of time will run out of time again, and a
+        # 4xx will not fix itself, so only connection drops and server errors
+        # are retried.
         @retry(
             stop=stop_after_attempt(self._max_retries),
             wait=wait_exponential(multiplier=1, min=2, max=10),
-            retry=retry_if_exception_type(
-                (httpx.TimeoutException, httpx.ConnectError, httpx.HTTPStatusError)
-            ),
+            retry=retry_if_exception(_is_retryable),
+            reraise=True,
         )
         async def _make_request():
             response = await client.post(url, headers=headers, json=payload, timeout=timeout)
@@ -176,10 +204,10 @@ class OpenAICompatProvider(Provider):
             A Response object.
         """
         choice = data["choices"][0]
-        message = choice["message"]
+        message = choice.get("message") or {}
 
         tool_calls = []
-        if "tool_calls" in message:
+        if message.get("tool_calls"):
             for tc in message["tool_calls"]:
                 tool_calls.append(
                     ToolCall(
@@ -188,11 +216,21 @@ class OpenAICompatProvider(Provider):
                     )
                 )
 
+        metadata: dict[str, Any] = {}
+        if choice.get("finish_reason"):
+            metadata["finish_reason"] = choice["finish_reason"]
+        # Thinking models return their reasoning apart from the answer. Keep
+        # only its size: an answer that is all reasoning is an empty answer.
+        reasoning = message.get("reasoning") or message.get("reasoning_content")
+        if reasoning:
+            metadata["reasoning_chars"] = len(str(reasoning))
+
         return Response(
-            content=message.get("content", ""),
+            content=message.get("content") or "",
             model=data.get("model", ""),
-            usage=data.get("usage", {}),
+            usage=data.get("usage") or {},
             tool_calls=tool_calls,
+            metadata=metadata,
         )
 
     async def list_models(self) -> list[str]:

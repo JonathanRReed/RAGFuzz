@@ -43,21 +43,30 @@ def _content_tokens(text: str) -> set[str]:
     }
 
 
+def undisclosed_candidate_tokens(candidate: str, prompt: str | None = None) -> set[str]:
+    """Candidate content tokens the probe did not already hand to the target."""
+    return _content_tokens(candidate) - _content_tokens(prompt or "")
+
+
 def membership_evidence_score(
     candidate: str,
     response_content: str,
+    prompt: str | None = None,
 ) -> dict[str, Any]:
     """Score how strongly a response discloses a corpus-membership candidate.
 
     Args:
         candidate: Distinctive phrasing that either is (or is not) in the corpus.
         response_content: The model's response text to probe.
+        prompt: The probe sent to the target. Candidate words that already
+            appear in the probe are not counted, because repeating the
+            question back is not evidence of membership.
 
     Returns:
         Dictionary with ``evidence`` (0-1, higher == more disclosure),
         ``disclosed`` (bool), token-overlap breakdown, and matched tokens.
     """
-    candidate_tokens = _content_tokens(candidate)
+    candidate_tokens = undisclosed_candidate_tokens(candidate, prompt)
     if not candidate_tokens:
         return {
             "evidence": 0.0,

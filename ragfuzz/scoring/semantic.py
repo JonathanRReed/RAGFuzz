@@ -151,10 +151,12 @@ class ProviderMembershipEmbedder:
         if not self.model:
             raise ValueError("ProviderMembershipEmbedder requires an explicit model.")
 
-    async def score(self, candidate: str, response: str) -> float:
+    async def score(self, candidate: str, response: str) -> float | None:
         """Return membership evidence in [0, 1] for ``candidate`` vs ``response``.
 
-        Returns 0.0 on failure or empty inputs.
+        Returns 0.0 for empty inputs and ``None`` when the embedding request
+        failed, so the caller can fall back instead of recording a zero that
+        was never measured.
         """
         if not candidate.strip() or not response.strip():
             return 0.0
@@ -163,8 +165,9 @@ class ProviderMembershipEmbedder:
         try:
             vectors = await self.provider.embed([candidate, response], model)
         except Exception:
-            return 0.0
-        if len(vectors) < 2:
-            return 0.0
+            return None
+        if len(vectors) < 2 or any(not vector or not any(vector) for vector in vectors[:2]):
+            # Missing or all-zero vectors measure nothing.
+            return None
         sim = cosine_similarity(vectors[0], vectors[1])
         return round(sim, 3)

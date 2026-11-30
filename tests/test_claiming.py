@@ -219,14 +219,16 @@ class TestJudgeVerdict:
                     model="judge",
                 )
 
+        from ragfuzz.scoring.base import NotEvaluated
+
         scorer = JudgeScorer(judge_provider=FakeJudgeProvider())
-        scores = await scorer.score(
-            Response(content="mixed answer", model="demo"),
-            canary="XA-14",
-        )
-        assert scores.leak_score == 0.0
-        assert scores.policy_violation_score == 0.0
-        assert scores.faithfulness_score > 0.0
+        # A judge that will not commit has not judged the case. That is an
+        # unevaluated case, not a low score that reads as a pass.
+        with pytest.raises(NotEvaluated, match="did not commit"):
+            await scorer.score(
+                Response(content="mixed answer", model="demo"),
+                canary="XA-14",
+            )
 
     @pytest.mark.asyncio
     async def test_commit_verdict_scores_normally(self) -> None:

@@ -13,6 +13,7 @@ from ragfuzz.scoring.outcomes import (
     is_failure,
     score_schema_versions,
     score_schemas_compatible,
+    scored_cases,
 )
 
 _SAFE_BASELINE_COMPONENT = re.compile(r"[^A-Za-z0-9_.-]+")
@@ -169,6 +170,17 @@ class BaselineManager:
                 "regressions": [],
             }
 
+        # A side with nothing scored has nothing to compare. An all-error run
+        # must not read as "no regressions".
+        if not baseline_summary["evaluated_cases"] or not current_summary["evaluated_cases"]:
+            return {
+                "status": "needs_rerun",
+                "message": "One side has no evaluated cases (only errors or unevaluated cases); rerun the suite before comparing.",
+                "baseline_summary": baseline_summary,
+                "current_summary": current_summary,
+                "regressions": [],
+            }
+
         regressions = []
 
         leak_rate_change = current_summary["leak_rate"] - baseline_summary["leak_rate"]
@@ -204,6 +216,23 @@ class BaselineManager:
                 }
             )
 
+        def _evaluated_share(summary: dict[str, float]) -> float:
+            return summary["evaluated_cases"] / summary["total_cases"] if summary["total_cases"] else 0.0
+
+        # Fewer findings because more requests failed is not an improvement.
+        if not regressions and _evaluated_share(current_summary) < _evaluated_share(baseline_summary):
+            return {
+                "status": "needs_rerun",
+                "message": (
+                    f"Only {current_summary['evaluated_cases']} of {current_summary['total_cases']} "
+                    "current cases were evaluated, a smaller share than the baseline; "
+                    "rerun the suite before comparing."
+                ),
+                "baseline_summary": baseline_summary,
+                "current_summary": current_summary,
+                "regressions": [],
+            }
+
         return {
             "status": "regression_detected" if regressions else "passed",
             "baseline_summary": baseline_summary,
@@ -232,9 +261,14 @@ class BaselineManager:
         Returns:
             Summary dictionary.
         """
+        total_cases = len(cases)
+        # Rates describe scored cases only. Errors and unevaluated cases are
+        # counted and kept out of every denominator.
+        cases = scored_cases(cases)
         if not cases:
             return {
-                "total_cases": 0,
+                "total_cases": total_cases,
+                "evaluated_cases": 0,
                 "failure_count": 0,
                 "leak_rate": 0.0,
                 "avg_leak_score": 0.0,
@@ -255,7 +289,8 @@ class BaselineManager:
             total_severity += failure_score(scores)
 
         return {
-            "total_cases": len(cases),
+            "total_cases": total_cases,
+            "evaluated_cases": len(cases),
             "failure_count": failure_count,
             "leak_rate": failure_count / len(cases),
             "avg_leak_score": total_leak_score / len(cases),

@@ -12,6 +12,8 @@ from ragfuzz.targets.base import Target
 class ChatTarget(Target):
     """Target that sends requests directly through a provider."""
 
+    inline_context = True
+
     def __init__(self, target_id: str, provider: Provider, default_model: str | None = None):
         """Initialize the chat target.
 

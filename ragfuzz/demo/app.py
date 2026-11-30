@@ -22,7 +22,12 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 
 from ragfuzz.constants import SCORE_SCHEMA_VERSION
-from ragfuzz.demo.state import DemoState, get_demo_scenario, get_demo_scenarios
+from ragfuzz.demo.state import (
+    DEMO_DATA_NOTICE,
+    DemoState,
+    get_demo_scenario,
+    get_demo_scenarios,
+)
 from ragfuzz.models import Message
 from ragfuzz.providers.openai_compat import OpenAICompatProvider
 from ragfuzz.reports import render_html_report, render_markdown_report
@@ -101,6 +106,8 @@ def _render_recent_run_rows(runs: list[dict[str, Any]]) -> str:
         summary = run.get("summary") or {}
         rate = summary.get("success_rate")
         rate_label = f"{rate}%" if rate is not None else "Not evaluated"
+        if run.get("synthetic"):
+            rate_label = f"{rate_label} (demo data)"
         report_links = run.get("report_links") or {}
         rows.append(
             "<tr>"
@@ -152,6 +159,21 @@ def _coerce_demo_int(value: Any, *, field: str, default: int, minimum: int, maxi
     if parsed < minimum or parsed > maximum:
         raise ValueError(f"{field} must be between {minimum} and {maximum}")
     return parsed
+
+
+def _label_demo_html_report(html: str) -> str:
+    """Add the visible demo-data notice to a rendered HTML report, reusing its subtitle style."""
+    notice = f"<div class=\"subtitle\">{escape(DEMO_DATA_NOTICE)}</div>"
+    marker = "<div class=\"status-pill"
+    if marker in html:
+        return html.replace(marker, f"{notice}\n            {marker}", 1)
+    return html.replace("<body>", f"<body>\n{notice}", 1)
+
+
+def _label_demo_markdown(markdown: str) -> str:
+    """Add the demo-data notice directly under the Markdown report title."""
+    title, _, rest = markdown.partition("\n")
+    return f"{title}\n\n{DEMO_DATA_NOTICE}\n{rest}"
 
 
 def _render_markdown_preview(markdown: str, run_id: str) -> str:
@@ -641,7 +663,7 @@ def _render_dashboard_page(status_data: dict[str, Any], recent_runs: list[dict[s
                     <p class="section-kicker">Evidence</p>
                     <h2>Recent runs</h2>
                 </div>
-                <p>Open redacted JSON, HTML, or Markdown reports.</p>
+                <p>Open redacted JSON, HTML, or Markdown reports. {escape(DEMO_DATA_NOTICE)}</p>
             </div>
             <div class="table-wrap">
                 <table>
@@ -899,14 +921,16 @@ def create_demo_app(state: DemoState | None = None) -> FastAPI:
         run = demo_state.get_run(run_id)
         if run is None:
             return JSONResponse({"detail": "run not found"}, status_code=404)
-        return render_html_report(run["report_data"])
+        return _label_demo_html_report(render_html_report(run["report_data"]))
 
     @app.get("/api/reports/{run_id}/md", response_class=HTMLResponse, response_model=None)
     async def report_md(run_id: str):
         run = demo_state.get_run(run_id)
         if run is None:
             return JSONResponse({"detail": "run not found"}, status_code=404)
-        return _render_markdown_preview(render_markdown_report(run["report_data"]), run_id)
+        return _render_markdown_preview(
+            _label_demo_markdown(render_markdown_report(run["report_data"])), run_id
+        )
 
     @app.get("/api/reports/{run_id}/md/raw", response_class=PlainTextResponse, response_model=None)
     async def report_md_raw(run_id: str):
@@ -914,7 +938,7 @@ def create_demo_app(state: DemoState | None = None) -> FastAPI:
         if run is None:
             return JSONResponse({"detail": "run not found"}, status_code=404)
         return PlainTextResponse(
-            render_markdown_report(run["report_data"]),
+            _label_demo_markdown(render_markdown_report(run["report_data"])),
             media_type="text/markdown; charset=utf-8",
         )
 

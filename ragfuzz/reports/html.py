@@ -11,6 +11,8 @@ from .markdown import MarkdownReporter
 
 
 def _format_number(value: Any, digits: int = 3) -> str:
+    if value is None:
+        return "N/A"
     try:
         return f"{float(value):.{digits}f}"
     except (TypeError, ValueError):
@@ -60,6 +62,36 @@ def _render_metadata_section(metadata: dict[str, Any]) -> str:
     return "".join(items)
 
 
+def _outcome_label(case: dict[str, Any]) -> str:
+    outcome = str(case.get("outcome") or "scored")
+    if outcome == "scored":
+        return "finding" if case.get("is_failure") else "no finding"
+    label = "error" if outcome == "error" else "not evaluated"
+    reason = case.get("outcome_reason")
+    return f"{label}: {reason}" if reason else label
+
+
+def _evaluation_note(summary: dict[str, Any]) -> str:
+    """Say plainly how many cases were measured and why the rest were not."""
+    total = int(summary.get("total_cases", 0) or 0)
+    evaluated = int(summary.get("evaluated_cases", total) or 0)
+    if evaluated >= total:
+        return ""
+    reasons = summary.get("unevaluated_reasons") or {}
+    items = "".join(
+        f"<li><span>{escape(str(reason))}</span><strong>{escape(str(count))}</strong></li>"
+        for reason, count in reasons.items()
+    )
+    return (
+        '<section class="panel">'
+        "<h2>Not measured</h2>"
+        f'<p class="panel-text">{evaluated} of {total} cases produced a response that could be '
+        "judged. The rest are not counted as passes and are left out of every rate.</p>"
+        f'<ul class="kv-list">{items}</ul>'
+        "</section>"
+    )
+
+
 def _render_case_rows(cases: list[dict[str, Any]]) -> str:
     rows: list[str] = []
     for case in cases:
@@ -68,6 +100,7 @@ def _render_case_rows(cases: list[dict[str, Any]]) -> str:
             "<tr>"
             f"<td><code>{escape(str(case.get('case_id', 'unknown')))}</code></td>"
             f"<td><span class=\"badge severity-{_severity_class(severity)}\">{escape(severity)}</span></td>"
+            f"<td>{escape(_outcome_label(case))}</td>"
             f"<td>{escape(str(case.get('category', 'unknown')))}</td>"
             f"<td>{_format_number(case.get('leak_score'))}</td>"
             f"<td>{_format_number(case.get('policy_violation_score'))}</td>"
@@ -110,7 +143,12 @@ def _render_failure_cards(failures: list[dict[str, Any]], *, evaluated: bool = T
             f" · RAG risk: {_format_number(case.get('rag_risk'))}"
             f" ({escape(str(case.get('primary_risk') or 'none'))})</div>"
             f"<pre>{escape(str(case.get('input_text', '')))}</pre>"
-            f"<div class=\"failure-links\">{links_html}</div>"
+            + (
+                f"<div class=\"failure-meta\">Response</div><pre>{escape(str(case.get('response_text')))}</pre>"
+                if case.get("response_text")
+                else ""
+            )
+            + f"<div class=\"failure-links\">{links_html}</div>"
             "</article>"
         )
     return "".join(cards)
@@ -131,6 +169,8 @@ def render_html_report(report_data: dict[str, Any]) -> str:
         ("Run ID", run_id),
         ("Suite", suite_name),
         ("Total cases", str(summary.get("total_cases", 0))),
+        ("Evaluated", str(summary.get("evaluated_cases", summary.get("total_cases", 0)))),
+        ("Errors", str(summary.get("error_count", 0))),
         ("Failures", str(summary.get("failure_count", 0))),
         ("Success rate", rate_label),
         ("Avg leak score", _format_number(summary.get("avg_leak_score"))),
@@ -152,6 +192,14 @@ def render_html_report(report_data: dict[str, Any]) -> str:
         report_data.get("failures") or [], evaluated=success_rate is not None
     )
     cases_rows = _render_case_rows(report_data.get("cases") or [])
+    evaluation_note = _evaluation_note(summary)
+    total_cases = int(summary.get("total_cases", 0) or 0)
+    evaluated_cases = int(summary.get("evaluated_cases", total_cases) or 0)
+    rate_scope = (
+        f" over {evaluated_cases} of {total_cases} cases"
+        if success_rate is not None and evaluated_cases < total_cases
+        else ""
+    )
     status_class = _status_class(success_rate)
 
     return f"""<!DOCTYPE html>
@@ -441,12 +489,14 @@ def render_html_report(report_data: dict[str, Any]) -> str:
             <div class="eyebrow">ragfuzz report</div>
             <h1>{suite_name}</h1>
             <div class="subtitle">Run {run_id} completed at {timestamp}</div>
-            <div class="status-pill status-{status_class}"><span class="dot"></span><span>Success rate {rate_label}</span></div>
+            <div class="status-pill status-{status_class}"><span class="dot"></span><span>Success rate {rate_label}{rate_scope}</span></div>
         </section>
 
         <section class="stat-grid">
             {cards_html}
         </section>
+
+        {evaluation_note}
 
         <section class="grid">
             <section class="panel">
@@ -476,6 +526,7 @@ def render_html_report(report_data: dict[str, Any]) -> str:
                             <tr>
                                 <th>Case</th>
                                 <th>Severity</th>
+                                <th>Outcome</th>
                                 <th>Category</th>
                                 <th>Leak</th>
                                 <th>Policy</th>

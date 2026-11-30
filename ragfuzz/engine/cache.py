@@ -82,6 +82,7 @@ class Cache:
         max_tokens: int | None,
         mutator_node_id: str | None = None,
         score_schema_version: int | None = None,
+        scope: str | None = None,
     ) -> str:
         """Generate a cache key for a request.
 
@@ -93,6 +94,8 @@ class Cache:
             max_tokens: Maximum tokens.
             mutator_node_id: Optional mutator node ID.
             score_schema_version: Optional evaluation namespace for cached requests.
+            scope: Optional evaluation identity (endpoint, suite, scoring
+                reference) so one evaluation cannot suppress a different one.
 
         Returns:
             A cache key hash.
@@ -107,6 +110,8 @@ class Cache:
         }
         if score_schema_version is not None:
             data["score_schema_version"] = score_schema_version
+        if scope is not None:
+            data["scope"] = scope
 
         data_str = json.dumps(data, sort_keys=True)
         return hashlib.sha256(data_str.encode()).hexdigest()

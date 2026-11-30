@@ -87,6 +87,18 @@ class Case(BaseModel):
     failure_signature: str | None = None
     mutation_graph_node_id: str | None = None
     mutation_path: list[dict[str, Any]] = Field(default_factory=list)
+    # "scored": at least one finding-capable heuristic had evidence to judge.
+    # "error": the target returned no usable response (timeout, HTTP error, empty text).
+    # "not_evaluated": a response arrived but nothing declared could judge it.
+    outcome: str = "scored"
+    outcome_reason: str | None = None
+    # Declared heuristic name -> why it had no evidence for this case.
+    unmeasured: dict[str, str] = Field(default_factory=dict)
+    # What the scorer was given, so a saved case can be rescored on replay.
+    scoring_context: dict[str, Any] = Field(default_factory=dict)
+    # Extra request fields the provider sent with this case (for example
+    # reasoning_effort or max_tokens), so a replay sends the same request.
+    request_options: dict[str, Any] = Field(default_factory=dict)
 
 
 class FailureSignature(BaseModel):

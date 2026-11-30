@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-SCORE_SCHEMA_VERSION = 2
+# 3: cases carry an outcome, unmeasured checks leave no score, verbatim prompt
+# fragments score 0.75, and a confirmed judge finding always crosses 0.5.
+SCORE_SCHEMA_VERSION = 3
 
 # Default scheduler settings
 DEFAULT_MAX_RUNS = 1000

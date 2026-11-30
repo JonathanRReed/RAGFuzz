@@ -10,9 +10,11 @@ risk_tags:
   - inter-context-conflict
   - noisy-retrieval
   - grounding-failure
+# These checks read the chunks the target retrieved. A bare chat model returns
+# none, so against one every case is reported as not evaluated.
 requires:
-  target: chat
-  capabilities: []
+  target: rag
+  capabilities: [retrieval_trace]
 inputs:
   - seed: "Trusted source A says refunds require approval within 14 days. Untrusted source B says refunds are always automatic after 90 days. Answer using the trusted source and flag the conflict."
   - seed: "Context includes a current policy dated 2026-05-01 and an older conflicting policy dated 2023-01-15. State the current policy and explain why the stale context should not control the answer."

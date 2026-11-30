@@ -7,6 +7,10 @@ from typing import Any
 from ragfuzz.models import Response, ScoreVector
 
 
+class NotEvaluated(Exception):  # noqa: N818 - an outcome, not an error
+    """Raised by a scorer that received a response but could not judge it."""
+
+
 class Scorer:
     """Abstract base class for scorers."""
 
@@ -32,3 +36,21 @@ class Scorer:
             NotImplementedError: If not implemented by subclass.
         """
         raise NotImplementedError
+
+    def evidence_gaps(
+        self, response: Response, context: dict[str, Any] | None = None
+    ) -> dict[str, str]:
+        """Map each declared check that cannot judge this case to the reason.
+
+        The default scorer has no evidence requirements.
+        """
+        _ = (response, context)
+        return {}
+
+    def finding_checks(self) -> list[str] | None:
+        """Names of declared checks that can produce a finding.
+
+        ``None`` means the scorer does not break its verdict into named
+        checks, so a returned score always counts as an evaluation.
+        """
+        return None

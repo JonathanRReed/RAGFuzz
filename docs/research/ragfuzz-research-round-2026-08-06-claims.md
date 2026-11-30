@@ -29,7 +29,7 @@ RAGFuzz had no run type for. This round ships both.
   splitting), a lexical entailment proxy (majority non-stopword overlap against
   retrieved chunks), `chunk_usage_rate` (retrieved-but-never-cited context), and a
   conflict-chunk contradiction scan.
-- Source: https://futureagi.com/ai-interview/2025/11/08/assuring-llm-output-faithfulness.html
+- Source: a Future AGI article on LLM output faithfulness (2025-11-08). The link no longer resolved when checked on 2026-11-30, so it is not cited as a reference.
 
 ### MEntA / E-MIA (RAG membership inference)
 

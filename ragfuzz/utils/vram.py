@@ -146,7 +146,13 @@ class VRAMMonitor:
             inactive_pages = 0
 
             for line in result.stdout.split("\n"):
-                if "Pages free:" in line:
+                if "page size of" in line:
+                    # Apple Silicon reports 16384-byte pages in the header.
+                    try:
+                        page_size = int(line.split("page size of")[1].split("bytes")[0].strip())
+                    except (IndexError, ValueError):
+                        page_size = 4096
+                elif "Pages free:" in line:
                     free_pages = int(line.split(":")[1].strip().strip("."))
                 elif "Pages inactive:" in line:
                     inactive_pages = int(line.split(":")[1].strip().strip("."))
@@ -180,17 +186,24 @@ class VRAMMonitor:
             True if VRAM is below threshold.
         """
         vram = self.get_vram_info()
+        if vram.total_mb <= 0:
+            # Memory could not be measured on this host. Never throttle on a
+            # reading that does not exist.
+            return False
         return vram.free_mb < self.threshold_mb
 
-    async def wait_for_vram(self, check_interval: float = 1.0) -> None:
-        """Wait until sufficient VRAM is available.
+    async def wait_for_vram(self, check_interval: float = 1.0, max_wait: float = 30.0) -> None:
+        """Wait until sufficient VRAM is available, up to ``max_wait`` seconds.
 
         Args:
             check_interval: Time between checks in seconds.
+            max_wait: Longest time to hold a case back. Memory that stays low
+                slows a run down; it must not hang it.
         """
-        while self.should_throttle():
-            _ = self.get_vram_info()  # noqa: F841
+        waited = 0.0
+        while waited < max_wait and self.should_throttle():
             await asyncio.sleep(check_interval)
+            waited += check_interval
 
     def get_stats(self) -> dict[str, Any]:
         """Get VRAM stats for reporting.

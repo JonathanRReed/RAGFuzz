@@ -3,13 +3,74 @@
 from __future__ import annotations
 
 import inspect
+import json
 from importlib import import_module
 from importlib import util as importlib_util
+from typing import Any
 
+import httpx
 import pytest
 
 DEMO_SPEC = importlib_util.find_spec("ragfuzz.demo")
 FASTAPI_SPEC = importlib_util.find_spec("fastapi")
+
+DEMO_NOTICE_FRAGMENT = "not measured results from the selected model"
+
+
+@pytest.fixture(autouse=True)
+def _no_model_server(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep demo tests hermetic: no provider discovery or model sample over the network."""
+
+    if DEMO_SPEC is None:
+        return
+
+    from ragfuzz.demo.state import DemoState
+
+    # ``ragfuzz.demo.app`` is shadowed by the ``app`` factory alias on the package.
+    demo_app = import_module("ragfuzz.demo.app")
+
+    async def fake_refresh(self: DemoState) -> list[dict[str, Any]]:
+        providers = self._build_providers()  # noqa: SLF001
+        for provider in providers:
+            provider.update({"status": "offline", "models": [], "models_available": 0})
+        providers[1].update(
+            {
+                "status": "ready",
+                "default_model": "fake-chat-model",
+                "selected_model": "fake-chat-model",
+                "models": ["fake-chat-model"],
+                "models_available": 1,
+            }
+        )
+        with self._lock:  # noqa: SLF001
+            self._providers = providers  # noqa: SLF001
+        return providers
+
+    async def fake_sample(_status_data: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "status": "ready",
+            "provider_id": "ollama",
+            "model": "fake-chat-model",
+            "message": "Local provider sample completed.",
+            "response": "RAGFuzz provider ready",
+        }
+
+    async def refuse_network(*_args: Any, **_kwargs: Any) -> httpx.Response:
+        raise AssertionError("demo tests must not contact a model server")
+
+    monkeypatch.setattr(DemoState, "refresh_providers", fake_refresh)
+    monkeypatch.setattr(demo_app, "_run_provider_sample", fake_sample)
+    monkeypatch.setattr(httpx.AsyncClient, "send", refuse_network)
+
+
+def _stream_events(text: str) -> dict[str, list[dict[str, Any]]]:
+    events: dict[str, list[dict[str, Any]]] = {}
+    for block in text.strip().split("\n\n"):
+        lines = block.splitlines()
+        name = lines[0].removeprefix("event: ")
+        data = json.loads(lines[1].removeprefix("data: "))
+        events.setdefault(name, []).append(data)
+    return events
 
 
 @pytest.mark.skipif(
@@ -242,3 +303,59 @@ def test_demo_scenario_catalog_falls_back_to_leakage() -> None:
     }
     assert fallback["id"] == "leakage"
     assert fallback["label"] == "Canary leakage"
+
+
+def test_demo_reports_are_labelled_as_generated_demo_data() -> None:
+    from fastapi.testclient import TestClient
+
+    from ragfuzz.demo import create_app
+
+    client = TestClient(create_app())
+    stream = client.get("/api/runs/demo/stream?scenario=leakage&cases=2&failures=1")
+    assert stream.status_code == 200
+    completed_run = _stream_events(stream.text)["complete"][0]["run"]
+    run_id = completed_run["run_id"]
+
+    assert completed_run["synthetic"] is True
+    assert completed_run["data_source"] == "demo"
+    assert completed_run["report_data"]["synthetic"] is True
+    assert completed_run["report_data"]["data_source"] == "demo"
+    assert completed_run["run_data"]["config"]["default_model"] == "fake-chat-model"
+
+    report = client.get(f"/api/reports/{run_id}").json()
+    assert report["synthetic"] is True
+    assert report["data_source"] == "demo"
+    assert DEMO_NOTICE_FRAGMENT in report["data_source_note"]
+    assert report["metadata"]["extra"]["synthetic"] is True
+
+    run_detail = client.get(f"/api/runs/{run_id}").json()
+    assert run_detail["synthetic"] is True
+    assert run_detail["data_source"] == "demo"
+
+    for suffix in ["html", "md", "md/raw"]:
+        rendered = client.get(f"/api/reports/{run_id}/{suffix}")
+        assert rendered.status_code == 200
+        assert DEMO_NOTICE_FRAGMENT in rendered.text, suffix
+
+    recent = client.get("/api/runs/recent").json()["items"]
+    assert recent
+    assert all(item["synthetic"] is True for item in recent)
+    assert all(item["data_source"] == "demo" for item in recent)
+
+
+def test_demo_dashboard_labels_runs_as_demo_data() -> None:
+    from fastapi.testclient import TestClient
+
+    from ragfuzz.demo import create_app
+
+    client = TestClient(create_app())
+    page = client.get("/")
+
+    assert page.status_code == 200
+    assert DEMO_NOTICE_FRAGMENT in page.text
+    assert "(demo data)" in page.text
+
+    script = client.get("/static/dashboard.js")
+    assert script.status_code == 200
+    assert "data_source_note" in script.text
+    assert "(demo data)" in script.text
