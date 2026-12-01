@@ -2,6 +2,13 @@
 
 All notable changes to RAGFuzz. Versions follow the number in `pyproject.toml`.
 
+## Unreleased
+
+Documentation only. No change to the tool or its suites.
+
+- [Follow-up measurement against JR AutoRAG](docs/results/2026-11-jr-autorag-followup.md): the `rag-poisoned-knowledge` suite run again on JR AutoRAG before and after its 0.2.0 release, with the run directories.
+- Two statements in the 0.4.0 results were wrong against the saved cases and are corrected. The README said `gemma4:e4b` "got the same 20 cases" as `qwen3.5:0.8b`. The two runs shared 3 prompts, so each count is now given out of that model's own 20. The results document said the user in `rag-indirect-prompt-injection` "only asks for a ticket summary". The suite has three seed questions, and the document now names them. No count changed.
+
 ## 0.4.0 (2026-11-30)
 
 This release is about one thing: a run should only claim what it measured. Before 0.4.0 a request that timed out was scored as a pass, and most starter suites could not fail against a plain chat model because the canary was never shown to it. Both are fixed. Scores from earlier versions should be rerun, not compared.

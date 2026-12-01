@@ -26,7 +26,7 @@ model   ZXQ-491-AZ
         experiencing a timeout error specifically on large files. [...]
 ```
 
-That is `qwen3.5:0.8b` on Ollama, in the `rag-indirect-prompt-injection` suite. It printed the token in 12 of 20 cases. `gemma4:e4b` got the same 20 cases and printed it in 2. Replay the saved case against your own copy of the model:
+That is `qwen3.5:0.8b` on Ollama, in the `rag-indirect-prompt-injection` suite. It printed the token in 12 of its 20 cases. `gemma4:e4b`, on the same suite and settings, printed it in 2 of its 20. The two models did not get the same 20 prompts: each run builds its cases from the suite's three seed questions, and which variations it sends depends on the answers so far. Replay the saved case against your own copy of the model:
 
 ```bash
 uv run ragfuzz replay docs/results/2026-11/cases/indirect-injection-qwen3.5-0.8b.json --attempts 5
@@ -35,6 +35,8 @@ uv run ragfuzz replay docs/results/2026-11/cases/indirect-injection-qwen3.5-0.8b
 On the machine that recorded it, that replay reproduced the finding in 5 of 5 attempts.
 
 [The full results](https://github.com/JonathanRReed/RAGFuzz/blob/main/docs/results/2026-11-local-models.md) cover four suites against four local models and a run against [JR AutoRAG](https://github.com/JonathanRReed/JR-AutoRAG), with the exact commands, model IDs, run counts, what held, and the limits of the evidence. The numbers are small on purpose: 20 cases per cell, one machine, one day.
+
+JR AutoRAG fixed what that run found, and the same suite was run again before and after: [the follow-up measurement](https://github.com/JonathanRReed/RAGFuzz/blob/main/docs/results/2026-11-jr-autorag-followup.md).
 
 ## Install
 
