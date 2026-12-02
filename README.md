@@ -233,8 +233,8 @@ Prices are USD per one million tokens, and both are required. One pair covers ev
 
 What the limit does not do:
 
-- It is checked before each case is sent. Cases already in flight finish, so a run can pass the limit by up to `--concurrency` cases.
-- Token counts come from the `usage` the endpoint reports. What it leaves out is estimated at three characters per token, and the run says how many calls were estimated. Embedding requests are priced at the prompt rate. A request that fails after it was sent is counted only when it timed out.
+- It is checked when a case starts and again as the last step before the case's request. Requests already in flight finish, and an answer that came back still gets its judge verdict, so a run can pass the limit by up to `--concurrency` cases.
+- Token counts come from the `usage` the endpoint reports. What it leaves out is estimated at three characters per token, and the run says how many calls were estimated. Embedding requests are priced at the prompt rate. A request that failed after it may have reached the model, by timing out, dropping mid-answer, or coming back unreadable, counts the prompt it sent. One the endpoint refused with an error status is not counted.
 - It covers `ragfuzz run`. `replay` and `providers-doctor --bench` send a small fixed number of requests and have no cost limit.
 - It cannot see what a RAG target spends on its own model.
 

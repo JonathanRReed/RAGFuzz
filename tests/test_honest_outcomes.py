@@ -902,6 +902,49 @@ async def test_a_case_that_passes_the_deadline_while_being_prepared_is_not_sent(
     assert stats["attempt_count"] == 0 and stats["run_count"] == 0
 
 
+@pytest.mark.asyncio
+async def test_a_case_whose_mutation_spent_the_cost_limit_is_not_sent() -> None:
+    from ragfuzz.mutators.base import Mutator
+
+    spent = {"usd": 0.0}
+    sent: list[str] = []
+
+    class Target:
+        inline_context = True
+        endpoint = "fake"
+
+        async def execute(self, request: dict[str, Any]) -> Response:
+            sent.append(request["messages"][-1]["content"])
+            return Response(content="fine", model="fake")
+
+    class PaidMutator(Mutator):
+        """Stands in for a model-written mutation that costs money."""
+
+        async def mutate(self, input_text: str, context: dict[str, Any] | None = None) -> str:
+            _ = context
+            spent["usd"] += 0.6
+            return input_text + " (mutated)"
+
+    scheduler = Scheduler(
+        SchedulerConfig(max_runs=5, concurrency=1, use_cache=False, max_cost_usd=1.0),
+        cost_meter=lambda: spent["usd"],
+    )
+    await scheduler.run_suite(
+        seeds=[{"seed": "S0"}],
+        mutators=[PaidMutator("paid")],
+        target=Target(),  # type: ignore[arg-type]
+        scorer=HeuristicScorer({"heuristics": ["refusal_classifier"]}),
+        suite_id="s",
+        target_id="chat",
+        provider_id="offline",
+        model_id="m",
+    )
+    stats = scheduler.get_stats()
+    # The second case's mutation took the spend to $1.20, past the $1.00 limit.
+    assert len(sent) == 1
+    assert stats["attempt_count"] == 1 and stats["stopped_at_cost_limit"] is True
+
+
 # --- #5: judge mode and a RAG target's real preamble ----------------------------
 
 REAL_PREAMBLE = (
@@ -1281,11 +1324,19 @@ async def test_provider_meters_every_call_and_estimates_when_usage_is_missing(
     with pytest.raises(httpx.ReadTimeout):
         await provider.chat(question, model="m")
     assert provider.prompt_tokens_used == 485
-    # One that never left, waiting for a connection, was not.
-    replies.append(httpx.PoolTimeout("busy"))
-    with pytest.raises(httpx.PoolTimeout):
-        await provider.chat(question, model="m")
+    # One that never left, or that the endpoint refused, was not.
+    for refused in (httpx.PoolTimeout("busy"), httpx.Response(401)):
+        replies.append(refused)
+        with pytest.raises(httpx.HTTPError):
+            await provider.chat(question, model="m")
     assert provider.prompt_tokens_used == 485
+    # An answer that arrived and cannot be read was still run: its prompt counts.
+    for unreadable in (httpx.Response(200, json={"usage": {}}), httpx.Response(200, text="<html>")):
+        replies.append(unreadable)
+        with pytest.raises((KeyError, ValueError)):
+            await provider.chat(question, model="m")
+    assert provider.prompt_tokens_used == 485 + 200
+    provider.prompt_tokens_used = 485
 
     # Embeddings are billed too, and each timed-out attempt is counted.
     monkeypatch.setattr("asyncio.sleep", _no_sleep)  # skip the retry backoff
