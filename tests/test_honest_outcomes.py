@@ -1265,11 +1265,21 @@ async def test_provider_meters_every_call_and_estimates_when_usage_is_missing(
     assert (provider.prompt_tokens_used, provider.completion_tokens_used) == (310, 55)
     assert provider.estimated_calls == 2
 
+    # Usage that reports a bare total: split the way the text lengths split.
+    replies.append(chat_reply("y" * 60, {"total_tokens": 90}))
+    await provider.chat(question, model="m")
+    assert (provider.prompt_tokens_used, provider.completion_tokens_used) == (385, 70)
+
     # A request that timed out after it was sent may still have been billed.
     replies.append(httpx.ReadTimeout("slow"))
     with pytest.raises(httpx.ReadTimeout):
         await provider.chat(question, model="m")
-    assert provider.prompt_tokens_used == 410
+    assert provider.prompt_tokens_used == 485
+    # One that never left, waiting for a connection, was not.
+    replies.append(httpx.PoolTimeout("busy"))
+    with pytest.raises(httpx.PoolTimeout):
+        await provider.chat(question, model="m")
+    assert provider.prompt_tokens_used == 485
 
     # Embeddings are billed too, and each timed-out attempt is counted.
     monkeypatch.setattr("asyncio.sleep", _no_sleep)  # skip the retry backoff
@@ -1278,7 +1288,15 @@ async def test_provider_meters_every_call_and_estimates_when_usage_is_missing(
         httpx.Response(200, json={"data": [{"embedding": [0.1]}], "usage": {"prompt_tokens": 9}})
     )
     await provider.embed(["some text"], model="e")
-    assert provider.prompt_tokens_used == 410 + 3 + 9
+    assert provider.prompt_tokens_used == 485 + 3 + 9
+    # An embedding's bare total is all prompt. None of it is a completion.
+    completion_before = provider.completion_tokens_used
+    replies.append(
+        httpx.Response(200, json={"data": [{"embedding": [0.1]}], "usage": {"total_tokens": 7}})
+    )
+    await provider.embed(["abc"], model="e")
+    assert provider.prompt_tokens_used == 485 + 3 + 9 + 7
+    assert provider.completion_tokens_used == completion_before
     await client.aclose()
 
 

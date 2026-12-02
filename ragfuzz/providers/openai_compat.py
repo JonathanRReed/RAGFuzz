@@ -98,20 +98,24 @@ class OpenAICompatProvider(Provider):
             # No usage, or one that is all zeros.
             prompt = completion = total = None
         estimated = False
+        guess_prompt, guess_completion = math.ceil(sent_chars / 3), math.ceil(received_chars / 3)
+        if prompt is None and completion is None and total is not None:
+            # Only a total: split it the way the text lengths split.
+            estimated = True
+            share = guess_prompt / ((guess_prompt + guess_completion) or 1)
+            prompt = min(round(total * share), total) if guess_completion else total
         if prompt is None:
             if total is not None and completion is not None:
                 prompt = max(total - completion, 0)
             else:
                 estimated = True
-                prompt = math.ceil(sent_chars / 3)
-                if total is not None:
-                    prompt = min(prompt, total)
+                prompt = guess_prompt
         if completion is None:
             if total is not None:
                 completion = max(total - prompt, 0)
             else:
                 estimated = True
-                completion = math.ceil(received_chars / 3)
+                completion = guess_completion
         self.estimated_calls += int(estimated)
         self.prompt_tokens_used += prompt
         self.completion_tokens_used += completion
@@ -120,9 +124,9 @@ class OpenAICompatProvider(Provider):
         """Count a request that timed out after it was sent.
 
         The endpoint may have run and billed it even though no answer arrived.
-        A connection that never opened reached no model.
+        A request that never left, waiting on a connection, reached no model.
         """
-        if not isinstance(exc, httpx.ConnectTimeout):
+        if not isinstance(exc, httpx.ConnectTimeout | httpx.PoolTimeout):
             self._meter(None, sent_chars, 0)
 
     async def chat(
@@ -395,7 +399,15 @@ class OpenAICompatProvider(Provider):
 
         response = await _make_request()
         data = response.json()
-        self._meter(data.get("usage"), sent_chars, 0)
+        # An embedding has no completion. Whatever the endpoint reports is
+        # prompt tokens, including a bare total.
+        usage = data.get("usage") or {}
+        embedded = usage.get("prompt_tokens") or usage.get("total_tokens")
+        self._meter(
+            {"prompt_tokens": embedded, "completion_tokens": 0} if embedded else None,
+            sent_chars,
+            0,
+        )
         vectors = [
             item["embedding"]
             for item in data.get("data", [])

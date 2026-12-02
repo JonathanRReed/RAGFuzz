@@ -1159,8 +1159,8 @@ def run(
                     console.print(
                         "WARN The run stopped at the configured [budget] max_duration_seconds."
                     )
-                # Nine places: a real spend, however small, must not round to 0.
-                total_cost_usd = round(stats["total_cost_usd"], 9) if cost_known else None
+                # Not rounded: a real spend, however small, must not read as 0.
+                total_cost_usd = stats["total_cost_usd"] if cost_known else None
                 if total_cost_usd is None:
                     console.print(
                         f"WARN Cost: unknown. Provider '{provider_id}' has no prices, so the "
