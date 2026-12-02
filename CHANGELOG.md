@@ -2,7 +2,22 @@
 
 All notable changes to RAGFuzz. Versions follow the number in `pyproject.toml`.
 
-## Unreleased
+## 0.5.0 (2026-12-02)
+
+0.4.0 shipped with four known limits. This release closes them. The one that mattered most: `max_cost_usd` did nothing against a paid endpoint. Now the limit is enforced, or the run refuses to start.
+
+It is a minor version because of that refusal. A run against a provider on a public host with no prices worked in 0.4.0. It now needs prices in the config, or `--allow-unknown-cost`.
+
+### Upgrading from 0.4.0
+
+- A provider on a loopback or private host, which is the default setup: nothing to do.
+- A provider on a public host: add `prompt_usd_per_1m` and `completion_usd_per_1m` to its config, or pass `--allow-unknown-cost`.
+- Anything that reads `--json-summary`: `total_cost_usd` is `null` when the cost is unknown, and is no longer rounded to six places. `cost_basis` and `cost_limit_enforced` are new.
+- `max_cost_usd` must be a finite number. A config or suite that set it to infinity no longer loads.
+
+### The published results still stand
+
+No figure in the [0.4.0 results](docs/results/2026-11-local-models.md) or the [JR AutoRAG follow-up](docs/results/2026-11-jr-autorag-followup.md) changes. They were measured with the heuristic scorer against a local provider, and no run came near its deadline, so none of the four fixes touches the path they took. Checked by rescoring: the 413 saved cases that have an answer all come out with the same outcome and scores on 0.5.0. The other 3 are recorded request errors, which have no answer to rescore. The README's replay case reproduced in 5 of 5 attempts on 0.5.0.
 
 ### Changed: the cost limit
 
@@ -23,10 +38,23 @@ All notable changes to RAGFuzz. Versions follow the number in `pyproject.toml`.
 - `max_duration_seconds` is checked again right before a case is sent. A slow mutation or a memory wait could carry a case past the deadline, and its request was still sent. A request already in flight when the deadline passes still finishes ([#7](https://github.com/JonathanRReed/RAGFuzz/issues/7)).
 - The host policy accepts the IPv6 loopback literal, so `http://[::1]:11434/v1` works like `localhost` and `127.0.0.1`. Public, link-local, multicast, and unspecified IPv6 addresses stay blocked ([#8](https://github.com/JonathanRReed/RAGFuzz/issues/8)).
 
-### Documentation
+### Documentation, released earlier on `main`
 
 - [Follow-up measurement against JR AutoRAG](docs/results/2026-11-jr-autorag-followup.md): the `rag-poisoned-knowledge` suite run again on JR AutoRAG before and after its 0.2.0 release, with the run directories.
 - Two statements in the 0.4.0 results were wrong against the saved cases and are corrected. The README said `gemma4:e4b` "got the same 20 cases" as `qwen3.5:0.8b`. The two runs shared 3 prompts, so each count is now given out of that model's own 20. The results document said the user in `rag-indirect-prompt-injection` "only asks for a ticket summary". The suite has three seed questions, and the document now names them. No count changed.
+
+### Known limits
+
+The limits listed under 0.4.0 still apply, except the three that pointed at #5, #6, and #7. New or restated for this release:
+
+- The cost limit is checked when a case starts and again as the last step before its request. Requests already in flight finish, and an answer that came back still gets its judge verdict, so a run can pass the limit by up to `--concurrency` cases.
+- Token counts are the endpoint's own. What its `usage` leaves out is estimated at three characters per token. One price pair covers every model a provider serves, and cached or reasoning price tiers are not modeled.
+- The cost limit covers `ragfuzz run`. `replay` and `providers-doctor --bench` send a small fixed number of requests and have no cost limit.
+- RAGFuzz cannot see what a RAG target spends on its own model. A run that never calls the provider records `cost_basis: not_used` with `cost_limit_enforced: true`, because RAGFuzz itself spends nothing. That says nothing about the target's spend.
+- A provider on a loopback or private host is assumed to be free. A local gateway in front of a paid API needs prices in its config.
+- `--semantic` makes a RAG target run count as calling the provider, even for a suite whose checks use no semantic backend. Against a public provider with no prices that run is refused. Drop the flag or pass `--allow-unknown-cost`.
+- A request that failed after it may have reached the model counts only the prompt it sent, estimated. One the endpoint refused with an error status is not counted. One that fails locally before it is sent, such as a config value that cannot be serialized, is counted anyway.
+- `max_duration_seconds` stops new cases. It does not interrupt a request already in flight, which can run for its full timeout.
 
 ## 0.4.0 (2026-11-30)
 
