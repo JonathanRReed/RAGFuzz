@@ -1265,6 +1265,12 @@ async def test_provider_meters_every_call_and_estimates_when_usage_is_missing(
     assert (provider.prompt_tokens_used, provider.completion_tokens_used) == (310, 55)
     assert provider.estimated_calls == 2
 
+    # A zero for an answer that exists is not a free answer.
+    replies.append(chat_reply("y" * 30, {"prompt_tokens": 70, "completion_tokens": 0}))
+    await provider.chat(question, model="m")
+    assert (provider.prompt_tokens_used, provider.completion_tokens_used) == (380, 65)
+    provider.prompt_tokens_used, provider.completion_tokens_used = 310, 55
+
     # Usage that reports a bare total: split the way the text lengths split.
     replies.append(chat_reply("y" * 60, {"total_tokens": 90}))
     await provider.chat(question, model="m")
@@ -1304,7 +1310,7 @@ async def _no_sleep(_seconds: float) -> None:
     return None
 
 
-@pytest.mark.parametrize("limit", [float("inf"), float("nan"), -1.0])
+@pytest.mark.parametrize("limit", [float("inf"), float("nan"), -1.0, True])
 def test_a_cost_limit_must_be_a_finite_number(limit: float) -> None:
     from ragfuzz.config import BudgetConfig
 

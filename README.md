@@ -215,7 +215,7 @@ RAGFuzz ships no price list. Each run prices its provider one of three ways and 
 | `assumed_local_free` | No prices, and the provider is on a loopback or private host | Takes the cost as 0. That is an assumption, not a measurement |
 | `unknown` | No prices, and the provider is on any other host | Refuses to start |
 
-The provider's name in the config plays no part. `[providers.ollama]` pointed at a paid endpoint is `unknown`.
+The provider's name in the config plays no part. `[providers.ollama]` pointed at a paid endpoint is `unknown`. A run that never calls the provider's model, such as a RAG target scored by heuristics, records `not_used` and spends nothing through RAGFuzz.
 
 ```toml
 [providers.cloud]
@@ -227,14 +227,14 @@ prompt_usd_per_1m = 0.15
 completion_usd_per_1m = 0.60
 ```
 
-Prices are USD per one million tokens, and both are required. A local gateway that forwards to a paid API looks local, so give it prices too.
+Prices are USD per one million tokens, and both are required. One pair covers every model the provider serves, so when the judge, the attacker, or the embedding model costs more than the target, set the prices of the most expensive one the run uses. A local gateway that forwards to a paid API looks local, so give it prices too. For a remote endpoint that really is free, set both prices to 0.
 
 `--allow-unknown-cost` runs a provider with no prices anyway. The cost is reported as unknown, never 0, `cost_limit_enforced` is false, and only `max_runs` and `max_duration_seconds` bound the run.
 
 What the limit does not do:
 
 - It is checked before each case is sent. Cases already in flight finish, so a run can pass the limit by up to `--concurrency` cases.
-- Token counts come from the `usage` the endpoint reports. A response without one is estimated at three characters per token, and the run says how many calls were estimated. Embedding requests are priced at the prompt rate.
+- Token counts come from the `usage` the endpoint reports. What it leaves out is estimated at three characters per token, and the run says how many calls were estimated. Embedding requests are priced at the prompt rate. A request that fails after it was sent is counted only when it timed out.
 - It covers `ragfuzz run`. `replay` and `providers-doctor --bench` send a small fixed number of requests and have no cost limit.
 - It cannot see what a RAG target spends on its own model.
 

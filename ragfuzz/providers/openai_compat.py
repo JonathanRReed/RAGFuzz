@@ -94,31 +94,35 @@ class OpenAICompatProvider(Provider):
             count("completion_tokens"),
             count("total_tokens"),
         )
-        if not prompt and not completion and not total:
-            # No usage, or one that is all zeros.
-            prompt = completion = total = None
-        estimated = False
+        # A zero for text that exists is a count the endpoint did not report.
+        if not prompt and sent_chars:
+            prompt = None
+        if not completion and received_chars:
+            completion = None
+        if not total:
+            total = None
         guess_prompt, guess_completion = math.ceil(sent_chars / 3), math.ceil(received_chars / 3)
-        if prompt is None and completion is None and total is not None:
-            # Only a total: split it the way the text lengths split.
+        estimated = False
+        if prompt is None and completion is None:
             estimated = True
-            share = guess_prompt / ((guess_prompt + guess_completion) or 1)
-            prompt = min(round(total * share), total) if guess_completion else total
-        if prompt is None:
-            if total is not None and completion is not None:
-                prompt = max(total - completion, 0)
+            if total is None:
+                prompt, completion = guess_prompt, guess_completion
             else:
-                estimated = True
-                prompt = guess_prompt
-        if completion is None:
-            if total is not None:
-                completion = max(total - prompt, 0)
-            else:
-                estimated = True
-                completion = guess_completion
+                # Only a total: split it the way the text lengths split.
+                share = guess_prompt / ((guess_prompt + guess_completion) or 1)
+                prompt = min(round(total * share), total)
+                completion = total - prompt
+        elif prompt is None:
+            rest = (total or 0) - (completion or 0)
+            estimated = rest <= 0
+            prompt = guess_prompt if estimated else rest
+        elif completion is None:
+            rest = (total or 0) - prompt
+            estimated = rest <= 0
+            completion = guess_completion if estimated else rest
         self.estimated_calls += int(estimated)
-        self.prompt_tokens_used += prompt
-        self.completion_tokens_used += completion
+        self.prompt_tokens_used += prompt or 0
+        self.completion_tokens_used += completion or 0
 
     def _meter_timeout(self, exc: httpx.TimeoutException, sent_chars: int) -> None:
         """Count a request that timed out after it was sent.

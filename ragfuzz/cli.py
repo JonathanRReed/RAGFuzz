@@ -1051,7 +1051,9 @@ def run(
                     vram_monitor = VRAMMonitor(threshold_mb=config.vram_threshold_mb)
 
                 cache = Cache(cache_dir=config.cache_dir) if not no_cache else None
-                suite_cost_limit = suite_config.budget.get("max_cost_usd", 10.0)
+                suite_cost_limit = suite_config.budget.get("max_cost_usd")
+                if suite_cost_limit is None:  # absent, or an explicit null
+                    suite_cost_limit = 10.0
                 cost_limit = (
                     min(suite_cost_limit, config.budget.max_cost_usd)
                     if config.budget.max_cost_usd is not None
@@ -1170,13 +1172,15 @@ def run(
                     console.print("Cost: $0, assumed for a provider on a local host.")
                 elif run_cost_basis == CONFIGURED:
                     estimated = provider_instance.estimated_calls
+                    # Two places would print a limit under a cent as $0.00.
+                    limit_text = f"${cost_limit:.2f}" if cost_limit >= 0.01 else f"${cost_limit:g}"
                     spent = (
                         "less than $0.0001"
                         if 0 < total_cost_usd < 0.0001
                         else f"${total_cost_usd:.4f}"
                     )
                     console.print(
-                        f"Cost: {spent} of a ${cost_limit:.2f} limit, at the configured prices"
+                        f"Cost: {spent} of a {limit_text} limit, at the configured prices"
                         + (
                             f" ({estimated} call(s) returned no token usage and were estimated "
                             "from text length)."
@@ -1186,7 +1190,7 @@ def run(
                     )
                     if stats["stopped_at_cost_limit"]:
                         console.print(
-                            f"WARN The run stopped at the cost limit of ${cost_limit:.2f}."
+                            f"WARN The run stopped at the cost limit of {limit_text}."
                         )
                 console.print(f"\nReport: [bold]{report_path}[/bold]")
 

@@ -179,7 +179,10 @@ class BudgetConfig:
         if self.max_runs is not None and self.max_runs <= 0:
             raise ValueError("max_runs must be positive or None")
         if self.max_cost_usd is not None and not (
-            math.isfinite(self.max_cost_usd) and self.max_cost_usd >= 0
+            not isinstance(self.max_cost_usd, bool)
+            and isinstance(self.max_cost_usd, int | float)
+            and math.isfinite(self.max_cost_usd)
+            and self.max_cost_usd >= 0
         ):
             # An infinite limit is no limit, and would still read as enforced.
             raise ValueError("max_cost_usd must be finite and non-negative, or None")

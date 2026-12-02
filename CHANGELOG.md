@@ -11,8 +11,8 @@ All notable changes to RAGFuzz. Versions follow the number in `pyproject.toml`.
 - A provider config can carry prices: `prompt_usd_per_1m` and `completion_usd_per_1m`, USD per one million tokens. Both or neither.
 - A provider is free because of where it is, not what it is called. With no prices, a loopback or private host is assumed to cost 0, and the run records that as `cost_basis: assumed_local_free`. `[providers.ollama]` pointed at a public endpoint is no longer free.
 - The limit counts every chat and embedding request the run sends to the provider. Judge verdicts, model-written mutations, and `--semantic` scoring were not counted before. Whatever a response's `usage` does not report is estimated at three characters per token, and a request that timed out after it was sent counts its prompt.
-- `--json-summary`, `run.json`, and the audit event carry `cost_basis` and `cost_limit_enforced`. The run prints its cost, and says so when it stopped at the limit.
-- `--dry-run` prints "unknown" for a provider with no prices, and for a RAG target, whose spend RAGFuzz cannot see. It used to print `$0.0000`.
+- `--json-summary`, `run.json`, and the audit event carry `cost_basis` and `cost_limit_enforced`. A run that calls the provider prints its cost, and says so when it stopped at the limit.
+- `--dry-run` prints "unknown" for a provider on a public host with no prices, and for a RAG target, whose spend RAGFuzz cannot see. It used to print `$0.0000`.
 - `max_cost_usd` must be a finite number, in `ragfuzz.toml` and in a suite. An infinite limit used to be accepted.
 - Token usage a RAG target reports is no longer priced at the chat provider's rates. RAGFuzz cannot see what a RAG target spends.
 
