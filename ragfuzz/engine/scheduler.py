@@ -556,7 +556,9 @@ class Scheduler:
             "cache_hits": self._cache_hits,
             "outcomes": dict(self._outcomes),
             "stopped_at_deadline": self._past_deadline(),
-            "stopped_at_cost_limit": self._spent_usd() >= self.config.max_cost_usd,
+            # Reaching the limit on the run's last case did not cut it short.
+            "stopped_at_cost_limit": self._spent_usd() >= self.config.max_cost_usd
+            and self._attempt_count < self.config.max_runs,
             "total_cost_usd": self._spent_usd(),
             "max_runs": self.config.max_runs,
             "concurrency": self.config.concurrency,
