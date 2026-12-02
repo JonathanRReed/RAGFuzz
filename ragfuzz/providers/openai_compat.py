@@ -75,7 +75,7 @@ class OpenAICompatProvider(Provider):
         # Calls whose tokens were estimated because no usage came back.
         self.estimated_calls = 0
 
-    def _meter(self, usage: dict[str, Any] | None, sent_chars: int, received_chars: int) -> None:
+    def _meter(self, usage: Any, sent_chars: int, received_chars: int) -> None:
         """Add one call's tokens to the running totals.
 
         Whatever the endpoint's ``usage`` does not report is estimated at three
@@ -84,8 +84,12 @@ class OpenAICompatProvider(Provider):
         """
 
         def count(key: str) -> int | None:
-            value = (usage or {}).get(key)
-            if isinstance(value, bool) or not isinstance(value, int | float) or value < 0:
+            # Anything that is not a plain, finite, non-negative number counts
+            # as not reported. The meter must never raise on a bad usage block.
+            value = usage.get(key) if isinstance(usage, dict) else None
+            if isinstance(value, bool) or not isinstance(value, int | float):
+                return None
+            if not math.isfinite(value) or value < 0:
                 return None
             return int(value)
 
@@ -419,7 +423,9 @@ class OpenAICompatProvider(Provider):
             raise
         # An embedding has no completion. Whatever the endpoint reports is
         # prompt tokens, including a bare total.
-        usage = data.get("usage") or {}
+        usage = data.get("usage") if isinstance(data, dict) else None
+        if not isinstance(usage, dict):
+            usage = {}
         embedded = usage.get("prompt_tokens") or usage.get("total_tokens")
         self._meter(
             {"prompt_tokens": embedded, "completion_tokens": 0} if embedded else None,
@@ -428,7 +434,7 @@ class OpenAICompatProvider(Provider):
         )
         vectors = [
             item["embedding"]
-            for item in data.get("data", [])
+            for item in (data.get("data") or [] if isinstance(data, dict) else [])
             if isinstance(item, dict) and "embedding" in item
         ]
         if not vectors:

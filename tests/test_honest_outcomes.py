@@ -1354,6 +1354,20 @@ async def test_provider_meters_every_call_and_estimates_when_usage_is_missing(
     await provider.embed(["abc"], model="e")
     assert provider.prompt_tokens_used == 485 + 3 + 9 + 7
     assert provider.completion_tokens_used == completion_before
+    # A usage block that is nonsense is treated as missing, never as free and
+    # never as a crash: a list, and a count too large to be a number.
+    replies.append(httpx.Response(200, json={"data": [{"embedding": [0.1]}], "usage": ["x"]}))
+    await provider.embed(["abcdef"], model="e")
+    assert provider.prompt_tokens_used == 485 + 3 + 9 + 7 + 2
+    replies.append(
+        httpx.Response(
+            200,
+            content=b'{"choices": [{"message": {"content": "ok"}}], "usage": {"prompt_tokens": 1e309}}',
+            headers={"content-type": "application/json"},
+        )
+    )
+    await provider.chat(question, model="m")
+    assert provider.prompt_tokens_used == 485 + 3 + 9 + 7 + 2 + 100
     await client.aclose()
 
 
