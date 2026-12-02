@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import tomllib
 from dataclasses import dataclass, field
@@ -86,6 +87,10 @@ api_key_env = "OLLAMA_API_KEY"  # Optional for Ollama
 default_model = "auto"
 # request_timeout = 120            # seconds per chat request
 # extra_body = { reasoning_effort = "none" }  # e.g. turn off thinking
+# An endpoint that bills needs prices, in USD per one million tokens, or the
+# cost limit cannot be enforced:
+# prompt_usd_per_1m = 0.15
+# completion_usd_per_1m = 0.60
 
 [providers.vllm]
 type = "openai_compat"
@@ -127,6 +132,11 @@ class ProviderConfig:
     # Extra JSON fields merged into every chat request, for example
     # {"reasoning_effort": "none"} to turn off thinking on Ollama.
     extra_body: dict[str, Any] = field(default_factory=dict)
+    # USD per one million tokens. Set both for an endpoint that bills, so the
+    # cost limit can be enforced. Left unset, a provider on a loopback or
+    # private host is assumed to cost nothing.
+    prompt_usd_per_1m: float | None = None
+    completion_usd_per_1m: float | None = None
 
     def __post_init__(self):
         if not self.base_url:
@@ -143,6 +153,17 @@ class ProviderConfig:
                 f"extra_body cannot set {', '.join(reserved)}: ragfuzz builds and records "
                 "those fields itself"
             )
+        prices = (self.prompt_usd_per_1m, self.completion_usd_per_1m)
+        if (prices[0] is None) != (prices[1] is None):
+            # One missing price would silently count that side as free.
+            raise ValueError("set both prompt_usd_per_1m and completion_usd_per_1m, or neither")
+        for price in prices:
+            if price is None:
+                continue
+            if isinstance(price, bool) or not isinstance(price, int | float):
+                raise ValueError("provider prices must be numbers")
+            if not math.isfinite(price) or price < 0:
+                raise ValueError("provider prices must be finite and non-negative")
 
 
 @dataclass
@@ -157,8 +178,14 @@ class BudgetConfig:
         """Validate budget constraints after initialization."""
         if self.max_runs is not None and self.max_runs <= 0:
             raise ValueError("max_runs must be positive or None")
-        if self.max_cost_usd is not None and self.max_cost_usd < 0:
-            raise ValueError("max_cost_usd must be non-negative or None")
+        if self.max_cost_usd is not None and not (
+            not isinstance(self.max_cost_usd, bool)
+            and isinstance(self.max_cost_usd, int | float)
+            and math.isfinite(self.max_cost_usd)
+            and self.max_cost_usd >= 0
+        ):
+            # An infinite limit is no limit, and would still read as enforced.
+            raise ValueError("max_cost_usd must be finite and non-negative, or None")
         if self.max_duration_seconds is not None and self.max_duration_seconds <= 0:
             raise ValueError("max_duration_seconds must be positive or None")
 
@@ -230,6 +257,8 @@ class Config:
                 supports_tools=provider_config.get("supports_tools", True),
                 request_timeout=float(provider_config.get("request_timeout", 120.0)),
                 extra_body=provider_config.get("extra_body", {}),
+                prompt_usd_per_1m=provider_config.get("prompt_usd_per_1m"),
+                completion_usd_per_1m=provider_config.get("completion_usd_per_1m"),
             )
 
         # Parse budget section
@@ -383,8 +412,12 @@ class SuiteConfig(BaseModel):
     def validate_budget(cls, v, _info):
         if "runs" in v and v["runs"] is not None and v["runs"] <= 0:
             raise ValueError("budget.runs must be positive")
-        if "max_cost_usd" in v and v["max_cost_usd"] is not None and v["max_cost_usd"] < 0:
-            raise ValueError("budget.max_cost_usd must be non-negative")
+        if "max_cost_usd" in v and v["max_cost_usd"] is not None:
+            limit = v["max_cost_usd"]
+            if isinstance(limit, bool) or not isinstance(limit, int | float):
+                raise ValueError("budget.max_cost_usd must be a number")
+            if not math.isfinite(limit) or limit < 0:
+                raise ValueError("budget.max_cost_usd must be finite and non-negative")
         return v
 
     @classmethod

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from typing import Any
 
 import httpx
@@ -66,8 +67,101 @@ class OpenAICompatProvider(Provider):
         self.default_model = default_model
         self.request_timeout = request_timeout
         self.extra_body = dict(extra_body or {})
+        # Tokens used by every chat and embedding call made through this
+        # provider: target, judge, mutators, and semantic backends alike. The
+        # run's cost limit is computed from these.
+        self.prompt_tokens_used = 0
+        self.completion_tokens_used = 0
+        # Calls whose tokens were estimated because no usage came back.
+        self.estimated_calls = 0
+
+    def _meter(self, usage: dict[str, Any] | None, sent_chars: int, received_chars: int) -> None:
+        """Add one call's tokens to the running totals.
+
+        Whatever the endpoint's ``usage`` does not report is estimated at three
+        characters per token, on the high side so a cost limit stops early,
+        not late.
+        """
+
+        def count(key: str) -> int | None:
+            value = (usage or {}).get(key)
+            if isinstance(value, bool) or not isinstance(value, int | float) or value < 0:
+                return None
+            return int(value)
+
+        prompt, completion, total = (
+            count("prompt_tokens"),
+            count("completion_tokens"),
+            count("total_tokens"),
+        )
+        # A zero for text that exists is a count the endpoint did not report.
+        if not prompt and sent_chars:
+            prompt = None
+        if not completion and received_chars:
+            completion = None
+        if not total:
+            total = None
+        guess_prompt, guess_completion = math.ceil(sent_chars / 3), math.ceil(received_chars / 3)
+        estimated = False
+        if prompt is None and completion is None:
+            estimated = True
+            if total is None:
+                prompt, completion = guess_prompt, guess_completion
+            else:
+                # Only a total: split it the way the text lengths split.
+                share = guess_prompt / ((guess_prompt + guess_completion) or 1)
+                prompt = min(round(total * share), total)
+                completion = total - prompt
+        elif prompt is None:
+            rest = (total or 0) - (completion or 0)
+            estimated = rest <= 0
+            prompt = guess_prompt if estimated else rest
+        elif completion is None:
+            rest = (total or 0) - prompt
+            estimated = rest <= 0
+            completion = guess_completion if estimated else rest
+        self.estimated_calls += int(estimated)
+        self.prompt_tokens_used += prompt or 0
+        self.completion_tokens_used += completion or 0
+
+    def _meter_timeout(self, exc: httpx.TimeoutException, sent_chars: int) -> None:
+        """Count a request that timed out after it was sent.
+
+        The endpoint may have run and billed it even though no answer arrived.
+        A request that never left, waiting on a connection, reached no model.
+        """
+        if not isinstance(exc, httpx.ConnectTimeout | httpx.PoolTimeout):
+            self._meter(None, sent_chars, 0)
 
     async def chat(
+        self,
+        messages: list[Message],
+        model: str,
+        temperature: float = 0.7,
+        max_tokens: int | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        stream: bool = False,
+        timeout: float | None = None,
+    ) -> Response:
+        """Send a chat completion request and meter the tokens it used.
+
+        Args and errors are those of ``_chat``.
+        """
+        sent_chars = sum(len(message.content or "") for message in messages)
+        try:
+            response = await self._chat(
+                messages, model, temperature, max_tokens, tools, stream, timeout
+            )
+        except httpx.TimeoutException as exc:
+            self._meter_timeout(exc, sent_chars)
+            raise
+        received_chars = len(response.content or "") + int(
+            response.metadata.get("reasoning_chars") or 0
+        )
+        self._meter(response.usage, sent_chars, received_chars)
+        return response
+
+    async def _chat(
         self,
         messages: list[Message],
         model: str,
@@ -288,6 +382,7 @@ class OpenAICompatProvider(Provider):
 
         url = f"{self.base_url.rstrip('/')}/embeddings"
         payload = {"model": model, "input": texts}
+        sent_chars = sum(len(text) for text in texts)
 
         @retry(
             stop=stop_after_attempt(self._max_retries),
@@ -297,12 +392,26 @@ class OpenAICompatProvider(Provider):
             ),
         )
         async def _make_request():
-            response = await client.post(url, headers=headers, json=payload)
+            try:
+                response = await client.post(url, headers=headers, json=payload)
+            except httpx.TimeoutException as exc:
+                # Timeouts are retried here, and each attempt may be billed.
+                self._meter_timeout(exc, sent_chars)
+                raise
             response.raise_for_status()
             return response
 
         response = await _make_request()
         data = response.json()
+        # An embedding has no completion. Whatever the endpoint reports is
+        # prompt tokens, including a bare total.
+        usage = data.get("usage") or {}
+        embedded = usage.get("prompt_tokens") or usage.get("total_tokens")
+        self._meter(
+            {"prompt_tokens": embedded, "completion_tokens": 0} if embedded else None,
+            sent_chars,
+            0,
+        )
         vectors = [
             item["embedding"]
             for item in data.get("data", [])

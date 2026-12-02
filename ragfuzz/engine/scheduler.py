@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -17,7 +18,6 @@ from ragfuzz.engine.corpus import Corpus, CorpusEntry
 from ragfuzz.models import Case, ScoreVector
 from ragfuzz.mutators.base import Mutator
 from ragfuzz.mutators.graph import MutationGraph
-from ragfuzz.pricing import estimate_cost
 from ragfuzz.scoring.base import NotEvaluated, Scorer
 from ragfuzz.scoring.heuristics import HeuristicScorer
 from ragfuzz.scoring.outcomes import is_failure
@@ -66,6 +66,7 @@ class Scheduler:
         corpus: Corpus | None = None,
         cache: Cache | None = None,
         vram_monitor: Any = None,
+        cost_meter: Callable[[], float] | None = None,
     ):
         """Initialize the scheduler.
 
@@ -74,12 +75,16 @@ class Scheduler:
             corpus: Initial corpus.
             cache: Cache for request deduplication.
             vram_monitor: Optional VRAM monitor for throttling.
+            cost_meter: Returns the USD spent so far on the run's own model
+                calls. Without one nothing is counted, and ``max_cost_usd``
+                never stops the run.
         """
         self.config = config or SchedulerConfig()
         self.corpus = corpus or Corpus()
         self.cache = cache or Cache()
         self.mutation_graph = MutationGraph()
         self.vram_monitor = vram_monitor
+        self._cost_meter = cost_meter
 
         self._run_count = 0
         self._attempt_count = 0
@@ -154,7 +159,7 @@ class Scheduler:
         while (
             self._run_count < self.config.max_runs
             and self._attempt_count < self.config.max_runs
-            and self._total_cost_usd < self.config.max_cost_usd
+            and self._spent_usd() < self.config.max_cost_usd
             and not self._past_deadline()
         ):
             prioritized = self.corpus.prioritize_entries(
@@ -238,7 +243,7 @@ class Scheduler:
             async with self._lock:
                 if (
                     self._attempt_count >= self.config.max_runs
-                    or self._total_cost_usd >= self.config.max_cost_usd
+                    or self._spent_usd() >= self.config.max_cost_usd
                     or self._past_deadline()
                 ):
                     return None
@@ -450,18 +455,6 @@ class Scheduler:
                     self._run_count += 1
                     case_number = self._run_count
                     self._outcomes[outcome] += 1
-                    if target_response.usage:
-                        prompt_tokens = target_response.usage.get(
-                            "prompt_tokens", target_response.usage.get("total_tokens", 0)
-                        )
-                        completion_tokens = target_response.usage.get("completion_tokens", 0)
-                        if not completion_tokens and target_response.usage.get("total_tokens"):
-                            completion_tokens = (
-                                target_response.usage.get("total_tokens", 0) - prompt_tokens
-                            )
-                        self._total_cost_usd += estimate_cost(
-                            prompt_tokens, completion_tokens, provider_id, model_id
-                        )
 
                 retrieval_metadata = target_response.metadata.get("retrieval")
                 if not isinstance(retrieval_metadata, dict):
@@ -493,6 +486,12 @@ class Scheduler:
                     outcome="error",
                     outcome_reason=reason,
                 )
+
+    def _spent_usd(self) -> float:
+        """USD spent so far, as the cost meter reports it."""
+        if self._cost_meter is not None:
+            self._total_cost_usd = self._cost_meter()
+        return self._total_cost_usd
 
     def _past_deadline(self) -> bool:
         return self._deadline is not None and time.monotonic() >= self._deadline
@@ -557,7 +556,10 @@ class Scheduler:
             "cache_hits": self._cache_hits,
             "outcomes": dict(self._outcomes),
             "stopped_at_deadline": self._past_deadline(),
-            "total_cost_usd": self._total_cost_usd,
+            # Reaching the limit on the run's last case did not cut it short.
+            "stopped_at_cost_limit": self._spent_usd() >= self.config.max_cost_usd
+            and self._attempt_count < self.config.max_runs,
+            "total_cost_usd": self._spent_usd(),
             "max_runs": self.config.max_runs,
             "concurrency": self.config.concurrency,
             "corpus": corpus_stats,
