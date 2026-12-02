@@ -354,12 +354,20 @@ class Scheduler:
                 ),
             )
 
-            if self.config.use_cache:
-                cached = self.cache.get(cache_key)
-                if cached:
-                    async with self._lock:
-                        self._cache_hits += 1
-                    return None
+            cached = self.cache.get(cache_key) if self.config.use_cache else None
+
+            # The memory wait, the mutations, and the cache lookup above can
+            # outlast the run's deadline. This is the last step before the
+            # request, and a case that is not sent is not an attempt.
+            if self._past_deadline():
+                async with self._lock:
+                    self._attempt_count -= 1
+                return None
+
+            if cached:
+                async with self._lock:
+                    self._cache_hits += 1
+                return None
 
             def _case(**fields: Any) -> Case:
                 return Case(
