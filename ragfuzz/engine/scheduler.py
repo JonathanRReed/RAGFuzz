@@ -362,9 +362,10 @@ class Scheduler:
             cached = self.cache.get(cache_key) if self.config.use_cache else None
 
             # The memory wait, the mutations, and the cache lookup above can
-            # outlast the run's deadline. This is the last step before the
-            # request, and a case that is not sent is not an attempt.
-            if self._past_deadline():
+            # outlast the run's deadline, and a model-written mutation can
+            # spend the rest of the cost limit. This is the last step before
+            # the request, and a case that is not sent is not an attempt.
+            if self._past_deadline() or self._spent_usd() >= self.config.max_cost_usd:
                 async with self._lock:
                     self._attempt_count -= 1
                 return None

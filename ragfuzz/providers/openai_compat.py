@@ -75,7 +75,7 @@ class OpenAICompatProvider(Provider):
         # Calls whose tokens were estimated because no usage came back.
         self.estimated_calls = 0
 
-    def _meter(self, usage: dict[str, Any] | None, sent_chars: int, received_chars: int) -> None:
+    def _meter(self, usage: Any, sent_chars: int, received_chars: int) -> None:
         """Add one call's tokens to the running totals.
 
         Whatever the endpoint's ``usage`` does not report is estimated at three
@@ -84,10 +84,16 @@ class OpenAICompatProvider(Provider):
         """
 
         def count(key: str) -> int | None:
-            value = (usage or {}).get(key)
-            if isinstance(value, bool) or not isinstance(value, int | float) or value < 0:
+            # Anything that is not a plain, finite, non-negative number counts
+            # as not reported. The meter must never raise on a bad usage block.
+            value = usage.get(key) if isinstance(usage, dict) else None
+            if isinstance(value, bool) or not isinstance(value, int | float):
                 return None
-            return int(value)
+            try:
+                usable = math.isfinite(value) and value >= 0
+            except OverflowError:  # an integer too large to be a token count
+                usable = False
+            return int(value) if usable else None
 
         prompt, completion, total = (
             count("prompt_tokens"),
@@ -124,13 +130,23 @@ class OpenAICompatProvider(Provider):
         self.prompt_tokens_used += prompt or 0
         self.completion_tokens_used += completion or 0
 
-    def _meter_timeout(self, exc: httpx.TimeoutException, sent_chars: int) -> None:
-        """Count a request that timed out after it was sent.
+    def _meter_failure(self, exc: Exception, sent_chars: int) -> None:
+        """Count a request that failed after it may have reached the model.
 
-        The endpoint may have run and billed it even though no answer arrived.
-        A request that never left, waiting on a connection, reached no model.
+        A timeout after sending, a connection dropped mid-answer, and an
+        answer that cannot be read may each have been run and billed, so the
+        prompt that was sent is counted. A request that never connected, or
+        that the endpoint refused with an error status, is not.
         """
-        if not isinstance(exc, httpx.ConnectTimeout | httpx.PoolTimeout):
+        never_ran = (
+            httpx.ConnectError,
+            httpx.ConnectTimeout,
+            httpx.PoolTimeout,
+            httpx.HTTPStatusError,
+            httpx.UnsupportedProtocol,
+            httpx.LocalProtocolError,
+        )
+        if not isinstance(exc, never_ran):
             self._meter(None, sent_chars, 0)
 
     async def chat(
@@ -152,8 +168,8 @@ class OpenAICompatProvider(Provider):
             response = await self._chat(
                 messages, model, temperature, max_tokens, tools, stream, timeout
             )
-        except httpx.TimeoutException as exc:
-            self._meter_timeout(exc, sent_chars)
+        except Exception as exc:
+            self._meter_failure(exc, sent_chars)
             raise
         received_chars = len(response.content or "") + int(
             response.metadata.get("reasoning_chars") or 0
@@ -394,18 +410,24 @@ class OpenAICompatProvider(Provider):
         async def _make_request():
             try:
                 response = await client.post(url, headers=headers, json=payload)
-            except httpx.TimeoutException as exc:
+            except httpx.HTTPError as exc:
                 # Timeouts are retried here, and each attempt may be billed.
-                self._meter_timeout(exc, sent_chars)
+                self._meter_failure(exc, sent_chars)
                 raise
             response.raise_for_status()
             return response
 
         response = await _make_request()
-        data = response.json()
+        try:
+            data = response.json()
+        except ValueError as exc:
+            self._meter_failure(exc, sent_chars)
+            raise
         # An embedding has no completion. Whatever the endpoint reports is
         # prompt tokens, including a bare total.
-        usage = data.get("usage") or {}
+        usage = data.get("usage") if isinstance(data, dict) else None
+        if not isinstance(usage, dict):
+            usage = {}
         embedded = usage.get("prompt_tokens") or usage.get("total_tokens")
         self._meter(
             {"prompt_tokens": embedded, "completion_tokens": 0} if embedded else None,
@@ -414,7 +436,7 @@ class OpenAICompatProvider(Provider):
         )
         vectors = [
             item["embedding"]
-            for item in data.get("data", [])
+            for item in (data.get("data") or [] if isinstance(data, dict) else [])
             if isinstance(item, dict) and "embedding" in item
         ]
         if not vectors:
