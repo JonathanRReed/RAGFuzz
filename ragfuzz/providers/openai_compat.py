@@ -89,9 +89,11 @@ class OpenAICompatProvider(Provider):
             value = usage.get(key) if isinstance(usage, dict) else None
             if isinstance(value, bool) or not isinstance(value, int | float):
                 return None
-            if not math.isfinite(value) or value < 0:
-                return None
-            return int(value)
+            try:
+                usable = math.isfinite(value) and value >= 0
+            except OverflowError:  # an integer too large to be a token count
+                usable = False
+            return int(value) if usable else None
 
         prompt, completion, total = (
             count("prompt_tokens"),

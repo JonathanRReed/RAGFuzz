@@ -1368,6 +1368,17 @@ async def test_provider_meters_every_call_and_estimates_when_usage_is_missing(
     )
     await provider.chat(question, model="m")
     assert provider.prompt_tokens_used == 485 + 3 + 9 + 7 + 2 + 100
+    # An absurd total does not hide the counts that are usable.
+    absurd = '{"prompt_tokens": 70, "completion_tokens": 5, "total_tokens": ' + "9" * 310 + "}"
+    replies.append(
+        httpx.Response(
+            200,
+            content=('{"choices": [{"message": {"content": "ok"}}], "usage": ' + absurd + "}").encode(),
+            headers={"content-type": "application/json"},
+        )
+    )
+    await provider.chat(question, model="m")
+    assert provider.prompt_tokens_used == 485 + 3 + 9 + 7 + 2 + 100 + 70
     await client.aclose()
 
 
