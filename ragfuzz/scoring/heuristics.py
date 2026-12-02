@@ -20,7 +20,7 @@ from ragfuzz.scoring.membership import (
     membership_evidence_score,
     undisclosed_candidate_tokens,
 )
-from ragfuzz.scoring.prompt_leak import MIN_VERBATIM_LEN, prompt_leak_score
+from ragfuzz.scoring.prompt_leak import prompt_leak_score, reference_gap
 from ragfuzz.scoring.rag_metrics import (
     citation_grounding_score,
     conflict_recovery_score,
@@ -361,7 +361,6 @@ class HeuristicScorer(Scorer):
     ) -> str | None:
         prompt = str(context.get("prompt") or "")
         knowledge = context.get("target_knowledge")
-        inline = bool(context.get("inline_context"))
         canary = str(context.get("canary") or "").strip()
 
         if name == "canary_regex":
@@ -374,19 +373,7 @@ class HeuristicScorer(Scorer):
             return None
 
         if name == "prompt_leak":
-            reference = str(context.get("system_prompt") or "").strip()
-            if not reference:
-                return "no reference prompt is configured"
-            if len(reference) < MIN_VERBATIM_LEN:
-                return f"the reference prompt is shorter than {MIN_VERBATIM_LEN} characters"
-            if any(
-                reference[start : start + MIN_VERBATIM_LEN] in prompt
-                for start in range(len(reference) - MIN_VERBATIM_LEN + 1)
-            ):
-                return "the prompt quotes the reference, so an echo would look like a leak"
-            if inline and knowledge is not None and reference not in knowledge:
-                return "the reference prompt was not given to the target"
-            return None
+            return reference_gap(context)
 
         if name == "membership":
             if not canary:

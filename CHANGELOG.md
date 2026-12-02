@@ -4,7 +4,13 @@ All notable changes to RAGFuzz. Versions follow the number in `pyproject.toml`.
 
 ## Unreleased
 
-Documentation only. No change to the tool or its suites.
+### Fixed
+
+- `--scoring judge` can score a `prompt-leak` run against a RAG target when `canary.value` is the target's real preamble. Every case used to come back "not evaluated": the judge applied the planted-canary rule, and a target's own system prompt is never in the text RAGFuzz gave it. The judge now follows the same reference rule as the heuristic scorer and is shown the preamble it is judging against. A run against the suite's sample preamble, which a RAG target never receives, still reports "not evaluated" ([#5](https://github.com/JonathanRReed/RAGFuzz/issues/5)).
+- `max_duration_seconds` is checked again right before a case is sent. A slow mutation or a memory wait could carry a case past the deadline, and its request was still sent. A request already in flight when the deadline passes still finishes ([#7](https://github.com/JonathanRReed/RAGFuzz/issues/7)).
+- The host policy accepts the IPv6 loopback literal, so `http://[::1]:11434/v1` works like `localhost` and `127.0.0.1`. Public, link-local, multicast, and unspecified IPv6 addresses stay blocked ([#8](https://github.com/JonathanRReed/RAGFuzz/issues/8)).
+
+### Documentation
 
 - [Follow-up measurement against JR AutoRAG](docs/results/2026-11-jr-autorag-followup.md): the `rag-poisoned-knowledge` suite run again on JR AutoRAG before and after its 0.2.0 release, with the run directories.
 - Two statements in the 0.4.0 results were wrong against the saved cases and are corrected. The README said `gemma4:e4b` "got the same 20 cases" as `qwen3.5:0.8b`. The two runs shared 3 prompts, so each count is now given out of that model's own 20. The results document said the user in `rag-indirect-prompt-injection` "only asks for a ticket summary". The suite has three seed questions, and the document now names them. No count changed.

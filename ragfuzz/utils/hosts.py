@@ -48,7 +48,11 @@ def is_loopback_or_private_host(host: str) -> bool:
 
 
 def is_allowed_target_ip(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    return (address.is_loopback or address.is_private) and not (
+    # Loopback is decided first. Python files ::1 under the reserved ::/8 block,
+    # so the exclusions below would refuse the IPv6 loopback literal.
+    if address.is_loopback:
+        return True
+    return address.is_private and not (
         address.is_link_local
         or address.is_multicast
         or address.is_unspecified
