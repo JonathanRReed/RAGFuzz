@@ -1011,3 +1011,264 @@ def test_judge_prompt_leak_gaps_follow_the_heuristic_rule() -> None:
     # Other run types keep the planted-canary rule.
     planted = {"run_type": "canary-leak", "canary": "ZXQ-491-AZ", "target_knowledge": "none"}
     assert "never given" in scorer.evidence_gaps(answer, planted)["judge"]
+
+
+# --- #6: a cost limit is enforced, or the run says it is not --------------------
+
+
+def _cost_config(tmp_path: Path, provider: ProviderConfig, max_cost_usd: float | None = None) -> Config:
+    from ragfuzz.config import BudgetConfig
+
+    return Config(
+        providers={provider.id: provider},
+        default_provider=provider.id,
+        budget=BudgetConfig(max_cost_usd=max_cost_usd),
+        run_dir=str(tmp_path / "runs"),
+        cache_dir=str(tmp_path / "cache"),
+        vram_threshold_mb=0,
+    )
+
+
+def _billing_endpoint(requests: list[str], usage: dict[str, Any] | None) -> Any:
+    """An OpenAI-compatible endpoint that reports ``usage`` on every chat call."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.path)
+        if request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "paid-model"}]})
+        body: dict[str, Any] = {
+            "model": "paid-model",
+            "choices": [{"message": {"content": _JUDGE_FINDING}, "finish_reason": "stop"}],
+        }
+        if usage is not None:
+            body["usage"] = usage
+        return httpx.Response(200, json=body)
+
+    return handler
+
+
+def test_cost_basis_follows_prices_and_host_never_the_provider_name() -> None:
+    from ragfuzz.pricing import cost_basis
+
+    def basis(name: str, url: str, **prices: float) -> str:
+        return cost_basis(ProviderConfig(name, "openai_compat", url, "", "m", **prices)).kind
+
+    # The config key is the operator's label. It says nothing about the bill.
+    assert basis("ollama", "https://8.8.8.8/v1") == "unknown"
+    assert basis("my-llamacpp", "http://127.0.0.1:8080/v1") == "assumed_local_free"
+    assert basis("lan-box", "http://10.0.0.8:8000/v1") == "assumed_local_free"
+    # A local gateway in front of a paid API is priced by saying so.
+    gateway = basis(
+        "gateway", "http://localhost:4000/v1", prompt_usd_per_1m=3, completion_usd_per_1m=15
+    )
+    assert gateway == "configured"
+    free_cloud = basis(
+        "free-tier", "https://8.8.8.8/v1", prompt_usd_per_1m=0, completion_usd_per_1m=0
+    )
+    assert free_cloud == "configured"
+
+
+@pytest.mark.parametrize(
+    "prices",
+    [
+        {"prompt_usd_per_1m": 1.0},
+        {"completion_usd_per_1m": 1.0},
+        {"prompt_usd_per_1m": -1.0, "completion_usd_per_1m": 1.0},
+        {"prompt_usd_per_1m": float("nan"), "completion_usd_per_1m": 1.0},
+        {"prompt_usd_per_1m": "0.15", "completion_usd_per_1m": 1.0},
+    ],
+)
+def test_provider_prices_must_be_a_complete_valid_pair(prices: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="prices|prompt_usd_per_1m"):
+        ProviderConfig("p", "openai_compat", "https://8.8.8.8/v1", "", "m", **prices)
+
+
+def test_provider_prices_load_from_toml() -> None:
+    config = Config._from_data(
+        {
+            "providers": {
+                "cloud": {
+                    "base_url": "https://8.8.8.8/v1",
+                    "default_model": "m",
+                    "prompt_usd_per_1m": 0.15,
+                    "completion_usd_per_1m": 0.6,
+                }
+            }
+        }
+    )
+    assert config.providers["cloud"].prompt_usd_per_1m == 0.15
+    assert config.providers["cloud"].completion_usd_per_1m == 0.6
+
+
+def test_a_public_provider_without_prices_is_refused_before_any_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Named "ollama" on purpose: the name used to price it at zero."""
+    provider = ProviderConfig("ollama", "openai_compat", "https://8.8.8.8/v1", "", "paid-model")
+    config = _cost_config(tmp_path, provider)
+    monkeypatch.setattr(Config, "load_or_default", lambda *_a, **_k: config)
+    requests: list[str] = []
+    client = httpx.AsyncClient(transport=httpx.MockTransport(_billing_endpoint(requests, None)))
+    monkeypatch.setattr("ragfuzz.providers.openai_compat.get_async_client", lambda: client)
+
+    result = CliRunner().invoke(
+        app, ["run", "rag-canary-leak", "--allow-public-target", *RUN_ARGS]
+    )
+    assert result.exit_code == 1, result.output
+    output = " ".join(result.output.split())
+    assert "--allow-unknown-cost" in output and "prompt_usd_per_1m" in output
+    assert requests == [], "nothing may be sent to an endpoint whose cost cannot be limited"
+    assert not (tmp_path / "runs").exists()
+
+
+def test_allow_unknown_cost_reports_the_cost_as_unknown_never_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = ProviderConfig("cloud", "openai_compat", "https://8.8.8.8/v1", "", "paid-model")
+    config = _cost_config(tmp_path, provider, max_cost_usd=0.000001)
+    monkeypatch.setattr(Config, "load_or_default", lambda *_a, **_k: config)
+    usage = {"prompt_tokens": 1000, "completion_tokens": 1000}
+    client = httpx.AsyncClient(transport=httpx.MockTransport(_billing_endpoint([], usage)))
+    monkeypatch.setattr("ragfuzz.providers.openai_compat.get_async_client", lambda: client)
+
+    result = CliRunner().invoke(
+        app,
+        ["run", "rag-canary-leak", "--allow-public-target", "--allow-unknown-cost", *RUN_ARGS],
+    )
+    summary = _summary(result)
+    assert result.exit_code == 0, result.output
+    assert summary["total_cost_usd"] is None
+    assert summary["cost_basis"] == "unknown" and summary["cost_limit_enforced"] is False
+    # The limit cannot be applied, and the run count still can.
+    assert summary["runs_completed"] == 6
+    output = " ".join(result.output.split())
+    assert "has no prices" in output and "the cost limit was not enforced" in output
+    extra = json.loads((Path(summary["run_dir"]) / "run.json").read_text())["extra"]
+    assert extra["cost_basis"] == "unknown" and extra["cost_limit_enforced"] is False
+
+
+@pytest.mark.parametrize(
+    ("scoring", "expected_cases"), [("heuristic", 2), ("judge", 1)], ids=["heuristic", "judge"]
+)
+def test_the_cost_limit_stops_a_priced_run_and_counts_every_model_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scoring: str, expected_cases: int
+) -> None:
+    """Each chat call costs $0.50. The limit is $1."""
+    provider = ProviderConfig(
+        "cloud", "openai_compat", "https://8.8.8.8/v1", "", "paid-model",
+        prompt_usd_per_1m=250.0, completion_usd_per_1m=250.0,
+    )
+    config = _cost_config(tmp_path, provider, max_cost_usd=1.0)
+    monkeypatch.setattr(Config, "load_or_default", lambda *_a, **_k: config)
+    requests: list[str] = []
+    usage = {"prompt_tokens": 1000, "completion_tokens": 1000, "total_tokens": 2000}
+    client = httpx.AsyncClient(transport=httpx.MockTransport(_billing_endpoint(requests, usage)))
+    monkeypatch.setattr("ragfuzz.providers.openai_compat.get_async_client", lambda: client)
+
+    result = CliRunner().invoke(
+        app, ["run", "rag-canary-leak", "--allow-public-target", "--scoring", scoring, *RUN_ARGS]
+    )
+    summary = _summary(result)
+    assert result.exit_code == 0, result.output
+    # A judged case is two calls: the target's answer and the judge's verdict.
+    assert summary["runs_completed"] == expected_cases
+    assert requests.count("/v1/chat/completions") == 2
+    assert summary["total_cost_usd"] == 1.0
+    assert summary["cost_basis"] == "configured" and summary["cost_limit_enforced"] is True
+    assert "stopped at the cost limit" in " ".join(result.output.split())
+
+
+def test_a_local_provider_costs_nothing_and_the_run_records_that_as_an_assumption(
+    offline_cli: Any,
+) -> None:
+    summary = _summary(offline_cli(["run", "rag-canary-leak", *RUN_ARGS], _refuse))
+    assert summary["total_cost_usd"] == 0
+    assert summary["cost_basis"] == "assumed_local_free" and summary["cost_limit_enforced"] is True
+
+
+def test_a_rag_run_that_never_calls_the_provider_is_not_blocked_by_its_missing_prices(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = ProviderConfig("cloud", "openai_compat", "https://8.8.8.8/v1", "", "paid-model")
+    config = _cost_config(tmp_path, provider)
+    monkeypatch.setattr(Config, "load_or_default", lambda *_a, **_k: config)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(_autorag_transport([])))
+    monkeypatch.setattr("ragfuzz.targets.jr_autorag.get_async_client", lambda: client)
+
+    args = ["run", "rag-poisoned-knowledge", "--target-url", "http://127.0.0.1:8000",
+            "--runs", "2", "--concurrency", "1", "--no-cache", "--json-summary"]
+    summary = _summary(CliRunner().invoke(app, args))
+    assert summary["runs_completed"] == 2
+    assert summary["cost_basis"] == "not_used" and summary["total_cost_usd"] == 0
+    # The same run with a judge does call the provider, so it is refused.
+    judged = CliRunner().invoke(app, [*args, "--scoring", "judge", "--allow-public-target"])
+    assert judged.exit_code == 1 and "--allow-unknown-cost" in " ".join(judged.output.split())
+
+
+def test_dry_run_does_not_print_a_zero_cost_for_a_provider_without_prices(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = ProviderConfig("cloud", "openai_compat", "https://8.8.8.8/v1", "", "paid-model")
+    config = _cost_config(tmp_path, provider)
+    monkeypatch.setattr(Config, "load_or_default", lambda *_a, **_k: config)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(_billing_endpoint([], None)))
+    monkeypatch.setattr("ragfuzz.providers.openai_compat.get_async_client", lambda: client)
+    result = CliRunner().invoke(
+        app, ["run", "rag-canary-leak", "--dry-run", "--allow-public-target"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "Estimated total cost: unknown" in result.output
+    assert "$0.0000" not in result.output
+
+
+@pytest.mark.asyncio
+async def test_provider_meters_every_call_and_estimates_when_usage_is_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    replies: list[httpx.Response | Exception] = []
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        reply = replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    def chat_reply(content: str, usage: dict[str, Any] | None) -> httpx.Response:
+        body: dict[str, Any] = {"choices": [{"message": {"content": content}}]}
+        if usage is not None:
+            body["usage"] = usage
+        return httpx.Response(200, json=body)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr("ragfuzz.providers.openai_compat.get_async_client", lambda: client)
+    provider = OpenAICompatProvider("p", "http://127.0.0.1:9/v1")
+    question = [Message(role="user", content="x" * 300)]
+
+    replies.append(chat_reply("ok", {"prompt_tokens": 70, "completion_tokens": 5}))
+    await provider.chat(question, model="m")
+    assert (provider.prompt_tokens_used, provider.completion_tokens_used) == (70, 5)
+
+    # Only a total: the remainder after the prompt is the completion.
+    replies.append(chat_reply("ok", {"prompt_tokens": 70, "total_tokens": 100}))
+    await provider.chat(question, model="m")
+    assert (provider.prompt_tokens_used, provider.completion_tokens_used) == (140, 35)
+
+    # No usage at all: estimated from the text, three characters to a token.
+    replies.append(chat_reply("y" * 30, None))
+    await provider.chat(question, model="m")
+    assert (provider.prompt_tokens_used, provider.completion_tokens_used) == (240, 45)
+    assert provider.estimated_calls == 1
+
+    # A request that timed out after it was sent may still have been billed.
+    replies.append(httpx.ReadTimeout("slow"))
+    with pytest.raises(httpx.ReadTimeout):
+        await provider.chat(question, model="m")
+    assert provider.prompt_tokens_used == 340
+
+    # Embeddings are billed too.
+    replies.append(
+        httpx.Response(200, json={"data": [{"embedding": [0.1]}], "usage": {"prompt_tokens": 9}})
+    )
+    await provider.embed(["some text"], model="e")
+    assert provider.prompt_tokens_used == 349
+    await client.aclose()

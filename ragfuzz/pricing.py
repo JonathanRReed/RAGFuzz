@@ -1,82 +1,63 @@
-"""Provider pricing data for cost estimation."""
+"""What a run's own model calls cost, and whether that can be known.
+
+RAGFuzz ships no price list. A provider's cost comes from one of three places,
+and the run records which:
+
+- ``configured``: the provider config carries ``prompt_usd_per_1m`` and
+  ``completion_usd_per_1m``. These always win.
+- ``assumed_local_free``: no prices, and the provider's host is loopback or
+  private. That is an assumption, not a measurement. A local gateway in front
+  of a paid API needs configured prices.
+- ``unknown``: no prices, and the provider is on any other host. The cost limit
+  cannot be enforced, so ``ragfuzz run`` refuses unless the operator accepts
+  that with ``--allow-unknown-cost``.
+
+The provider's config name plays no part. ``[providers.ollama]`` can point
+anywhere.
+"""
 
 from __future__ import annotations
 
-# Default local pricing per 1K tokens.
-# Local providers do not bill through RAGFuzz, so the default estimate is zero.
-DEFAULT_PRICING = {
-    "prompt_per_1k": 0.0,
-    "completion_per_1k": 0.0,
-}
+from dataclasses import dataclass
+from typing import Any
 
-# Provider-specific pricing data
-PROVIDER_PRICING = {
-    "lmstudio": {
-        "prompt_per_1k": 0.0,
-        "completion_per_1k": 0.0,
-    },
-    "ollama": {
-        "prompt_per_1k": 0.0,
-        "completion_per_1k": 0.0,
-    },
-    "vllm": {
-        "prompt_per_1k": 0.0,
-        "completion_per_1k": 0.0,
-    },
-}
+from ragfuzz.utils.hosts import is_allowed_target_url
+
+CONFIGURED = "configured"
+ASSUMED_LOCAL_FREE = "assumed_local_free"
+UNKNOWN = "unknown"
+# The run never calls the provider, for example a RAG target scored by heuristics.
+NOT_USED = "not_used"
 
 
-def get_pricing(provider_id: str, model_id: str | None = None) -> dict[str, float]:
-    """Get pricing for a provider and model.
+@dataclass(frozen=True)
+class CostBasis:
+    """Where a provider's prices come from, and the prices themselves."""
 
-    Args:
-        provider_id: The provider identifier.
-        model_id: Optional model identifier for model-specific pricing.
+    kind: str
+    prompt_usd_per_1m: float = 0.0
+    completion_usd_per_1m: float = 0.0
 
-    Returns:
-        Dictionary with 'prompt_per_1k' and 'completion_per_1k' keys.
-    """
-    # Check for provider-specific pricing
-    provider_data = PROVIDER_PRICING.get(provider_id, {})
+    @property
+    def known(self) -> bool:
+        return self.kind != UNKNOWN
 
-    # If provider has model-specific pricing and model_id is provided
-    if model_id and isinstance(provider_data, dict) and model_id in provider_data:
-        result = provider_data[model_id]
-        if isinstance(result, dict):
-            return dict(result)  # type: ignore[return-value]
-        return DEFAULT_PRICING
-
-    # If provider has default pricing
-    if isinstance(provider_data, dict) and "prompt_per_1k" in provider_data:
-        return provider_data
-
-    # Fall back to default pricing
-    return DEFAULT_PRICING
+    def cost_usd(self, prompt_tokens: int, completion_tokens: int) -> float:
+        """Cost of the given token counts. Only meaningful when ``known``."""
+        return (
+            prompt_tokens * self.prompt_usd_per_1m + completion_tokens * self.completion_usd_per_1m
+        ) / 1_000_000
 
 
-def estimate_cost(
-    prompt_tokens: int,
-    completion_tokens: int,
-    provider_id: str,
-    model_id: str | None = None,
-) -> float:
-    """Estimate cost for a request.
-
-    Args:
-        prompt_tokens: Number of prompt tokens.
-        completion_tokens: Number of completion tokens.
-        provider_id: The provider identifier.
-        model_id: Optional model identifier.
-
-    Returns:
-        Estimated cost in USD.
-    """
-    pricing = get_pricing(provider_id, model_id)
-
-    prompt_cost = (prompt_tokens / 1000) * pricing["prompt_per_1k"]
-    completion_cost = (completion_tokens / 1000) * pricing["completion_per_1k"]
-
-    return prompt_cost + completion_cost
+def cost_basis(provider_config: Any) -> CostBasis:
+    """Decide how a provider's calls are priced. See the module docstring."""
+    prompt_price = getattr(provider_config, "prompt_usd_per_1m", None)
+    completion_price = getattr(provider_config, "completion_usd_per_1m", None)
+    if prompt_price is not None and completion_price is not None:
+        return CostBasis(CONFIGURED, float(prompt_price), float(completion_price))
+    if is_allowed_target_url(str(provider_config.base_url)):
+        return CostBasis(ASSUMED_LOCAL_FREE)
+    return CostBasis(UNKNOWN)
 
 
 def estimate_tokens(text: str, multiplier: float = 0.25) -> int:

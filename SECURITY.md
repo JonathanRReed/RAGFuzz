@@ -23,6 +23,7 @@ Current local-first controls include:
 
 - JR AutoRAG target checks and poison-mode runs default to loopback or private hosts.
 - Public or link-local targets require the explicit `--allow-public-target` option.
+- `ragfuzz run` refuses a provider on a public host that has no configured prices, because its cost limit could not be enforced. `--allow-unknown-cost` overrides that and the run reports its cost as unknown.
 - `ragfuzz target-check` validates target URLs before testing and supports explicit enterprise host allowlists.
 - HTTP proxy environment inheritance is disabled by default and can be enabled with `RAGFUZZ_HTTP_TRUST_ENV=true` for enterprise networks.
 - Reports redact obvious secrets and drop unsafe report links.

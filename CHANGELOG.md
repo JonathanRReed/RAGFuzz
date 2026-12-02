@@ -4,6 +4,17 @@ All notable changes to RAGFuzz. Versions follow the number in `pyproject.toml`.
 
 ## Unreleased
 
+### Changed: the cost limit
+
+- `max_cost_usd` is enforced, or the run says it is not. Before, every provider RAGFuzz did not recognize by name was priced at 0, so a paid endpoint ran with `total_cost_usd` at 0 and no limit ([#6](https://github.com/JonathanRReed/RAGFuzz/issues/6)).
+- `ragfuzz run` now refuses to start against a provider that is on a public host and has no prices. This fails closed on purpose: a warning in a long run log is easy to miss, and a missed one costs money. `--allow-unknown-cost` runs it anyway and reports `total_cost_usd: null` and `cost_limit_enforced: false`.
+- A provider config can carry prices: `prompt_usd_per_1m` and `completion_usd_per_1m`, USD per one million tokens. Both or neither.
+- A provider is free because of where it is, not what it is called. With no prices, a loopback or private host is assumed to cost 0, and the run records that as `cost_basis: assumed_local_free`. `[providers.ollama]` pointed at a public endpoint is no longer free.
+- The limit counts every chat and embedding request the run sends to the provider. Judge verdicts, model-written mutations, and `--semantic` scoring were not counted before. A response with no `usage` is estimated at three characters per token.
+- `--json-summary`, `run.json`, and the audit event carry `cost_basis` and `cost_limit_enforced`. The run prints its cost, and says so when it stopped at the limit.
+- `--dry-run` prints "unknown" for a provider with no prices. It used to print `$0.0000`.
+- Token usage a RAG target reports is no longer priced at the chat provider's rates. RAGFuzz cannot see what a RAG target spends.
+
 ### Fixed
 
 - `--scoring judge` can score a `prompt-leak` run against a RAG target when `canary.value` is the target's real preamble. Every case used to come back "not evaluated": the judge applied the planted-canary rule, and a target's own system prompt is never in the text RAGFuzz gave it. Against a RAG target the judge now follows the same reference rule as the heuristic scorer. Judge scoring against a chat model is unchanged. A run against the suite's sample preamble, which a RAG target never receives, still reports "not evaluated" ([#5](https://github.com/JonathanRReed/RAGFuzz/issues/5)).

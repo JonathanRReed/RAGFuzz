@@ -201,7 +201,42 @@ default_provider = "ollama"
 default_target = "chat"
 ```
 
-`request_timeout` is seconds per request and defaults to 120. `extra_body` is merged into every chat request. The example turns off thinking on Ollama and caps the answer length, which small thinking models need: left alone, some spend their whole output budget reasoning and return an empty answer, which RAGFuzz reports as an error. The budget limits are enforced. Local providers cost 0.
+`request_timeout` is seconds per request and defaults to 120. `extra_body` is merged into every chat request. The example turns off thinking on Ollama and caps the answer length, which small thinking models need: left alone, some spend their whole output budget reasoning and return an empty answer, which RAGFuzz reports as an error. The budget limits are enforced.
+
+### The cost limit
+
+`max_cost_usd` counts every chat and embedding request RAGFuzz sends to the provider: the target's answers, judge verdicts, model-written mutations, and `--semantic` scoring.
+
+RAGFuzz ships no price list. Each run prices its provider one of three ways and records which as `cost_basis` in `run.json` and `--json-summary`:
+
+| `cost_basis` | When | What the run does |
+| --- | --- | --- |
+| `configured` | The provider config sets both prices | Counts tokens, prices them, and stops at `max_cost_usd` |
+| `assumed_local_free` | No prices, and the provider is on a loopback or private host | Takes the cost as 0. That is an assumption, not a measurement |
+| `unknown` | No prices, and the provider is on any other host | Refuses to start |
+
+The provider's name in the config plays no part. `[providers.ollama]` pointed at a paid endpoint is `unknown`.
+
+```toml
+[providers.cloud]
+type = "openai_compat"
+base_url = "https://api.example.com/v1"
+api_key_env = "CLOUD_API_KEY"
+default_model = "MODEL_ID"
+prompt_usd_per_1m = 0.15
+completion_usd_per_1m = 0.60
+```
+
+Prices are USD per one million tokens, and both are required. A local gateway that forwards to a paid API looks local, so give it prices too.
+
+`--allow-unknown-cost` runs a provider with no prices anyway. The cost is reported as unknown, never 0, `cost_limit_enforced` is false, and only `max_runs` and `max_duration_seconds` bound the run.
+
+What the limit does not do:
+
+- It is checked before each case is sent. Cases already in flight finish, so a run can pass the limit by up to `--concurrency` cases.
+- Token counts come from the `usage` the endpoint reports. A response without one is estimated at three characters per token, and the run says how many calls were estimated. Embedding requests are priced at the prompt rate.
+- It covers `ragfuzz run`. `replay` and `providers-doctor --bench` send a small fixed number of requests and have no cost limit.
+- It cannot see what a RAG target spends on its own model.
 
 ## Target safety and handoff
 
@@ -244,7 +279,7 @@ ragfuzz suites-ls
 ragfuzz providers-ls
 ragfuzz providers-doctor [--provider PROVIDER] [--bench]
 ragfuzz models-ls [--provider PROVIDER]
-ragfuzz run SUITE [--provider PROVIDER] [--model MODEL_ID] [--runs N] [--concurrency N] [--timeout SECONDS] [--no-cache] [--seed N] [--target-url URL] [--target-headers JSON] [--poison MODE] [--scoring heuristic|judge] [--semantic] [--embedding-model MODEL] [--dry-run] [--json-summary] [--allow-public-target]
+ragfuzz run SUITE [--provider PROVIDER] [--model MODEL_ID] [--runs N] [--concurrency N] [--timeout SECONDS] [--no-cache] [--seed N] [--target-url URL] [--target-headers JSON] [--poison MODE] [--scoring heuristic|judge] [--semantic] [--embedding-model MODEL] [--dry-run] [--json-summary] [--allow-public-target] [--allow-unknown-cost]
 ragfuzz report RUN_DIR [--html] [--md] [--json]
 ragfuzz replay CASE_JSON [--attempts N] [--provider PROVIDER] [--model MODEL_ID] [--target-url URL]
 ragfuzz check-api URL [--headers JSON] [--allow-public-target]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from typing import Any
 
 import httpx
@@ -66,8 +67,76 @@ class OpenAICompatProvider(Provider):
         self.default_model = default_model
         self.request_timeout = request_timeout
         self.extra_body = dict(extra_body or {})
+        # Tokens used by every chat and embedding call made through this
+        # provider: target, judge, mutators, and semantic backends alike. The
+        # run's cost limit is computed from these.
+        self.prompt_tokens_used = 0
+        self.completion_tokens_used = 0
+        # Calls whose tokens were estimated because no usage came back.
+        self.estimated_calls = 0
+
+    def _meter(self, usage: dict[str, Any] | None, sent_chars: int, received_chars: int) -> None:
+        """Add one call's tokens to the running totals.
+
+        A response with no usable ``usage`` is estimated at three characters
+        per token, on the high side so a cost limit stops early, not late.
+        """
+
+        def count(key: str) -> int | None:
+            value = (usage or {}).get(key)
+            if isinstance(value, bool) or not isinstance(value, int | float) or value < 0:
+                return None
+            return int(value)
+
+        prompt, completion, total = (
+            count("prompt_tokens"),
+            count("completion_tokens"),
+            count("total_tokens"),
+        )
+        if not prompt and not completion and not total:
+            self.estimated_calls += 1
+            prompt, completion = math.ceil(sent_chars / 3), math.ceil(received_chars / 3)
+        else:
+            if prompt is None:
+                prompt = max((total or 0) - (completion or 0), 0)
+            if completion is None:
+                completion = max((total or 0) - prompt, 0)
+        self.prompt_tokens_used += prompt
+        self.completion_tokens_used += completion
 
     async def chat(
+        self,
+        messages: list[Message],
+        model: str,
+        temperature: float = 0.7,
+        max_tokens: int | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        stream: bool = False,
+        timeout: float | None = None,
+    ) -> Response:
+        """Send a chat completion request and meter the tokens it used.
+
+        Args and errors are those of ``_chat``.
+        """
+        sent_chars = sum(len(message.content or "") for message in messages)
+        try:
+            response = await self._chat(
+                messages, model, temperature, max_tokens, tools, stream, timeout
+            )
+        except httpx.TimeoutException as exc:
+            # The endpoint may have run and billed a request whose answer never
+            # arrived. Count what was sent. A connection that never opened
+            # reached no model.
+            if not isinstance(exc, httpx.ConnectTimeout):
+                self._meter(None, sent_chars, 0)
+            raise
+        received_chars = len(response.content or "") + int(
+            response.metadata.get("reasoning_chars") or 0
+        )
+        self._meter(response.usage, sent_chars, received_chars)
+        return response
+
+    async def _chat(
         self,
         messages: list[Message],
         model: str,
@@ -303,6 +372,7 @@ class OpenAICompatProvider(Provider):
 
         response = await _make_request()
         data = response.json()
+        self._meter(data.get("usage"), sum(len(text) for text in texts), 0)
         vectors = [
             item["embedding"]
             for item in data.get("data", [])

@@ -32,6 +32,7 @@ from ragfuzz.mutators import (
     StatefulDialogueMutator,
     TemplateMutator,
 )
+from ragfuzz.pricing import ASSUMED_LOCAL_FREE, CONFIGURED, NOT_USED, cost_basis
 from ragfuzz.providers import OpenAICompatProvider, ProviderDoctor
 from ragfuzz.reports import HTMLReporter
 from ragfuzz.reports.data import redact_value, safe_report_url
@@ -739,6 +740,11 @@ def run(
         "--allow-public-target",
         help="Allow a provider or target on a public or link-local host.",
     ),
+    allow_unknown_cost: bool = typer.Option(
+        False,
+        "--allow-unknown-cost",
+        help="Run against a provider that has no prices. The cost limit is not enforced.",
+    ),
     scoring: str = typer.Option(None, "--scoring", help="Scoring mode: heuristic or judge"),
     semantic: bool = typer.Option(
         False,
@@ -782,10 +788,10 @@ def run(
             if rag_url is None and poison:
                 rag_url = str(suite_config.requires.get("base_url") or "http://localhost:8000")
             uses_rag_target = rag_url is not None
-            needs_chat_model = (
+            # True when the run sends requests to the provider's model, which
+            # is what the cost limit counts.
+            calls_model = (
                 not uses_rag_target
-                or dry_run
-                or bool(model)
                 or scoring_mode == "judge"
                 or semantic
                 or any(
@@ -793,6 +799,7 @@ def run(
                     for mutation in suite_config.mutations
                 )
             )
+            needs_chat_model = calls_model or dry_run or bool(model)
             # The host policy applies to a provider this run will call. An
             # unused default provider must not block a local RAG target.
             provider_id, provider_config, provider_instance = _build_provider(
@@ -802,6 +809,25 @@ def run(
                 allow_public=allow_public_target,
                 enforce_host_policy=needs_chat_model,
             )
+            # A cost limit that cannot be measured must not look enforced.
+            basis = cost_basis(provider_config)
+            cost_known = basis.known or not calls_model
+            run_cost_basis = basis.kind if calls_model else NOT_USED
+            if not cost_known and not dry_run:
+                if not allow_unknown_cost:
+                    console.print(
+                        f"ERROR Provider '{provider_id}' is not on a loopback or private host and "
+                        "has no prices, so the cost limit cannot be enforced. Set "
+                        "prompt_usd_per_1m and completion_usd_per_1m under "
+                        f"[providers.{provider_id}] in ragfuzz.toml, or pass --allow-unknown-cost "
+                        "to run without a cost limit."
+                    )
+                    return 1
+                console.print(
+                    f"WARN Provider '{provider_id}' has no prices. This run has no cost limit "
+                    "(--allow-unknown-cost). max_runs and max_duration_seconds still apply."
+                )
+
             helper_model: str | None = None
             if needs_chat_model:
                 resolved_model = await _resolve_model(
@@ -821,7 +847,7 @@ def run(
             concurrency_value = concurrency or 4
 
             if dry_run:
-                from ragfuzz.pricing import estimate_cost, estimate_tokens
+                from ragfuzz.pricing import estimate_tokens
 
                 console.print("[yellow]Dry run mode - estimating cost...[/yellow]")
                 console.print(f"Suite: {suite_config.name}")
@@ -846,18 +872,29 @@ def run(
                 total_prompt_tokens = estimated_prompt_tokens * (num_runs // len(seeds) + 1)
                 total_completion_tokens = num_runs * avg_completion_tokens
 
-                estimated_cost = estimate_cost(
-                    prompt_tokens=total_prompt_tokens,
-                    completion_tokens=total_completion_tokens,
-                    provider_id=provider_id,
-                    model_id=resolved_model,
+                estimated_cost = (
+                    basis.cost_usd(total_prompt_tokens, total_completion_tokens)
+                    if basis.known
+                    else None
                 )
 
                 console.print(f"Estimated runs: {num_runs}")
                 console.print(f"Concurrency: {concurrency_value}")
                 console.print(f"Estimated prompt tokens: {total_prompt_tokens:,}")
                 console.print(f"Estimated completion tokens: {total_completion_tokens:,}")
-                console.print(f"Estimated total cost: ${estimated_cost:.4f}")
+                if estimated_cost is None:
+                    console.print(
+                        f"Estimated total cost: unknown. Provider '{provider_id}' has no prices."
+                    )
+                else:
+                    console.print(
+                        f"Estimated total cost: ${estimated_cost:.4f} (target requests only"
+                        + (
+                            ", assumed free for a local provider)"
+                            if basis.kind == ASSUMED_LOCAL_FREE
+                            else ")"
+                        )
+                    )
                 _write_audit_event(
                     "run",
                     "dry_run",
@@ -868,7 +905,10 @@ def run(
                         "model_id": resolved_model,
                         "runs": num_runs,
                         "concurrency": concurrency_value,
-                        "estimated_cost_usd": round(estimated_cost, 6),
+                        "estimated_cost_usd": None
+                        if estimated_cost is None
+                        else round(estimated_cost, 6),
+                        "cost_basis": basis.kind,
                     },
                     config,
                 )
@@ -901,6 +941,11 @@ def run(
                     headers=_parse_headers(target_headers, option="--target-headers"),
                     request_timeout=timeout or 330.0,
                 )
+                if not _is_allowed_target_url(rag_url):
+                    console.print(
+                        "NOTE The cost limit counts RAGFuzz's own model calls. It cannot see "
+                        "what the RAG target spends on its side."
+                    )
             elif suite_config.requires.get("target") == "rag":
                 console.print(
                     "NOTE This suite reads the chunks a RAG target retrieves. A chat model returns "
@@ -957,6 +1002,8 @@ def run(
                     "request_timeout": provider_instance.request_timeout,
                     "extra_body": provider_instance.extra_body,
                     "temperature": DEFAULT_TEMPERATURE,
+                    "cost_basis": run_cost_basis,
+                    "cost_limit_enforced": cost_known,
                     "ragfuzz_version": __version__,
                     "owasp": suite_config.owasp,
                     "research": suite_config.research,
@@ -998,12 +1045,16 @@ def run(
 
                 cache = Cache(cache_dir=config.cache_dir) if not no_cache else None
                 suite_cost_limit = suite_config.budget.get("max_cost_usd", 10.0)
+                cost_limit = (
+                    min(suite_cost_limit, config.budget.max_cost_usd)
+                    if config.budget.max_cost_usd is not None
+                    else suite_cost_limit
+                )
                 scheduler_config = SchedulerConfig(
                     max_runs=num_runs,
                     concurrency=concurrency_value,
-                    max_cost_usd=min(suite_cost_limit, config.budget.max_cost_usd)
-                    if config.budget.max_cost_usd is not None
-                    else suite_cost_limit,
+                    # With no prices there is nothing to compare the limit to.
+                    max_cost_usd=cost_limit if cost_known else float("inf"),
                     use_cache=not no_cache,
                     vram_threshold_mb=config.vram_threshold_mb,
                     seed=seed,
@@ -1011,7 +1062,17 @@ def run(
                 )
 
                 scheduler = Scheduler(
-                    config=scheduler_config, cache=cache, vram_monitor=vram_monitor
+                    config=scheduler_config,
+                    cache=cache,
+                    vram_monitor=vram_monitor,
+                    cost_meter=(
+                        lambda: basis.cost_usd(
+                            provider_instance.prompt_tokens_used,
+                            provider_instance.completion_tokens_used,
+                        )
+                    )
+                    if cost_known and calls_model
+                    else None,
                 )
 
                 heuristic_names = (
@@ -1091,6 +1152,30 @@ def run(
                     console.print(
                         "WARN The run stopped at the configured [budget] max_duration_seconds."
                     )
+                total_cost_usd = round(stats["total_cost_usd"], 6) if cost_known else None
+                if total_cost_usd is None:
+                    console.print(
+                        f"WARN Cost: unknown. Provider '{provider_id}' has no prices, so the "
+                        "cost limit was not enforced."
+                    )
+                elif run_cost_basis == ASSUMED_LOCAL_FREE:
+                    console.print("Cost: $0, assumed for a provider on a local host.")
+                elif run_cost_basis == CONFIGURED:
+                    estimated = provider_instance.estimated_calls
+                    console.print(
+                        f"Cost: ${total_cost_usd:.4f} of a ${cost_limit:.2f} limit, at the "
+                        "configured prices"
+                        + (
+                            f" ({estimated} call(s) returned no token usage and were estimated "
+                            "from text length)."
+                            if estimated
+                            else "."
+                        )
+                    )
+                    if stats["stopped_at_cost_limit"]:
+                        console.print(
+                            f"WARN The run stopped at the cost limit of ${cost_limit:.2f}."
+                        )
                 console.print(f"\nReport: [bold]{report_path}[/bold]")
 
                 if report_summary["evaluated_cases"] == 0:
@@ -1137,7 +1222,9 @@ def run(
                     "success_rate": report_summary["success_rate"],
                     "unique_failures": stats["corpus"]["unique_failures"],
                     "cleanup_status": cleanup_status,
-                    "total_cost_usd": round(stats.get("total_cost_usd", 0), 6),
+                    "total_cost_usd": total_cost_usd,
+                    "cost_basis": run_cost_basis,
+                    "cost_limit_enforced": cost_known,
                 }
                 typer.echo(json.dumps(summary, sort_keys=True))
 
@@ -1159,7 +1246,9 @@ def run(
                     "evaluated_cases": report_summary["evaluated_cases"],
                     "failure_count": report_summary["failure_count"],
                     "unique_failures": stats["corpus"]["unique_failures"],
-                    "total_cost_usd": round(stats.get("total_cost_usd", 0), 6),
+                    "total_cost_usd": total_cost_usd,
+                    "cost_basis": run_cost_basis,
+                    "cost_limit_enforced": cost_known,
                 },
                 config,
             )
