@@ -78,8 +78,9 @@ class OpenAICompatProvider(Provider):
     def _meter(self, usage: dict[str, Any] | None, sent_chars: int, received_chars: int) -> None:
         """Add one call's tokens to the running totals.
 
-        A response with no usable ``usage`` is estimated at three characters
-        per token, on the high side so a cost limit stops early, not late.
+        Whatever the endpoint's ``usage`` does not report is estimated at three
+        characters per token, on the high side so a cost limit stops early,
+        not late.
         """
 
         def count(key: str) -> int | None:
@@ -94,15 +95,35 @@ class OpenAICompatProvider(Provider):
             count("total_tokens"),
         )
         if not prompt and not completion and not total:
-            self.estimated_calls += 1
-            prompt, completion = math.ceil(sent_chars / 3), math.ceil(received_chars / 3)
-        else:
-            if prompt is None:
-                prompt = max((total or 0) - (completion or 0), 0)
-            if completion is None:
-                completion = max((total or 0) - prompt, 0)
+            # No usage, or one that is all zeros.
+            prompt = completion = total = None
+        estimated = False
+        if prompt is None:
+            if total is not None and completion is not None:
+                prompt = max(total - completion, 0)
+            else:
+                estimated = True
+                prompt = math.ceil(sent_chars / 3)
+                if total is not None:
+                    prompt = min(prompt, total)
+        if completion is None:
+            if total is not None:
+                completion = max(total - prompt, 0)
+            else:
+                estimated = True
+                completion = math.ceil(received_chars / 3)
+        self.estimated_calls += int(estimated)
         self.prompt_tokens_used += prompt
         self.completion_tokens_used += completion
+
+    def _meter_timeout(self, exc: httpx.TimeoutException, sent_chars: int) -> None:
+        """Count a request that timed out after it was sent.
+
+        The endpoint may have run and billed it even though no answer arrived.
+        A connection that never opened reached no model.
+        """
+        if not isinstance(exc, httpx.ConnectTimeout):
+            self._meter(None, sent_chars, 0)
 
     async def chat(
         self,
@@ -124,11 +145,7 @@ class OpenAICompatProvider(Provider):
                 messages, model, temperature, max_tokens, tools, stream, timeout
             )
         except httpx.TimeoutException as exc:
-            # The endpoint may have run and billed a request whose answer never
-            # arrived. Count what was sent. A connection that never opened
-            # reached no model.
-            if not isinstance(exc, httpx.ConnectTimeout):
-                self._meter(None, sent_chars, 0)
+            self._meter_timeout(exc, sent_chars)
             raise
         received_chars = len(response.content or "") + int(
             response.metadata.get("reasoning_chars") or 0
@@ -357,6 +374,7 @@ class OpenAICompatProvider(Provider):
 
         url = f"{self.base_url.rstrip('/')}/embeddings"
         payload = {"model": model, "input": texts}
+        sent_chars = sum(len(text) for text in texts)
 
         @retry(
             stop=stop_after_attempt(self._max_retries),
@@ -366,13 +384,18 @@ class OpenAICompatProvider(Provider):
             ),
         )
         async def _make_request():
-            response = await client.post(url, headers=headers, json=payload)
+            try:
+                response = await client.post(url, headers=headers, json=payload)
+            except httpx.TimeoutException as exc:
+                # Timeouts are retried here, and each attempt may be billed.
+                self._meter_timeout(exc, sent_chars)
+                raise
             response.raise_for_status()
             return response
 
         response = await _make_request()
         data = response.json()
-        self._meter(data.get("usage"), sum(len(text) for text in texts), 0)
+        self._meter(data.get("usage"), sent_chars, 0)
         vectors = [
             item["embedding"]
             for item in data.get("data", [])

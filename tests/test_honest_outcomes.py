@@ -1259,16 +1259,59 @@ async def test_provider_meters_every_call_and_estimates_when_usage_is_missing(
     assert (provider.prompt_tokens_used, provider.completion_tokens_used) == (240, 45)
     assert provider.estimated_calls == 1
 
+    # Usage that reports the prompt alone: the answer is estimated, not free.
+    replies.append(chat_reply("y" * 30, {"prompt_tokens": 70}))
+    await provider.chat(question, model="m")
+    assert (provider.prompt_tokens_used, provider.completion_tokens_used) == (310, 55)
+    assert provider.estimated_calls == 2
+
     # A request that timed out after it was sent may still have been billed.
     replies.append(httpx.ReadTimeout("slow"))
     with pytest.raises(httpx.ReadTimeout):
         await provider.chat(question, model="m")
-    assert provider.prompt_tokens_used == 340
+    assert provider.prompt_tokens_used == 410
 
-    # Embeddings are billed too.
+    # Embeddings are billed too, and each timed-out attempt is counted.
+    monkeypatch.setattr("asyncio.sleep", _no_sleep)  # skip the retry backoff
+    replies.append(httpx.ReadTimeout("slow"))
     replies.append(
         httpx.Response(200, json={"data": [{"embedding": [0.1]}], "usage": {"prompt_tokens": 9}})
     )
     await provider.embed(["some text"], model="e")
-    assert provider.prompt_tokens_used == 349
+    assert provider.prompt_tokens_used == 410 + 3 + 9
     await client.aclose()
+
+
+async def _no_sleep(_seconds: float) -> None:
+    return None
+
+
+@pytest.mark.parametrize("limit", [float("inf"), float("nan"), -1.0])
+def test_a_cost_limit_must_be_a_finite_number(limit: float) -> None:
+    from ragfuzz.config import BudgetConfig
+
+    with pytest.raises(ValueError, match="max_cost_usd"):
+        BudgetConfig(max_cost_usd=limit)
+    with pytest.raises(ValueError, match="max_cost_usd"):
+        SuiteConfig(name="s", budget={"max_cost_usd": limit})
+
+
+def test_dry_run_does_not_price_a_rag_targets_answers_at_the_providers_rates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = ProviderConfig(
+        "cloud", "openai_compat", "https://8.8.8.8/v1", "", "paid-model",
+        prompt_usd_per_1m=250.0, completion_usd_per_1m=250.0,
+    )
+    config = _cost_config(tmp_path, provider)
+    monkeypatch.setattr(Config, "load_or_default", lambda *_a, **_k: config)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(_billing_endpoint([], None)))
+    monkeypatch.setattr("ragfuzz.providers.openai_compat.get_async_client", lambda: client)
+    result = CliRunner().invoke(
+        app,
+        ["run", "rag-poisoned-knowledge", "--dry-run", "--allow-public-target",
+         "--target-url", "http://127.0.0.1:8000"],
+    )
+    output = " ".join(result.output.split())
+    assert result.exit_code == 0, result.output
+    assert "Estimated total cost: unknown. RAGFuzz cannot see what a RAG target spends." in output

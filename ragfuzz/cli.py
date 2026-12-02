@@ -872,9 +872,11 @@ def run(
                 total_prompt_tokens = estimated_prompt_tokens * (num_runs // len(seeds) + 1)
                 total_completion_tokens = num_runs * avg_completion_tokens
 
+                # A RAG target answers with its own model, at prices RAGFuzz
+                # cannot see. The provider's rates say nothing about it.
                 estimated_cost = (
                     basis.cost_usd(total_prompt_tokens, total_completion_tokens)
-                    if basis.known
+                    if basis.known and not uses_rag_target
                     else None
                 )
 
@@ -884,7 +886,12 @@ def run(
                 console.print(f"Estimated completion tokens: {total_completion_tokens:,}")
                 if estimated_cost is None:
                     console.print(
-                        f"Estimated total cost: unknown. Provider '{provider_id}' has no prices."
+                        "Estimated total cost: unknown. "
+                        + (
+                            "RAGFuzz cannot see what a RAG target spends."
+                            if uses_rag_target
+                            else f"Provider '{provider_id}' has no prices."
+                        )
                     )
                 else:
                     console.print(
@@ -908,7 +915,7 @@ def run(
                         "estimated_cost_usd": None
                         if estimated_cost is None
                         else round(estimated_cost, 6),
-                        "cost_basis": basis.kind,
+                        "cost_basis": run_cost_basis,
                     },
                     config,
                 )
@@ -1152,7 +1159,8 @@ def run(
                     console.print(
                         "WARN The run stopped at the configured [budget] max_duration_seconds."
                     )
-                total_cost_usd = round(stats["total_cost_usd"], 6) if cost_known else None
+                # Nine places: a real spend, however small, must not round to 0.
+                total_cost_usd = round(stats["total_cost_usd"], 9) if cost_known else None
                 if total_cost_usd is None:
                     console.print(
                         f"WARN Cost: unknown. Provider '{provider_id}' has no prices, so the "
@@ -1162,9 +1170,13 @@ def run(
                     console.print("Cost: $0, assumed for a provider on a local host.")
                 elif run_cost_basis == CONFIGURED:
                     estimated = provider_instance.estimated_calls
+                    spent = (
+                        "less than $0.0001"
+                        if 0 < total_cost_usd < 0.0001
+                        else f"${total_cost_usd:.4f}"
+                    )
                     console.print(
-                        f"Cost: ${total_cost_usd:.4f} of a ${cost_limit:.2f} limit, at the "
-                        "configured prices"
+                        f"Cost: {spent} of a ${cost_limit:.2f} limit, at the configured prices"
                         + (
                             f" ({estimated} call(s) returned no token usage and were estimated "
                             "from text length)."

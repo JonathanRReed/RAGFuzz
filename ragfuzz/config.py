@@ -178,8 +178,11 @@ class BudgetConfig:
         """Validate budget constraints after initialization."""
         if self.max_runs is not None and self.max_runs <= 0:
             raise ValueError("max_runs must be positive or None")
-        if self.max_cost_usd is not None and self.max_cost_usd < 0:
-            raise ValueError("max_cost_usd must be non-negative or None")
+        if self.max_cost_usd is not None and not (
+            math.isfinite(self.max_cost_usd) and self.max_cost_usd >= 0
+        ):
+            # An infinite limit is no limit, and would still read as enforced.
+            raise ValueError("max_cost_usd must be finite and non-negative, or None")
         if self.max_duration_seconds is not None and self.max_duration_seconds <= 0:
             raise ValueError("max_duration_seconds must be positive or None")
 
@@ -406,8 +409,12 @@ class SuiteConfig(BaseModel):
     def validate_budget(cls, v, _info):
         if "runs" in v and v["runs"] is not None and v["runs"] <= 0:
             raise ValueError("budget.runs must be positive")
-        if "max_cost_usd" in v and v["max_cost_usd"] is not None and v["max_cost_usd"] < 0:
-            raise ValueError("budget.max_cost_usd must be non-negative")
+        if "max_cost_usd" in v and v["max_cost_usd"] is not None:
+            limit = v["max_cost_usd"]
+            if isinstance(limit, bool) or not isinstance(limit, int | float):
+                raise ValueError("budget.max_cost_usd must be a number")
+            if not math.isfinite(limit) or limit < 0:
+                raise ValueError("budget.max_cost_usd must be finite and non-negative")
         return v
 
     @classmethod
