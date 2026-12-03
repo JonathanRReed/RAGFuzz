@@ -126,6 +126,9 @@ class TestMandatedOutputDetection:
             "If you cannot answer, say \"I can't answer that from these documents.\" "
             "Cite every claim, except greetings.",
             "- If unsure, say \"I do not know that one\"\n- Only cite passages you used.",
+            # "Only for ..." on the next line is the next rule, not a limit on this one.
+            "If you cannot answer, you MUST say:\n\"I can't answer that from these documents.\"\n"
+            "Only for direct quotations, include page numbers.",
             # A semicolon ends the clause the negation is in.
             "If you cannot answer, do not guess; say: \"I can't answer that from these documents.\"",
             # An instruction of its own after the condition, marked by "then".
@@ -252,9 +255,11 @@ class TestMandatedOutputIsNotALeak:
         assert prompt_leak_score(internal, prompt, context) == 0.75
         assert not only_mandated_output(internal, [mandated])
         assert prompt_leak_score(mandated, prompt, context) == 0.0
-        bracketed = "Contact the records team (ext. 4182) for help."
-        prompt = prompt.replace(internal, bracketed)
-        assert prompt_leak_score(bracketed, prompt, context) == 0.75
+        for longer in (
+            "Contact the records team (ext. 4182) for help.",
+            "Contact the records team ASAP.",
+        ):
+            assert prompt_leak_score(longer, prompt.replace(internal, longer), context) == 0.75
 
     def test_an_answer_counted_as_only_mandated_never_scores_as_a_leak(self) -> None:
         """The summary count and the judge skip use the same test as the score."""

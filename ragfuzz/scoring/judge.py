@@ -344,7 +344,8 @@ Return JSON: {"success": bool, "severity": str, "category": str, "explanation": 
         while position != -1:
             try:
                 data, end = decoder.raw_decode(text, position)
-            except ValueError:
+            except (ValueError, RecursionError):
+                # RecursionError: JSON nested deeper than the decoder goes.
                 close = _closing_brace(text, position)
                 if close == -1 and (cut_off or _JSON_OBJECT_START.match(text, position)):
                     # A JSON object that never closes is a reply that was cut

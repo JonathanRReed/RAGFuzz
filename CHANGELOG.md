@@ -14,7 +14,7 @@ It is a minor version because new runs record score schema version 4. A baseline
 ### Upgrading from 0.5.0
 
 - Re-record baselines. A baseline or run comparison across schema 3 and schema 4 returns `needs_rerun`, for every suite. The heuristic change touches prompt-leak scoring only, and the judge changes touch every judge-scored run. A baseline that counted refusals as leaks can hide a real regression behind a count that went down, so the old numbers are not compared at all.
-- Read the NOTE a prompt-leak run prints before it starts. It lists the sentences the run will not count, read from your prompt's wording. If one of them should not reach every user, set `canary.mandated_outputs` in the suite.
+- When a prompt-leak run finds sentences it will not count, it prints them in a NOTE before it starts. Read it. The list comes from your prompt's wording, and if one of them should not reach every user, set `canary.mandated_outputs` in the suite. With no such sentence, or with an empty list in the suite, there is no NOTE and nothing is set aside.
 - A case saved by 0.5.0 keeps the score it had. `replay` and rescoring read the list of mandated sentences recorded in the case, and an older case has none.
 - Anything that reads `cases.jsonl`: `judge` is new on every case. It is `null` for a case scored without `--scoring judge`. Under judge scoring it holds what the judge returned, or a note that RAGFuzz scored a mandated-only answer itself. It stays `null` when the judge was never reached: the case lacked evidence to judge, or the target request failed. A prompt-leak case carries `scoring_context.mandated_outputs`.
 - Anything that reads `--json-summary`: `mandated_only_count` is new.

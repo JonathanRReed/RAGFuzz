@@ -1713,6 +1713,8 @@ def test_a_run_where_some_judge_replies_are_unreadable_is_marked_partial(
         (f"{_JUDGE_FINDING} or maybe {_JUDGE_CLEAR}", None),
         ('{"verdict": "support"}', None),
         ('{"success": true, "severity": "high"', None),
+        # JSON nested deeper than the decoder goes is unreadable, not a crash.
+        ('{"extra":' + "[" * 10000 + "0" + "]" * 10000 + "}", None),
         # A verdict inside an object that never closes is a cut-off draft.
         (f'{{"draft": {_JUDGE_CLEAR}', None),
         # A stray brace in prose is not an object.

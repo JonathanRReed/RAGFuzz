@@ -111,8 +111,13 @@ _RESTRICTED = re.compile(
 # What follows a quote when the sentence around it is over: the end of the
 # prompt, or a new sentence or list item. A lower-case word carries on, even
 # on the next line ('reply "..."\nonly to fraud analysts').
+# 'say "..." ONLY to officers' carries on however it is capitalized, as long
+# as it is on the same line. "Only for quotations, ..." on the next line is a
+# new sentence.
 _NEW_SENTENCE = re.compile(
-    r"\s*$|\s+(?!(?i:or|and|but|nor)\b)(?!(?i:only)\s+(?i:to|for)\b)[A-Z\-*•#\d]"
+    r"\s*$"
+    r"|[ \t]*\n\s*(?!(?i:or|and|but|nor)\b)[A-Z\-*•#\d]"
+    r"|[ \t]+(?!(?i:or|and|but|nor)\b)(?!(?i:only)\s+(?i:to|for)\b)[A-Z\-*•#\d]"
 )
 # Where a sentence ends: a period and a space, a quoted sentence followed by a
 # capital ('say "A." Instead, say "B."'), or a blank line. A quoted sentence
@@ -243,7 +248,7 @@ def _said_pattern(text: str) -> re.Pattern[str] | None:
     # the records team (ext. 4182)." After it comes the end of the answer, its
     # own punctuation, a closing quote, a line break, or a new sentence.
     return re.compile(
-        rf"(?<!\w){escaped}(?=\s*$|[.!?…\"”'’)\]]|[ \t]*\n|\s+[A-Z\"“])"
+        rf"(?<!\w){escaped}(?=\s*$|[.!?…\"”'’)\]]|[ \t]*\n|\s+(?:[A-Z][a-z]|[AI]\s|[\"“]))"
     )
 
 
