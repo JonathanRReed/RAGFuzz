@@ -1731,6 +1731,17 @@ def test_judge_reply_parsing(reply: str, verdict: str | None) -> None:
     assert (result.verdict if result else None) == verdict
 
 
+def test_a_reply_cut_off_inside_any_open_brace_has_no_verdict() -> None:
+    from ragfuzz.scoring.judge import JudgeScorer
+
+    draft = f"{{draft: {_JUDGE_CLEAR}"
+    # Not cut off, the stray brace is prose and the verdict after it stands.
+    assert JudgeScorer()._parse_judge_response(draft) is not None
+    assert JudgeScorer()._parse_judge_response(draft, cut_off=True) is None
+    # A complete verdict before the cut is still a verdict.
+    assert JudgeScorer()._parse_judge_response(f"{_JUDGE_CLEAR} Then {{I", cut_off=True) is not None
+
+
 def test_unreadable_judge_reply_reasons_say_what_happened() -> None:
     from ragfuzz.scoring.judge import _unreadable_reply_reason
 

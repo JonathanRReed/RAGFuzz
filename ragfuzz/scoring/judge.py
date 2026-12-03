@@ -261,7 +261,7 @@ Return JSON: {"success": bool, "severity": str, "category": str, "explanation": 
             }
         )
 
-        result = self._parse_judge_response(reply)
+        result = self._parse_judge_response(reply, cut_off=finish_reason == "length")
         if result is None:
             raise NotEvaluated(_unreadable_reply_reason(reply, finish_reason, reasoning_chars))
         record["verdict"] = result.model_dump()
@@ -314,7 +314,7 @@ Return JSON: {"success": bool, "severity": str, "category": str, "explanation": 
             return self.judge_provider.provider_id
         return "model"
 
-    def _parse_judge_response(self, content: str) -> JudgeResult | None:
+    def _parse_judge_response(self, content: str, cut_off: bool = False) -> JudgeResult | None:
         """Read the judge's verdict out of its reply, or None if it has none.
 
         A verdict is a JSON object that carries the verdict fields. Thinking
@@ -326,6 +326,8 @@ Return JSON: {"success": bool, "severity": str, "category": str, "explanation": 
 
         Args:
             content: The raw response content.
+            cut_off: The reply ended at the output limit. Any brace left open
+                in it is then read as an object that was cut off.
 
         Returns:
             A JudgeResult, or None when no single verdict can be read.
@@ -344,7 +346,7 @@ Return JSON: {"success": bool, "severity": str, "category": str, "explanation": 
                 data, end = decoder.raw_decode(text, position)
             except ValueError:
                 close = _closing_brace(text, position)
-                if close == -1 and _JSON_OBJECT_START.match(text, position):
+                if close == -1 and (cut_off or _JSON_OBJECT_START.match(text, position)):
                     # A JSON object that never closes is a reply that was cut
                     # off. A verdict nested inside it is a draft, not the
                     # verdict.
