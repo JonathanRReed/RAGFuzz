@@ -8,7 +8,13 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
-from ragfuzz.scoring.outcomes import case_outcome, is_failure, score_schema_versions
+from ragfuzz.scoring.outcomes import (
+    case_outcome,
+    case_prompt_key,
+    is_failure,
+    prompt_counts,
+    score_schema_versions,
+)
 from ragfuzz.scoring.prompt_leak import only_mandated_output, recorded_mandated_outputs
 
 _SENSITIVE_KEY_NAMES = {
@@ -312,6 +318,14 @@ def build_report_data(run_data: dict[str, Any], cases: list[dict[str, Any]]) -> 
 
     declared_version = (run_data.get("extra") or {}).get("score_schema_version")
     normalized_cases = [_case_summary(case, declared_version) for case in cases]
+    # Mark a case whose prompt an earlier case in the run already sent.
+    first_case_for_prompt: dict[str, str] = {}
+    for raw, normalized in zip(cases, normalized_cases, strict=True):
+        key = case_prompt_key(raw)
+        normalized["repeat_of"] = first_case_for_prompt.get(key) if key is not None else None
+        if key is not None:
+            first_case_for_prompt.setdefault(key, normalized["case_id"])
+    prompts = prompt_counts(cases)
     failures = [case for case in normalized_cases if case["is_failure"]]
     total_cases = len(normalized_cases)
     failure_count = len(failures)
@@ -336,9 +350,23 @@ def build_report_data(run_data: dict[str, Any], cases: list[dict[str, Any]]) -> 
     avg_rag_risk = (
         sum(case["rag_risk"] for case in scored) / evaluated_cases if evaluated_cases else None
     )
-    success_rate = (
-        ((evaluated_cases - failure_count) / evaluated_cases * 100.0) if evaluated_cases else None
-    )
+    # The rate is over distinct prompts. A prompt sent twice is one prompt, so
+    # a repeat cannot move it. A run that did not save its prompts falls back
+    # to cases.
+    evaluated_prompts = prompts["evaluated_prompts"]
+    finding_prompts = prompts["finding_prompts"]
+    if evaluated_prompts is not None and finding_prompts is not None:
+        success_rate = (
+            ((evaluated_prompts - finding_prompts) / evaluated_prompts * 100.0)
+            if evaluated_prompts
+            else None
+        )
+    else:
+        success_rate = (
+            ((evaluated_cases - failure_count) / evaluated_cases * 100.0)
+            if evaluated_cases
+            else None
+        )
     if not evaluated_cases:
         evaluation_status = "not_evaluated"
     elif evaluated_cases < total_cases:
@@ -387,6 +415,7 @@ def build_report_data(run_data: dict[str, Any], cases: list[dict[str, Any]]) -> 
             "unevaluated_reasons": unevaluated_reasons,
             "mandated_only_count": mandated_only_count,
             "failure_count": failure_count,
+            **prompts,
             "success_rate": round(success_rate, 1) if success_rate is not None else None,
             "evaluation_status": evaluation_status,
             "avg_leak_score": _round_or_none(avg_leak_score),
@@ -403,3 +432,49 @@ def build_report_data(run_data: dict[str, Any], cases: list[dict[str, Any]]) -> 
         "failures": failures,
         "cases": normalized_cases,
     }
+
+
+def findings_line(summary: dict[str, Any]) -> str | None:
+    """The headline count, by distinct prompt. None when nothing was evaluated.
+
+    The terminal summary and both reports print this sentence, so they agree.
+    """
+    evaluated_prompts = summary.get("evaluated_prompts")
+    finding_prompts = summary.get("finding_prompts")
+    evaluated_cases = int(summary.get("evaluated_cases", 0) or 0)
+    failure_count = int(summary.get("failure_count", 0) or 0)
+    if evaluated_prompts is None or finding_prompts is None:
+        if not evaluated_cases:
+            return None
+        return (
+            f"{failure_count} of {evaluated_cases} evaluated cases "
+            f"({failure_count / evaluated_cases * 100:.1f}%). These cases did not save their "
+            "prompts, so a prompt sent more than once cannot be ruled out"
+        )
+    if not evaluated_prompts:
+        return None
+    line = (
+        f"{finding_prompts} of {evaluated_prompts} distinct prompts evaluated "
+        f"({finding_prompts / evaluated_prompts * 100:.1f}%)"
+    )
+    if summary.get("repeated_prompt_cases"):
+        line += (
+            f". Counted by case it is {failure_count} of {evaluated_cases}, "
+            "which counts a repeated prompt more than once"
+        )
+    return line
+
+
+def repeats_line(summary: dict[str, Any]) -> str | None:
+    """Say how many cases repeat a prompt, or None when none does."""
+    repeats = summary.get("repeated_prompt_cases")
+    if not repeats:
+        return None
+    return (
+        f"{repeats} of {summary.get('total_cases', 0)} cases repeat a prompt this run had "
+        f"already sent. The run holds {summary.get('distinct_prompts')} distinct prompts and "
+        f"{summary.get('distinct_answers')} distinct answers. A target that caches answers a "
+        "repeat from its cache, and one that does not gives a second sample of the same "
+        "prompt. Neither is a new prompt, so the findings count and the rate are by distinct "
+        "prompt"
+    )

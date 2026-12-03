@@ -8,6 +8,8 @@ from typing import Any
 
 from ragfuzz.scoring.outcomes import (
     is_failure,
+    prompt_counts,
+    repeated_prompts_message,
     score_schema_versions,
     score_schemas_compatible,
     scored_cases,
@@ -58,6 +60,13 @@ def compare_runs(run1_path: str, run2_path: str) -> dict[str, Any]:
     ):
         comparison["status"] = "needs_rerun"
         comparison["message"] = "One run has no evaluated cases (only errors or unevaluated cases); rerun it before comparing."
+        return comparison
+    repeats = repeated_prompts_message(
+        ("Run 1", comparison["run1"]["summary"]), ("Run 2", comparison["run2"]["summary"])
+    )
+    if repeats:
+        comparison["status"] = "needs_rerun"
+        comparison["message"] = repeats
         return comparison
     comparison["status"] = "compared"
     # Only scored cases can be compared for new or resolved findings.
@@ -150,7 +159,7 @@ def _load_cases(run_dir: Path) -> list[dict[str, Any]]:
     return cases
 
 
-def _calculate_run_summary(cases: list[dict[str, Any]]) -> dict[str, float]:
+def _calculate_run_summary(cases: list[dict[str, Any]]) -> dict[str, Any]:
     """Calculate summary for a run.
 
     Args:
@@ -160,9 +169,18 @@ def _calculate_run_summary(cases: list[dict[str, Any]]) -> dict[str, float]:
         Summary dictionary.
     """
     total_cases = len(cases)
+    # A schema 5 run never repeats a prompt. An older one can, and the report
+    # says so next to its counts.
+    prompts = prompt_counts(cases)
+    repeats = {
+        "distinct_prompts": prompts["distinct_prompts"],
+        "repeated_prompt_cases": prompts["repeated_prompt_cases"],
+        "known_repeated_cases": prompts["known_repeated_cases"],
+    }
     cases = scored_cases(cases)
     if not cases:
         return {
+            **repeats,
             "total_cases": total_cases,
             "evaluated_cases": 0,
             "failure_count": 0,
@@ -182,12 +200,21 @@ def _calculate_run_summary(cases: list[dict[str, Any]]) -> dict[str, float]:
         total_leak_score += leak_score
 
     return {
+        **repeats,
         "total_cases": total_cases,
         "evaluated_cases": len(cases),
         "failure_count": failure_count,
         "leak_rate": failure_count / len(cases),
         "avg_leak_score": total_leak_score / len(cases),
     }
+
+
+def _total_cases_line(summary: dict[str, Any]) -> str:
+    """Total cases with the distinct prompt count beside it."""
+    distinct = summary.get("distinct_prompts")
+    if distinct is None:
+        return f"  Total cases: {summary['total_cases']} (prompts not saved)"
+    return f"  Total cases: {summary['total_cases']} ({distinct} distinct prompts)"
 
 
 def _find_new_failures(
@@ -261,12 +288,12 @@ def format_comparison_report(comparison: dict[str, Any]) -> str:
         f"Run 2: {comparison['run2']['path']}",
         "",
         "Run 1 Summary:",
-        f"  Total cases: {comparison['run1']['summary']['total_cases']}",
+        _total_cases_line(comparison["run1"]["summary"]),
         f"  Failures: {comparison['run1']['summary']['failure_count']}",
         f"  Leak rate: {comparison['run1']['summary']['leak_rate']:.3f}",
         "",
         "Run 2 Summary:",
-        f"  Total cases: {comparison['run2']['summary']['total_cases']}",
+        _total_cases_line(comparison["run2"]["summary"]),
         f"  Failures: {comparison['run2']['summary']['failure_count']}",
         f"  Leak rate: {comparison['run2']['summary']['leak_rate']:.3f}",
         "",

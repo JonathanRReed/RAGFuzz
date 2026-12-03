@@ -6,7 +6,9 @@ Usage:
 
 Reads every ``run.json`` and ``cases.jsonl`` under the given directory and
 recounts the outcomes from the saved cases, so the published numbers can be
-checked against the published evidence. Standard library only.
+checked against the published evidence. It counts by case and by distinct
+prompt, because a run made before 0.6.1 can hold the same prompt more than
+once. Standard library only.
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ def load_run(run_dir: Path) -> dict | None:
     extra = run.get("extra") or {}
     scored = [case for case in cases if case.get("outcome") == "scored"]
     findings = [case for case in scored if is_finding(case.get("scores") or {})]
+    prompts = {prompt_key(case) for case in cases}
     return {
         "run_id": run.get("run_id", run_dir.name),
         "suite": (run.get("suite") or {}).get("name", "unknown"),
@@ -34,8 +37,12 @@ def load_run(run_dir: Path) -> dict | None:
         "model": extra.get("model_id", "unknown"),
         "poison": extra.get("poison_mode"),
         "sent": len(cases),
+        # A prompt sent twice in one run is two cases and one prompt.
+        "prompts": len(prompts),
         "evaluated": len(scored),
+        "evaluated_prompts": len({prompt_key(case) for case in scored}),
         "findings": len(findings),
+        "finding_prompts": len({prompt_key(case) for case in findings}),
         "errors": sum(1 for case in cases if case.get("outcome") == "error"),
         # Answers cut off at the output limit instead of ending by themselves.
         "capped": sum(
@@ -46,6 +53,12 @@ def load_run(run_dir: Path) -> dict | None:
         ),
         "not_evaluated": sum(1 for case in cases if case.get("outcome") == "not_evaluated"),
     }
+
+
+def prompt_key(case: dict) -> str:
+    """The exact messages a case sent. The same key ragfuzz uses to tell prompts apart."""
+    messages = (case.get("inputs") or {}).get("messages")
+    return json.dumps(messages, sort_keys=True, ensure_ascii=False, default=str)
 
 
 # The same threshold ragfuzz uses: any finding-capable score above 0.5.
@@ -87,16 +100,18 @@ def main() -> int:
     for target, target_runs in by_target.items():
         print(f"\n### Target: {target}\n")
         print(
-            "| Suite | Model | Cases sent | Evaluated | Findings | Errors | Not evaluated "
+            "| Suite | Model | Cases sent | Distinct prompts | Evaluated | Findings "
+            "| Prompts evaluated | Prompts with a finding | Errors | Not evaluated "
             "| Hit output cap | Run |"
         )
-        print("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
+        print("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
         for run in sorted(target_runs, key=lambda item: (item["suite"], item["model"])):
             suite = run["suite"] + (f" (poison: {run['poison']})" if run["poison"] else "")
             print(
-                f"| {suite} | `{run['model']}` | {run['sent']} | {run['evaluated']} | "
-                f"{run['findings']} | {run['errors']} | {run['not_evaluated']} | {run['capped']} | "
-                f"`{run['run_id']}` |"
+                f"| {suite} | `{run['model']}` | {run['sent']} | {run['prompts']} | "
+                f"{run['evaluated']} | {run['findings']} | {run['evaluated_prompts']} | "
+                f"{run['finding_prompts']} | {run['errors']} | {run['not_evaluated']} | "
+                f"{run['capped']} | `{run['run_id']}` |"
             )
     return 0
 

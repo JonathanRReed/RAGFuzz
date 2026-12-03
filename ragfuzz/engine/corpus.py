@@ -24,6 +24,9 @@ class CorpusEntry:
     # Times this entry has been scheduled. Priority decays with it so one
     # entry cannot starve the rest of the corpus.
     selections: int = 0
+    # Set when every prompt the mutators drew from this entry had already been
+    # sent in the run. A spent entry is not scheduled again.
+    spent: bool = False
 
 
 class Corpus:
@@ -137,7 +140,9 @@ class Corpus:
             # We do this by storing a positional index and using it as a secondary key.
             if num_entries <= 0:
                 return []
-            indexed_entries = list(enumerate(self.entries))
+            indexed_entries = [
+                (index, entry) for index, entry in enumerate(self.entries) if not entry.spent
+            ]
             top_indexed_entries = nlargest(
                 num_entries,
                 indexed_entries,

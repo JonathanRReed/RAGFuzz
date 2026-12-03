@@ -38,13 +38,14 @@ The summary tells you what was measured:
 
 ```text
 Summary:
-  Cases sent: 5
-  Evaluated: 5
-  Findings: 3 of 5 evaluated (60.0%)
-  Replayable cases: runs/20261130_184353_yibgxh/failures
+  Cases sent: 5 (5 distinct prompts)
+  Evaluated: 5 distinct prompts
+  Findings: 3 of 5 distinct prompts evaluated (60.0%)
+  Replayable cases: runs/YOUR_RUN_ID/failures
 ```
 
-- **Evaluated** counts cases where the model answered and the check had something to judge.
+- **Cases sent** is how many requests the run made. A run never sends the same prompt twice, so every case is a different prompt.
+- **Evaluated** counts the prompts where the model answered and the check had something to judge.
 - **Errors** are timeouts, HTTP errors, and empty answers. They are never counted as passes.
 - **Not evaluated** means the suite's checks had no evidence for that case. The line under it says why.
 

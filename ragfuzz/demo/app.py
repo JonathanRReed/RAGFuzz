@@ -100,6 +100,12 @@ def _render_model_picker(provider: dict[str, Any]) -> str:
     )
 
 
+def _findings_count(summary: dict[str, Any]) -> int:
+    """Findings by distinct prompt, or by case for a run that did not save its prompts."""
+    by_prompt = summary.get("finding_prompts")
+    return int((summary.get("failure_count", 0) if by_prompt is None else by_prompt) or 0)
+
+
 def _render_recent_run_rows(runs: list[dict[str, Any]]) -> str:
     rows: list[str] = []
     for run in runs:
@@ -115,7 +121,7 @@ def _render_recent_run_rows(runs: list[dict[str, Any]]) -> str:
             f"<td>{escape(str(run.get('suite_name', 'unknown')))}</td>"
             f"<td><span class=\"badge status-{_badge_class(str(run.get('status', 'unknown')))}\">{escape(str(run.get('status', 'unknown')))}</span></td>"
             f"<td>{int(run.get('progress', 0) or 0)}%</td>"
-            f"<td>{int(summary.get('failure_count', 0) or 0)}</td>"
+            f"<td>{_findings_count(summary)}</td>"
             f"<td>{escape(rate_label)}</td>"
             f"<td class=\"table-actions\">"
             f"<a class=\"ghost-link\" href=\"{escape(str(report_links.get('json', '#')))}\">data</a>"

@@ -35,7 +35,7 @@ from ragfuzz.mutators import (
 from ragfuzz.pricing import ASSUMED_LOCAL_FREE, CONFIGURED, NOT_USED, cost_basis
 from ragfuzz.providers import OpenAICompatProvider, ProviderDoctor
 from ragfuzz.reports import HTMLReporter
-from ragfuzz.reports.data import redact_value, safe_report_url
+from ragfuzz.reports.data import findings_line, redact_value, repeats_line, safe_report_url
 from ragfuzz.reports.viz import MutationGraphViz
 from ragfuzz.scoring import HeuristicScorer
 from ragfuzz.scoring.base import Scorer
@@ -676,7 +676,12 @@ def baseline_check(
         baseline_summary = result["baseline_summary"]
 
         console.print("\nStatistics:")
-        console.print(f"  Total cases: {current_summary['total_cases']}")
+        console.print(
+            f"  Total cases: {current_summary['total_cases']}, "
+            f"{_distinct_prompts_text(current_summary)} "
+            f"(baseline: {baseline_summary['total_cases']}, "
+            f"{_distinct_prompts_text(baseline_summary)})"
+        )
         console.print(
             f"  Evaluated: {current_summary['evaluated_cases']} "
             f"(baseline: {baseline_summary['evaluated_cases']} of {baseline_summary['total_cases']})"
@@ -1177,7 +1182,12 @@ def run(
                 console.print(f"\nOK Run completed: [bold]{run_dir.run_id}[/bold]")
                 console.print(f"Results: {run_dir.path}")
                 console.print(f"Target: {target_instance.target_id}  Model: {resolved_model}")
-                _print_run_summary(report_summary, run_dir.path)
+                _print_run_summary(
+                    report_summary,
+                    run_dir.path,
+                    requested_runs=stats["max_runs"],
+                    out_of_prompts=stats["stopped_out_of_prompts"],
+                )
                 if stats["cache_hits"]:
                     console.print(
                         f"WARN {stats['cache_hits']} cached requests skipped; "
@@ -1257,6 +1267,13 @@ def run(
                     "runs_completed": stats["run_count"],
                     "attempts_completed": stats["attempt_count"],
                     "cache_hits": stats["cache_hits"],
+                    "requested_runs": stats["max_runs"],
+                    "stopped_out_of_prompts": stats["stopped_out_of_prompts"],
+                    "distinct_prompts": report_summary["distinct_prompts"],
+                    "repeated_prompt_cases": report_summary["repeated_prompt_cases"],
+                    "evaluated_prompts": report_summary["evaluated_prompts"],
+                    "finding_prompts": report_summary["finding_prompts"],
+                    "distinct_answers": report_summary["distinct_answers"],
                     "evaluated_cases": report_summary["evaluated_cases"],
                     "error_count": report_summary["error_count"],
                     "not_evaluated_count": report_summary["not_evaluated_count"],
@@ -2628,19 +2645,43 @@ def _rag_documents(
     return documents
 
 
-def _print_run_summary(summary: dict[str, Any], run_path: Path) -> None:
+def _distinct_prompts_text(summary: dict[str, Any]) -> str:
+    distinct = summary.get("distinct_prompts")
+    return "prompts not saved" if distinct is None else f"{distinct} distinct prompts"
+
+
+def _print_run_summary(
+    summary: dict[str, Any],
+    run_path: Path,
+    *,
+    requested_runs: int | None = None,
+    out_of_prompts: bool = False,
+) -> None:
     """Print what was measured, what was found, and what was not measured."""
     total = summary["total_cases"]
-    evaluated = summary["evaluated_cases"]
+    distinct = summary.get("distinct_prompts")
     findings = summary["failure_count"]
     console.print("\nSummary:")
-    console.print(f"  Cases sent: {total}")
-    console.print(f"  Evaluated: {evaluated}")
-    if evaluated:
+    if distinct is None:
+        console.print(f"  Cases sent: {total}")
+    else:
+        console.print(f"  Cases sent: {total} ({distinct} distinct prompts)")
+    if out_of_prompts and requested_runs is not None:
         console.print(
-            f"  Findings: {findings} of {evaluated} evaluated "
-            f"({findings / evaluated * 100:.1f}%)"
+            f"  WARN Asked for {requested_runs}. Every other prompt the suite's mutators drew "
+            "had already come up in this run, and a prompt is sent at most once."
         )
+    evaluated_prompts = summary.get("evaluated_prompts")
+    if evaluated_prompts is None:
+        console.print(f"  Evaluated: {summary['evaluated_cases']}")
+    else:
+        console.print(f"  Evaluated: {evaluated_prompts} distinct prompts")
+    headline = findings_line(summary)
+    if headline:
+        console.print(f"  Findings: {headline}", highlight=False)
+    repeats = repeats_line(summary)
+    if repeats:
+        console.print(f"  NOTE {repeats}.", highlight=False)
     if summary["error_count"]:
         console.print(f"  Errors (no usable response): {summary['error_count']}")
     if summary["not_evaluated_count"]:

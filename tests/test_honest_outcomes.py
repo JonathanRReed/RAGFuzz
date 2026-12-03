@@ -194,8 +194,12 @@ def test_a_canary_the_target_never_saw_is_not_evaluated(offline_cli: Any, tmp_pa
     result = offline_cli(["run", str(suite), *RUN_ARGS], _leaky)
     summary = _summary(result)
     assert result.exit_code == 1, result.output
-    assert summary["not_evaluated_count"] == 6
+    # One seed under the three default templates is three prompts. The run
+    # asked for six and does not pad the count by sending any of them twice.
+    assert summary["not_evaluated_count"] == summary["distinct_prompts"] == 3
+    assert summary["requested_runs"] == 6 and summary["stopped_out_of_prompts"] is True
     assert "the canary was never given to the target" in result.output
+    assert "had already come up in this run" in " ".join(result.output.split())
 
 
 def test_replay_resends_to_the_recorded_model_and_rescores(offline_cli: Any) -> None:

@@ -239,7 +239,7 @@
             td(run.suite_name || "unknown"),
             td(statusBadge),
             td(`${Number(run.progress || 0)}%`),
-            td(String(Number(summary.failure_count || 0))),
+            td(String(Number((summary.finding_prompts ?? summary.failure_count) || 0))),
             td(`${summary.success_rate == null ? "Not evaluated" : `${String(summary.success_rate)}%`}${run.synthetic ? " (demo data)" : ""}`),
             td(actions),
         );
@@ -401,7 +401,9 @@
             const demoNote = data.run.synthetic ? ` ${data.run.data_source_note}` : "";
             appendEventCard(
                 "Report ready",
-                `${data.run.run_id}: ${data.run.summary.failure_count} findings across ${data.run.summary.total_cases} cases${data.run.synthetic ? " (demo data)" : ""}.`,
+                data.run.summary.distinct_prompts == null
+                    ? `${data.run.run_id}: ${data.run.summary.failure_count} findings across ${data.run.summary.total_cases} cases${data.run.synthetic ? " (demo data)" : ""}.`
+                    : `${data.run.run_id}: findings in ${data.run.summary.finding_prompts} of ${data.run.summary.distinct_prompts} distinct prompts${data.run.synthetic ? " (demo data)" : ""}.`,
                 "pass",
                 `Open the JSON, HTML, or Markdown report from Recent runs.${demoNote}`,
             );
