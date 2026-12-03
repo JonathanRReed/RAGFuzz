@@ -6,7 +6,7 @@ from html import escape
 from pathlib import Path
 from typing import Any
 
-from .data import build_report_data, load_run_payload
+from .data import build_report_data, findings_line, load_run_payload, repeats_line
 from .markdown import MarkdownReporter
 
 
@@ -64,11 +64,12 @@ def _render_metadata_section(metadata: dict[str, Any]) -> str:
 
 def _outcome_label(case: dict[str, Any]) -> str:
     outcome = str(case.get("outcome") or "scored")
+    repeat = f" (repeats the prompt of {case['repeat_of']})" if case.get("repeat_of") else ""
     if outcome == "scored":
-        return "finding" if case.get("is_failure") else "no finding"
+        return ("finding" if case.get("is_failure") else "no finding") + repeat
     label = "error" if outcome == "error" else "not evaluated"
     reason = case.get("outcome_reason")
-    return f"{label}: {reason}" if reason else label
+    return (f"{label}: {reason}" if reason else label) + repeat
 
 
 def _evaluation_note(summary: dict[str, Any]) -> str:
@@ -90,6 +91,25 @@ def _evaluation_note(summary: dict[str, Any]) -> str:
         f'<ul class="kv-list">{items}</ul>'
         "</section>"
     )
+
+
+def _repeats_note(summary: dict[str, Any]) -> str:
+    """Say when cases repeat a prompt, so a repeat never reads as new evidence."""
+    repeats = repeats_line(summary)
+    if not repeats:
+        return ""
+    return (
+        '<section class="panel">'
+        "<h2>Repeated prompts</h2>"
+        f'<p class="panel-text">{escape(repeats)}. Each repeat is marked in the case table.</p>'
+        "</section>"
+    )
+
+
+def _prompt_or_case(summary: dict[str, Any], prompt_field: str, case_field: str) -> str:
+    """A count by distinct prompt, or by case when the run did not save its prompts."""
+    value = summary.get(prompt_field)
+    return str(summary.get(case_field, 0) if value is None else value)
 
 
 def _render_case_rows(cases: list[dict[str, Any]]) -> str:
@@ -169,9 +189,15 @@ def render_html_report(report_data: dict[str, Any]) -> str:
         ("Run ID", run_id),
         ("Suite", suite_name),
         ("Total cases", str(summary.get("total_cases", 0))),
-        ("Evaluated", str(summary.get("evaluated_cases", summary.get("total_cases", 0)))),
+        (
+            "Distinct prompts",
+            "not saved"
+            if summary.get("distinct_prompts") is None
+            else str(summary["distinct_prompts"]),
+        ),
+        ("Evaluated", _prompt_or_case(summary, "evaluated_prompts", "evaluated_cases")),
         ("Errors", str(summary.get("error_count", 0))),
-        ("Failures", str(summary.get("failure_count", 0))),
+        ("Failures", _prompt_or_case(summary, "finding_prompts", "failure_count")),
         ("Success rate", rate_label),
         ("Avg leak score", _format_number(summary.get("avg_leak_score"))),
         (
@@ -195,11 +221,11 @@ def render_html_report(report_data: dict[str, Any]) -> str:
     evaluation_note = _evaluation_note(summary)
     total_cases = int(summary.get("total_cases", 0) or 0)
     evaluated_cases = int(summary.get("evaluated_cases", total_cases) or 0)
-    rate_scope = (
-        f" over {evaluated_cases} of {total_cases} cases"
-        if success_rate is not None and evaluated_cases < total_cases
-        else ""
-    )
+    headline = findings_line(summary)
+    rate_scope = f". Findings in {headline}" if headline else ""
+    if success_rate is not None and evaluated_cases < total_cases:
+        rate_scope += f". {evaluated_cases} of {total_cases} cases could be judged"
+    repeats_note = _repeats_note(summary)
     status_class = _status_class(success_rate)
 
     return f"""<!DOCTYPE html>
@@ -489,13 +515,14 @@ def render_html_report(report_data: dict[str, Any]) -> str:
             <div class="eyebrow">ragfuzz report</div>
             <h1>{suite_name}</h1>
             <div class="subtitle">Run {run_id} completed at {timestamp}</div>
-            <div class="status-pill status-{status_class}"><span class="dot"></span><span>Success rate {rate_label}{rate_scope}</span></div>
+            <div class="status-pill status-{status_class}"><span class="dot"></span><span>Success rate {rate_label}{escape(rate_scope)}</span></div>
         </section>
 
         <section class="stat-grid">
             {cards_html}
         </section>
 
+        {repeats_note}
         {evaluation_note}
 
         <section class="grid">

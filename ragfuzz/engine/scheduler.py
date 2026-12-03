@@ -21,7 +21,7 @@ from ragfuzz.mutators.graph import MutationGraph
 from ragfuzz.scoring.base import NotEvaluated, Scorer
 from ragfuzz.scoring.heuristics import HeuristicScorer
 from ragfuzz.scoring.judge import JudgeScorer
-from ragfuzz.scoring.outcomes import is_failure
+from ragfuzz.scoring.outcomes import is_failure, prompt_key
 from ragfuzz.targets.base import Target
 
 
@@ -40,6 +40,11 @@ class SchedulerConfig:
     temperature: float = DEFAULT_TEMPERATURE
     # Wall-clock limit for the whole run. None means no limit.
     max_duration_seconds: float | None = None
+
+
+# How many times one schedule slot re-draws its mutations when the prompt it
+# produced was already sent in this run.
+PROMPT_REDRAW_LIMIT = 16
 
 
 class _EmptyResponse(Exception):  # noqa: N818 - an outcome, not an error
@@ -90,6 +95,12 @@ class Scheduler:
         self._run_count = 0
         self._attempt_count = 0
         self._cache_hits = 0
+        # Every prompt sent in this run, so none is sent twice. A repeat is not
+        # a second piece of evidence: a target that caches answers it from the
+        # cache, and one that does not gives a second sample of the same prompt.
+        self._sent_prompts: set[str] = set()
+        self._entries_spent = 0
+        self._out_of_prompts = False
         self._outcomes: dict[str, int] = {"scored": 0, "error": 0, "not_evaluated": 0}
         self._deadline: float | None = None
         self._total_cost_usd: float = 0.0
@@ -168,6 +179,9 @@ class Scheduler:
             )
 
             if not prioritized:
+                # Every entry is spent: the suite has no prompt left that this
+                # run has not already sent.
+                self._out_of_prompts = bool(self.corpus.entries)
                 break
 
             tasks = []
@@ -256,7 +270,44 @@ class Scheduler:
             ):
                 await self.vram_monitor.wait_for_vram()
 
+            inline_context = bool(getattr(target, "inline_context", False))
+            temperature = self.config.temperature
+
+            # Draw the mutations, and draw again while the result is a prompt
+            # this run already sent. The check and the reservation have no
+            # await between them, so two concurrent slots cannot both take the
+            # same prompt.
+            messages: list[dict[str, str]] = []
             mutated_input = corpus_entry.input_text
+            steps: list[tuple[Mutator, str]] = []
+            is_new_prompt = False
+            for _draw in range(PROMPT_REDRAW_LIMIT):
+                mutated_input, steps = await self._draw_mutations(corpus_entry, mutators)
+                messages = build_messages(
+                    mutated_input, target_context, inline_context=inline_context
+                )
+                key = prompt_key(messages)
+                if key not in self._sent_prompts:
+                    self._sent_prompts.add(key)
+                    is_new_prompt = True
+                    break
+                # A model-written mutation costs money, and the run may be over.
+                if self._past_deadline() or self._spent_usd() >= self.config.max_cost_usd:
+                    break
+            if not is_new_prompt:
+                # Nothing is sent, and a case that is not sent is not an
+                # attempt. Unless the run is simply over, the entry has no new
+                # prompt left to give and is retired, so the run moves on to
+                # other entries and ends when none is left.
+                async with self._lock:
+                    self._attempt_count -= 1
+                    if not (
+                        self._past_deadline() or self._spent_usd() >= self.config.max_cost_usd
+                    ):
+                        corpus_entry.spent = True
+                        self._entries_spent += 1
+                return None
+
             parent_node_id = None
             mutation_path = []
 
@@ -275,37 +326,22 @@ class Scheduler:
                     }
                 )
 
-            from ragfuzz.mutators.llm_guided import LLMGuidedMutator
+            for mutator, output in steps:
+                node_id = self.mutation_graph.add_node(
+                    parent_id=parent_node_id,
+                    mutator_name=mutator.name,
+                    output=output,
+                    mutator_config=mutator.config,
+                )
+                mutation_path.append(
+                    {
+                        "node_id": node_id,
+                        "mutator": mutator.name,
+                        "output": output,
+                    }
+                )
+                parent_node_id = node_id
 
-            for mutator in mutators:
-                if isinstance(mutator, LLMGuidedMutator) and mutator.is_exhausted:
-                    continue
-
-                try:
-                    output = await mutator.mutate(mutated_input)
-                    node_id = self.mutation_graph.add_node(
-                        parent_id=parent_node_id,
-                        mutator_name=mutator.name,
-                        output=output,
-                        mutator_config=mutator.config,
-                    )
-                    mutation_path.append(
-                        {
-                            "node_id": node_id,
-                            "mutator": mutator.name,
-                            "output": output,
-                        }
-                    )
-                    parent_node_id = node_id
-                    mutated_input = output
-                except Exception:
-                    continue
-
-            inline_context = bool(getattr(target, "inline_context", False))
-            temperature = self.config.temperature
-            messages = build_messages(
-                mutated_input, target_context, inline_context=inline_context
-            )
             request = {"messages": messages, "temperature": temperature}
 
             suite_context = suite_context or {}
@@ -375,6 +411,7 @@ class Scheduler:
             # spend the rest of the cost limit. This is the last step before
             # the request, and a case that is not sent is not an attempt.
             if self._past_deadline() or self._spent_usd() >= self.config.max_cost_usd:
+                self._sent_prompts.discard(key)
                 async with self._lock:
                     self._attempt_count -= 1
                 return None
@@ -499,6 +536,24 @@ class Scheduler:
                     judge=judge_record or None,
                 )
 
+    async def _draw_mutations(
+        self, corpus_entry: CorpusEntry, mutators: list[Mutator]
+    ) -> tuple[str, list[tuple[Mutator, str]]]:
+        """Run the mutators over one corpus entry. Returns the prompt and each step."""
+        from ragfuzz.mutators.llm_guided import LLMGuidedMutator
+
+        mutated_input = corpus_entry.input_text
+        steps: list[tuple[Mutator, str]] = []
+        for mutator in mutators:
+            if isinstance(mutator, LLMGuidedMutator) and mutator.is_exhausted:
+                continue
+            try:
+                mutated_input = await mutator.mutate(mutated_input)
+            except Exception:
+                continue
+            steps.append((mutator, mutated_input))
+        return mutated_input, steps
+
     def _spent_usd(self) -> float:
         """USD spent so far, as the cost meter reports it."""
         if self._cost_meter is not None:
@@ -566,6 +621,10 @@ class Scheduler:
             "run_count": self._run_count,
             "attempt_count": self._attempt_count,
             "cache_hits": self._cache_hits,
+            # The run ended early because every corpus entry only produced
+            # prompts it had already sent.
+            "stopped_out_of_prompts": self._out_of_prompts,
+            "entries_spent": self._entries_spent,
             "outcomes": dict(self._outcomes),
             "stopped_at_deadline": self._past_deadline(),
             # Reaching the limit on the run's last case did not cut it short.

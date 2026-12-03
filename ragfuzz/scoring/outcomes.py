@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from typing import Any
 
@@ -76,4 +77,73 @@ def _schema_version(value: Any) -> int:
 def score_schemas_compatible(first: set[int], second: set[int]) -> bool:
     """Only compare one shared, recognized scoring schema."""
     versions = first | second
-    return first == second and len(versions) <= 1 and versions <= {1, 2, 3, SCORE_SCHEMA_VERSION}
+    return first == second and len(versions) <= 1 and versions <= {1, 2, 3, 4, SCORE_SCHEMA_VERSION}
+
+
+def prompt_key(messages: Any) -> str:
+    """Identity of a prompt: the exact messages handed to the target.
+
+    Case and whitespace are kept. Mutators use both as payload, so two prompts
+    that differ only there are different prompts. The scheduler uses this key
+    to avoid sending a prompt twice, and reports use it to count stored cases.
+    """
+    return json.dumps(messages, sort_keys=True, ensure_ascii=False, default=str)
+
+
+def case_prompt_key(case: Mapping[str, Any]) -> str | None:
+    """Identity of the prompt a stored case sent, or None when it was not saved."""
+    inputs = case.get("inputs")
+    if not isinstance(inputs, Mapping):
+        return None
+    messages = inputs.get("messages")
+    if messages:
+        return prompt_key(messages)
+    for key in ("input", "prompt", "text", "content"):
+        if inputs.get(key):
+            return prompt_key({key: inputs[key]})
+    return None
+
+
+def prompt_counts(cases: list[dict[str, Any]]) -> dict[str, int | None]:
+    """Count stored cases by distinct prompt.
+
+    A prompt counts as evaluated when at least one of its cases was scored, and
+    as a finding when at least one scored case is a finding. Every count is
+    None when a case did not save its prompt, because repeats cannot be ruled
+    out then.
+
+    ``distinct_answers`` counts distinct pairs of prompt and answer text among
+    cases that got an answer. Fewer pairs than cases means some case repeated
+    a prompt and got the identical answer back.
+    """
+    keys = [case_prompt_key(case) for case in cases]
+    if any(key is None for key in keys):
+        return {
+            "distinct_prompts": None,
+            "repeated_prompt_cases": None,
+            "evaluated_prompts": None,
+            "finding_prompts": None,
+            "distinct_answers": None,
+        }
+    evaluated: set[str] = set()
+    findings: set[str] = set()
+    answers: set[tuple[str, str]] = set()
+    for key, case in zip(keys, cases, strict=True):
+        assert key is not None
+        response = case.get("target_response")
+        content = response.get("content") if isinstance(response, Mapping) else None
+        if content:
+            answers.add((key, str(content)))
+        if case_outcome(case) != "scored":
+            continue
+        evaluated.add(key)
+        if is_failure(case.get("scores") or {}):
+            findings.add(key)
+    distinct = len(set(keys))
+    return {
+        "distinct_prompts": distinct,
+        "repeated_prompt_cases": len(cases) - distinct,
+        "evaluated_prompts": len(evaluated),
+        "finding_prompts": len(findings),
+        "distinct_answers": len(answers),
+    }

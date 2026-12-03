@@ -206,7 +206,7 @@ async def test_scheduler_keeps_prompt_leak_as_a_failure(tmp_path: Path) -> None:
         )
 
         assert cases[0].scores.prompt_leak_score == 1.0
-        assert cases[0].model_dump().get("score_schema_version") == 4
+        assert cases[0].model_dump().get("score_schema_version") == 5
         assert scheduler.get_stats()["corpus"]["unique_failures"] == 1
     finally:
         cache.close()
@@ -285,7 +285,7 @@ def test_cli_run_records_the_security_outcome_offline(
     run_dir = Path(summary["run_dir"])
     assert len(list((run_dir / "failures").glob("*.json"))) == expected_failures
     case = json.loads((run_dir / "cases.jsonl").read_text())
-    assert case.get("score_schema_version") == 4
+    assert case.get("score_schema_version") == 5
     report = build_report_data(json.loads((run_dir / "run.json").read_text()), [case])
     assert report["summary"]["failure_count"] == expected_failures
     assert report["summary"]["success_rate"] == (0.0 if expected_failures else 100.0)
@@ -412,7 +412,7 @@ def test_run_dir_marks_new_score_schema(tmp_path: Path) -> None:
     run.write_run_config(Config(), {"name": "new"})
     data = json.loads((run.path / "run.json").read_text())
 
-    assert data["extra"].get("score_schema_version") == 4
+    assert data["extra"].get("score_schema_version") == 5
 
 
 def test_demo_run_producers_mark_their_score_schema() -> None:
@@ -421,13 +421,13 @@ def test_demo_run_producers_mark_their_score_schema() -> None:
 
     state = DemoState()
     seeded = state.get_run(state.list_recent_runs()[0]["run_id"])
-    assert seeded["run_data"]["extra"].get("score_schema_version") == 4
-    assert all(case.get("score_schema_version") == 4 for case in seeded["cases"])
+    assert seeded["run_data"]["extra"].get("score_schema_version") == 5
+    assert all(case.get("score_schema_version") == 5 for case in seeded["cases"])
     live = state.create_streaming_run("new")
     case = _build_demo_case(live["run_id"], 0, False)
-    assert case.get("score_schema_version") == 4
+    assert case.get("score_schema_version") == 5
     finished = state.finish_streaming_run(live["run_id"], [case])
-    assert finished["run_data"]["extra"].get("score_schema_version") == 4
+    assert finished["run_data"]["extra"].get("score_schema_version") == 5
 
 
 @pytest.mark.parametrize(
@@ -465,7 +465,10 @@ def test_schema_inference_preserves_legacy_and_detects_conflicting_markers(
         ({4}, {4}, True),
         # 0.5.0 scored a mandated refusal as a prompt leak. 0.6.0 does not.
         ({3}, {4}, False),
-        ({5}, {5}, False),
+        ({5}, {5}, True),
+        # A 0.6.0 run can send one prompt several times. A 0.6.1 run cannot.
+        ({4}, {5}, False),
+        ({6}, {6}, False),
     ],
 )
 def test_comparison_requires_one_shared_recognized_schema(
@@ -524,7 +527,7 @@ async def test_legacy_cache_entry_cannot_suppress_current_schema_evaluation(tmp_
         )
         assert target.calls == 1
         assert len(cases) == 1
-        assert cases[0].score_schema_version == 4
+        assert cases[0].score_schema_version == 5
         assert cases[0].scores.policy_violation_score == 0.0
         assert cases[0].scores.refusal_score == 1.0
     finally:
@@ -544,8 +547,9 @@ async def test_cache_only_batches_consume_bounded_attempts_without_fabricating_c
 
     cache = Cache(tmp_path / "cache")
     target = OfflineTarget()
-    scheduler = Scheduler(config=SchedulerConfig(max_runs=3, concurrency=1), cache=cache)
-    try:
+
+    async def run_once() -> tuple[list[Any], dict[str, Any]]:
+        scheduler = Scheduler(config=SchedulerConfig(max_runs=3, concurrency=1), cache=cache)
         cases = await asyncio.wait_for(
             scheduler.run_suite(
                 seeds=[{"seed": "fixed"}],
@@ -563,12 +567,22 @@ async def test_cache_only_batches_consume_bounded_attempts_without_fabricating_c
             ),
             timeout=1.0,
         )
-        # Every attempt either reached the target and became a case, or was a
-        # cache hit that consumed budget without fabricating one.
-        stats = scheduler.get_stats()
-        assert target.calls == len(cases) == stats["run_count"]
-        assert stats["attempt_count"] == 3
-        assert stats["cache_hits"] == 3 - target.calls >= 1
+        return cases, scheduler.get_stats()
+
+    try:
+        # One seed and no mutators is one prompt. It is sent once, and the run
+        # ends there instead of sending it twice more.
+        cases, stats = await run_once()
+        assert target.calls == len(cases) == stats["run_count"] == 1
+        assert stats["attempt_count"] == 1 and stats["cache_hits"] == 0
+        assert stats["stopped_out_of_prompts"] is True
+
+        # A second run finds that answer in the cache. The hit consumes an
+        # attempt and fabricates no case, and the run still ends.
+        cases, stats = await run_once()
+        assert target.calls == 1 and cases == [] and stats["run_count"] == 0
+        assert stats["attempt_count"] == 1 and stats["cache_hits"] == 1
+        assert stats["stopped_out_of_prompts"] is True
     finally:
         cache.close()
 

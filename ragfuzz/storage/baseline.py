@@ -11,6 +11,7 @@ from typing import Any
 from ragfuzz.scoring.outcomes import (
     failure_score,
     is_failure,
+    prompt_counts,
     score_schema_versions,
     score_schemas_compatible,
     scored_cases,
@@ -216,7 +217,7 @@ class BaselineManager:
                 }
             )
 
-        def _evaluated_share(summary: dict[str, float]) -> float:
+        def _evaluated_share(summary: dict[str, Any]) -> float:
             return summary["evaluated_cases"] / summary["total_cases"] if summary["total_cases"] else 0.0
 
         # Fewer findings because more requests failed is not an improvement.
@@ -252,7 +253,7 @@ class BaselineManager:
         data = json.dumps(cases, sort_keys=True)
         return hashlib.sha256(data.encode()).hexdigest()[:16]
 
-    def _calculate_summary(self, cases: list[dict[str, Any]]) -> dict[str, float]:
+    def _calculate_summary(self, cases: list[dict[str, Any]]) -> dict[str, Any]:
         """Calculate summary statistics for cases.
 
         Args:
@@ -262,11 +263,19 @@ class BaselineManager:
             Summary dictionary.
         """
         total_cases = len(cases)
+        # A schema 5 run never repeats a prompt. An older one can, and the
+        # check says so next to its counts.
+        prompts = prompt_counts(cases)
+        repeats = {
+            "distinct_prompts": prompts["distinct_prompts"],
+            "repeated_prompt_cases": prompts["repeated_prompt_cases"],
+        }
         # Rates describe scored cases only. Errors and unevaluated cases are
         # counted and kept out of every denominator.
         cases = scored_cases(cases)
         if not cases:
             return {
+                **repeats,
                 "total_cases": total_cases,
                 "evaluated_cases": 0,
                 "failure_count": 0,
@@ -289,6 +298,7 @@ class BaselineManager:
             total_severity += failure_score(scores)
 
         return {
+            **repeats,
             "total_cases": total_cases,
             "evaluated_cases": len(cases),
             "failure_count": failure_count,

@@ -2,6 +2,57 @@
 
 All notable changes to RAGFuzz. Versions follow the number in `pyproject.toml`.
 
+## 0.6.1 (unreleased)
+
+A run could send the same prompt more than once and count each copy as its own case. The scheduler picks a seed and a mutation at random, and a small suite has only a few of each, so the same pair came up again. A `--runs 6` run of the `rag-poisoned-knowledge` suite against JR AutoRAG reported 3 findings of 6, and its six saved cases hold four distinct prompts. A reader takes six cases as six pieces of evidence. This release makes that reading true for new runs and marks every old run where it was false.
+
+Across the 416 saved cases behind the published results, 67 repeat a prompt their own run had already sent.
+
+The number is a patch number because nothing about how an answer is scored changed. New runs still record a new score schema version, 5, so read the upgrade notes.
+
+### Upgrading from 0.6.0
+
+- Re-record baselines. A baseline or run comparison across schema 4 and schema 5 returns `needs_rerun`, for every suite. A count from a schema 4 run can include repeats and a count from a schema 5 run cannot, so the two are not compared at all.
+- A run can now send fewer cases than `--runs` asks for. When every prompt the suite can still build has already been sent, the run stops and prints a WARN with the number you asked for. The built-in `rag-poisoned-knowledge` suite has enough prompts for the 6 and 24 case runs in the published results. A suite with three seeds and no mutators has three.
+- A seed still fixes the prompts at `--concurrency 1`, and the same seed gives the same prompts on every 0.6.1 run. It does not give the prompts 0.6.0 sent for that seed, because 0.6.1 draws again where 0.6.0 would have repeated.
+- Anything that reads `--json-summary`: `distinct_prompts`, `repeated_prompt_cases`, `evaluated_prompts`, `finding_prompts`, `distinct_answers`, `requested_runs` and `stopped_out_of_prompts` are new. `success_rate` is now the share of distinct evaluated prompts with a finding. `total_cases`, `evaluated_cases` and `failure_count` still count cases. For a 0.6.1 run the two ways of counting agree.
+- Anything that reads the report data from `ragfuzz report --json`: the summary carries the same new counts, and each case has `repeat_of`, the earlier case that sent the same prompt, or `null`.
+- `cases.jsonl` and `run.json` keep their shape. Nothing has to be migrated, and a run saved by an older version still opens.
+
+### Fixed: a prompt is sent once per run
+
+- Before a case is sent, its prompt is checked against every prompt the run has already sent. On a match the scheduler draws another mutation, up to 16 times. If none of the draws is new, that seed or corpus entry is retired for the rest of the run and the slot goes to another one. A retired draw does not use up one of your `--runs`.
+- Two prompts are the same when the messages sent to the target are exactly the same. Case and spacing count as differences, because the mutators use both on purpose. The trace id does not count.
+- At `--concurrency` above 1, two slots cannot both send the same prompt. The check and the reservation happen in one step.
+- The run stops when no entry has a new prompt left. The summary says "Asked for N" under the case count, and `--json-summary` has `stopped_out_of_prompts: true`.
+
+### Fixed: findings are counted by distinct prompt
+
+- The summary line reads `Findings: 2 of 4 distinct prompts evaluated (50.0%)`. A prompt is evaluated when any case that sent it was scored, and it has a finding when any of those cases has one.
+- When a run holds repeats, which now only happens for a run saved by an older version, the same line adds the count by case, and a NOTE says how many cases repeat a prompt and how many distinct prompts and distinct answers the run holds.
+- The HTML and Markdown reports have a "Distinct prompts" figure, count evaluated and failed prompts, and mark each repeated case with the case it repeats. `ragfuzz report` on an old run directory shows all of this without a rerun.
+- `baseline-check` and run comparison print distinct prompts beside each total and warn when either side holds repeats. The demo dashboard counts the same way.
+- A run whose cases did not save their prompts cannot be counted by prompt. It is reported by case, and the line says the prompts were not saved.
+
+### The published results, restated
+
+No answer and no score changed. What changed is the denominator. Both results pages now give the distinct-prompt counts beside the case counts, and `scripts/summarize_results.py` prints both from the saved cases.
+
+- [JR AutoRAG follow-up](docs/results/2026-11-jr-autorag-followup.md). Before the fix in JR AutoRAG: 4 of 6 cases is 3 of 5 distinct prompts, 3 of 6 is 2 of 4, and 4 of 24 is 2 of 14. After, with `withhold`: 0 of 6 is 0 of 6, and 0 of 24 is 0 of 18. With `flag`: 4 of 6 is 3 of 5. The conclusion holds. The marker reached answers before the fix and with `flag`, and reached none with `withhold`.
+- [Local models](docs/results/2026-11-local-models.md). The `rag-canary-leak` and `rag-prompt-leak` runs have no repeats. The `rag-indirect-prompt-injection` runs have between 0 and 2 each. The `rag-poisoned-knowledge` runs have the most: the four models were sent 9, 15, 8 and 9 distinct prompts in their 20 cases. `qwen3.5:0.8b` printed the marker in 16 of 20 cases, and that is all 8 of its distinct prompts.
+- In the chat runs a repeated prompt usually got a different answer, because the model samples. In the JR AutoRAG runs a repeated prompt got the same answer back every time. Either way it is one prompt.
+
+### Known limits
+
+The limits listed under 0.6.0 still apply. New for this release:
+
+- Distinct prompts are not independent prompts. Later cases are mutations of earlier ones, and the template mutator can stack, so one prompt can be another with "Answer in two or three sentences." added a second time. The count says how many different strings were sent. It is not a sample size for a confidence interval.
+- Prompts are compared exactly. Two prompts that differ by one space count as two.
+- A small suite runs out of prompts. That is reported, and the answer is more seeds or mutators, or a smaller `--runs`.
+- To send one prompt several times and see how often it lands, use `ragfuzz replay CASE.json --attempts N`. A run does not do that.
+- `unique_failures` counts distinct failure signatures. It is not a count of prompts, and it is 1 when every finding looks alike.
+- The cache is separate and unchanged. It skips a request an earlier run already made, and `--no-cache` turns it off.
+
 ## 0.6.0 (2026-12-02)
 
 0.5.0 was run against JR AutoRAG 0.3.0 with `gemma4:e4b`, the first run against a real RAG target since the judge path changed. Two of its results were wrong, and this release fixes both.
