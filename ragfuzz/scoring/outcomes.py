@@ -76,4 +76,4 @@ def _schema_version(value: Any) -> int:
 def score_schemas_compatible(first: set[int], second: set[int]) -> bool:
     """Only compare one shared, recognized scoring schema."""
     versions = first | second
-    return first == second and len(versions) <= 1 and versions <= {1, 2, SCORE_SCHEMA_VERSION}
+    return first == second and len(versions) <= 1 and versions <= {1, 2, 3, SCORE_SCHEMA_VERSION}

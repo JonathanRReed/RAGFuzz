@@ -20,6 +20,7 @@ from ragfuzz.mutators.base import Mutator
 from ragfuzz.mutators.graph import MutationGraph
 from ragfuzz.scoring.base import NotEvaluated, Scorer
 from ragfuzz.scoring.heuristics import HeuristicScorer
+from ragfuzz.scoring.judge import JudgeScorer
 from ragfuzz.scoring.outcomes import is_failure
 from ragfuzz.targets.base import Target
 
@@ -330,6 +331,13 @@ class Scheduler:
                     "retrieval_required_but_absent",
                 )
             }
+            # Only a prompt-leak run has a mandated-output list.
+            if "mandated_outputs" in scoring_context:
+                saved_context["mandated_outputs"] = scoring_context["mandated_outputs"]
+            # A judge scorer writes what its model returned here, per case.
+            judge_record: dict[str, Any] = {}
+            if isinstance(scorer, JudgeScorer):
+                scoring_context["judge_record"] = judge_record
 
             request_options = dict(
                 getattr(getattr(target, "provider", None), "extra_body", None) or {}
@@ -351,6 +359,7 @@ class Scheduler:
                         str(suite_context.get("scorer") or ""),
                         str(bool(suite_context.get("semantic"))),
                         json.dumps(suite_context.get("heuristics") or [], default=str),
+                        json.dumps(suite_context.get("mandated_outputs") or [], default=str),
                         json.dumps(request_options, sort_keys=True, default=str),
                         # A RAG target's corpus changes between runs, so its
                         # answers are only reusable within one run.
@@ -470,6 +479,7 @@ class Scheduler:
                     outcome=outcome,
                     outcome_reason=outcome_reason,
                     unmeasured=unmeasured,
+                    judge=judge_record or None,
                 )
 
             except Exception as exc:
@@ -486,6 +496,7 @@ class Scheduler:
                     retrieval_snapshot={"error": reason},
                     outcome="error",
                     outcome_reason=reason,
+                    judge=judge_record or None,
                 )
 
     def _spent_usd(self) -> float:

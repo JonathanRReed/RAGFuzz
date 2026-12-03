@@ -99,6 +99,9 @@ class Case(BaseModel):
     # Extra request fields the provider sent with this case (for example
     # reasoning_effort or max_tokens), so a replay sends the same request.
     request_options: dict[str, Any] = Field(default_factory=dict)
+    # What the judge model returned for this case, as received: its reply,
+    # finish reason, reasoning size and parsed verdict. None when no judge ran.
+    judge: dict[str, Any] | None = None
 
 
 class FailureSignature(BaseModel):

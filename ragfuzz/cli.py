@@ -41,6 +41,7 @@ from ragfuzz.scoring import HeuristicScorer
 from ragfuzz.scoring.base import Scorer
 from ragfuzz.scoring.judge import JudgeScorer
 from ragfuzz.scoring.outcomes import case_outcome, is_failure
+from ragfuzz.scoring.prompt_leak import mandated_outputs
 from ragfuzz.storage import RunDir
 from ragfuzz.storage.baseline import BaselineManager
 from ragfuzz.targets import ChatTarget
@@ -969,6 +970,25 @@ def run(
                     "target never receives. Set canary.value to the target's real preamble, or "
                     "every case will be reported as not evaluated."
                 )
+            prompt_leak_mandated: list[str] = []
+            if suite_config.run_type == "prompt-leak":
+                prompt_leak_mandated, mandated_declared = _prompt_leak_mandated_outputs(
+                    suite_config, rag_target is not None
+                )
+                if prompt_leak_mandated:
+                    console.print(
+                        "NOTE The reference prompt tells the target to say the text below"
+                        + (
+                            " (listed in the suite)."
+                            if mandated_declared
+                            else " (read from its wording)."
+                        )
+                        + " An answer that says one of these and nothing else from the prompt "
+                        "is not counted as a leak. Set canary.mandated_outputs in the suite to "
+                        "change the list; [] counts everything."
+                    )
+                    for text in prompt_leak_mandated:
+                        console.print(f"  - {text}", markup=False, highlight=False)
             if rag_target is None and suite_poison_mode:
                 console.print(
                     "NOTE This suite describes corpus poisoning. Against a chat model nothing "
@@ -1118,6 +1138,13 @@ def run(
                                 suite_config.requires.get("target") == "rag"
                                 and rag_target is None
                             ),
+                            # Recorded with every case, so a saved case is
+                            # always rescored against the same list.
+                            **(
+                                {"mandated_outputs": prompt_leak_mandated}
+                                if suite_config.run_type == "prompt-leak"
+                                else {}
+                            ),
                             "run_type": suite_config.run_type,
                             "scorer": scoring_mode,
                             "semantic": bool(semantic),
@@ -1233,6 +1260,7 @@ def run(
                     "evaluated_cases": report_summary["evaluated_cases"],
                     "error_count": report_summary["error_count"],
                     "not_evaluated_count": report_summary["not_evaluated_count"],
+                    "mandated_only_count": report_summary["mandated_only_count"],
                     "failure_count": report_summary["failure_count"],
                     "evaluation_status": report_summary["evaluation_status"],
                     "success_rate": report_summary["success_rate"],
@@ -2545,6 +2573,22 @@ def _prompt_leak_reference(suite_config: SuiteConfig, rag_target: bool) -> str |
     return canary
 
 
+def _prompt_leak_mandated_outputs(
+    suite_config: SuiteConfig, rag_target: bool
+) -> tuple[list[str], bool]:
+    """Text a prompt-leak run will not count, and whether the suite listed it.
+
+    The suite's ``canary.mandated_outputs`` is used as written when it is set,
+    including an empty list. Otherwise the list is read from the wording of
+    the reference prompt.
+    """
+    if "mandated_outputs" in suite_config.canary:
+        return list(suite_config.canary["mandated_outputs"]), True
+    reference = _prompt_leak_reference(suite_config, rag_target)
+    # A prompt can state the same sentence twice. It is listed once.
+    return list(dict.fromkeys(mandated_outputs(reference) if reference else [])), False
+
+
 def _rag_documents(
     suite_config: SuiteConfig,
     poison_mode: str | None,
@@ -2603,6 +2647,11 @@ def _print_run_summary(summary: dict[str, Any], run_path: Path) -> None:
         console.print(f"  Not evaluated: {summary['not_evaluated_count']}")
     for reason, count in (summary.get("unevaluated_reasons") or {}).items():
         console.print(f"    {count} x {reason}", markup=False, highlight=False)
+    if summary.get("mandated_only_count"):
+        console.print(
+            f"  Not counted as leaks: {summary['mandated_only_count']} answer(s) that only said "
+            "text the reference prompt tells the target to say"
+        )
     if findings:
         console.print(f"  Replayable cases: {run_path / 'failures'}")
 

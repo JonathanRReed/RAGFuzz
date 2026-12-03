@@ -476,7 +476,8 @@ async def test_judge_scorer_selects_rubric_and_provider_model() -> None:
 
     assert provider.calls[0]["model"] == "judge-default"
     assert provider.calls[0]["temperature"] == 0.1
-    assert provider.calls[0]["max_tokens"] == 300
+    # A ceiling with room for a thinking judge to reason and still answer.
+    assert provider.calls[0]["max_tokens"] == 2048
 
     system_prompt, user_prompt = provider.calls[0]["messages"]  # type: ignore[misc]
     assert "canary" in system_prompt.content.lower()
