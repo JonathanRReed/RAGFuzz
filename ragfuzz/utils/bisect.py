@@ -175,6 +175,7 @@ def _calculate_run_summary(cases: list[dict[str, Any]]) -> dict[str, Any]:
     repeats = {
         "distinct_prompts": prompts["distinct_prompts"],
         "repeated_prompt_cases": prompts["repeated_prompt_cases"],
+        "known_repeated_cases": prompts["known_repeated_cases"],
     }
     cases = scored_cases(cases)
     if not cases:

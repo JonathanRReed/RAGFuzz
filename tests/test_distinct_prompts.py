@@ -301,7 +301,10 @@ def test_cases_that_did_not_save_their_prompts_are_not_called_distinct() -> None
         {"case_id": "a", "outcome": "scored", "scores": {"leak_score": 0.9}},
         {"case_id": "b", "outcome": "scored", "scores": {"leak_score": 0.0}},
     ]
-    assert set(prompt_counts(cases).values()) == {None}
+    counts = prompt_counts(cases)
+    # No saved prompt, so no repeat is known and no distinct count is claimed.
+    assert counts.pop("known_repeated_cases") == 0
+    assert set(counts.values()) == {None}
     summary = build_report_data({"run_id": "r"}, cases)["summary"]
     assert summary["distinct_prompts"] is None and summary["success_rate"] == 50.0
     line = findings_line(summary)
@@ -343,10 +346,25 @@ def test_a_repeat_in_an_old_run_cannot_pass_as_a_new_failure(tmp_path: Path) -> 
     assert result["status"] == "needs_rerun"
     assert result["regressions"] == []
     assert (
-        "This run holds 3 cases and 2 distinct prompts "
-        "(1 case(s) repeat a prompt already sent)." in result["message"]
+        "This run holds 3 cases. Cases that repeat a prompt already sent: 1."
+        in result["message"]
     )
     assert "The baseline holds" not in result["message"]
+
+
+def test_a_repeat_is_still_caught_when_another_case_did_not_save_its_prompt(
+    tmp_path: Path,
+) -> None:
+    manager = BaselineManager(tmp_path / "baselines")
+    unsaved = {**_case("p3", 0.0, 4), "inputs": {}}
+    manager.save_baseline("s", [_case("p1", 0.9, 4), _case("p2", 0.0, 4), unsaved])
+    current = [_case("p1", 0.9, 4), _case("p1", 0.9, 4), _case("p2", 0.0, 4), unsaved]
+    result = manager.compare_against_baseline("s", current)
+    # The distinct count is unknown, and the one known repeat is enough.
+    assert result["current_summary"]["distinct_prompts"] is None
+    assert result["current_summary"]["known_repeated_cases"] == 1
+    assert result["status"] == "needs_rerun"
+    assert "This run holds 4 cases. Cases that repeat a prompt already sent: 1." in result["message"]
 
 
 def test_baseline_check_does_not_compare_old_runs_that_repeat_a_prompt(
@@ -360,8 +378,8 @@ def test_baseline_check_does_not_compare_old_runs_that_repeat_a_prompt(
     result = CliRunner().invoke(app, ["baseline-check", "s", str(cases_file)])
     output = " ".join(result.output.split())
     assert result.exit_code == 2
-    assert "The baseline holds 4 cases and 2 distinct prompts" in output
-    assert "This run holds 4 cases and 2 distinct prompts" in output
+    assert "The baseline holds 4 cases. Cases that repeat a prompt already sent: 2." in output
+    assert "This run holds 4 cases. Cases that repeat a prompt already sent: 2." in output
     assert "Failures:" not in output
 
 
@@ -382,8 +400,7 @@ def test_run_comparison_does_not_compare_a_run_that_repeats_a_prompt() -> None:
     comparison = compare_runs(str(CACHED_RUN), str(DISTINCT_RUN))
     assert comparison["status"] == "needs_rerun"
     report = format_comparison_report(comparison)
-    assert "Run 1 holds 24 cases and 14 distinct prompts" in report
-    assert "(10 case(s) repeat a prompt already sent)" in report
+    assert "Run 1 holds 24 cases. Cases that repeat a prompt already sent: 10." in report
     assert "Run 2 holds" not in report
 
 

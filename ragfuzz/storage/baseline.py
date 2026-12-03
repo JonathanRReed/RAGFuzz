@@ -284,6 +284,7 @@ class BaselineManager:
         repeats = {
             "distinct_prompts": prompts["distinct_prompts"],
             "repeated_prompt_cases": prompts["repeated_prompt_cases"],
+            "known_repeated_cases": prompts["known_repeated_cases"],
         }
         # Rates describe scored cases only. Errors and unevaluated cases are
         # counted and kept out of every denominator.

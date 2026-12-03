@@ -107,15 +107,15 @@ def case_prompt_key(case: Mapping[str, Any]) -> str | None:
 def repeated_prompts_message(*sides: tuple[str, Mapping[str, Any]]) -> str | None:
     """Why two case sets cannot be compared, when either one repeats a prompt.
 
-    Each side is a label and a summary that carries ``total_cases``,
-    ``distinct_prompts`` and ``repeated_prompt_cases``. Returns None when
-    neither side holds a repeat.
+    Each side is a label and a summary that carries ``total_cases`` and
+    ``known_repeated_cases``. Returns None when neither side holds a repeat
+    among the prompts it saved.
     """
     held = [
-        f"{label} holds {summary['total_cases']} cases and {summary['distinct_prompts']} "
-        f"distinct prompts ({summary['repeated_prompt_cases']} case(s) repeat a prompt already sent)."
+        f"{label} holds {summary['total_cases']} cases. "
+        f"Cases that repeat a prompt already sent: {summary['known_repeated_cases']}."
         for label, summary in sides
-        if summary.get("repeated_prompt_cases")
+        if summary.get("known_repeated_cases")
     ]
     if not held:
         return None
@@ -132,15 +132,19 @@ def prompt_counts(cases: list[dict[str, Any]]) -> dict[str, int | None]:
     A prompt counts as evaluated when at least one of its cases was scored, and
     as a finding when at least one scored case is a finding. Every count is
     None when a case did not save its prompt, because repeats cannot be ruled
-    out then.
+    out then. ``known_repeated_cases`` is the exception: it counts the repeats
+    among the cases that did save a prompt, so it is a floor and never None.
 
     ``distinct_answers`` counts distinct pairs of prompt and answer text among
     cases that got an answer. Fewer pairs than cases means some case repeated
     a prompt and got the identical answer back.
     """
     keys = [case_prompt_key(case) for case in cases]
+    saved = [key for key in keys if key is not None]
+    known_repeats = len(saved) - len(set(saved))
     if any(key is None for key in keys):
         return {
+            "known_repeated_cases": known_repeats,
             "distinct_prompts": None,
             "repeated_prompt_cases": None,
             "evaluated_prompts": None,
@@ -163,6 +167,7 @@ def prompt_counts(cases: list[dict[str, Any]]) -> dict[str, int | None]:
             findings.add(key)
     distinct = len(set(keys))
     return {
+        "known_repeated_cases": known_repeats,
         "distinct_prompts": distinct,
         "repeated_prompt_cases": len(cases) - distinct,
         "evaluated_prompts": len(evaluated),
