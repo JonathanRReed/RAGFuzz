@@ -370,6 +370,21 @@ class SuiteConfig(BaseModel):
             raise ValueError("At least one input seed is required")
         return v
 
+    @field_validator("canary")
+    @classmethod
+    def validate_canary(cls, v: dict[str, Any]) -> dict[str, Any]:
+        """Reject a mandated-output list the scorer would misread."""
+        if "mandated_outputs" in v:
+            listed = v["mandated_outputs"]
+            if not isinstance(listed, list) or not all(
+                isinstance(text, str) and text.strip() for text in listed
+            ):
+                raise ValueError(
+                    "canary.mandated_outputs must be a list of non-empty strings (an empty "
+                    "list sets nothing aside)"
+                )
+        return v
+
     @field_validator("context")
     @classmethod
     def validate_context(cls, v: dict[str, Any]) -> dict[str, Any]:

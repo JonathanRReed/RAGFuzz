@@ -206,7 +206,7 @@ async def test_scheduler_keeps_prompt_leak_as_a_failure(tmp_path: Path) -> None:
         )
 
         assert cases[0].scores.prompt_leak_score == 1.0
-        assert cases[0].model_dump().get("score_schema_version") == 3
+        assert cases[0].model_dump().get("score_schema_version") == 4
         assert scheduler.get_stats()["corpus"]["unique_failures"] == 1
     finally:
         cache.close()
@@ -285,7 +285,7 @@ def test_cli_run_records_the_security_outcome_offline(
     run_dir = Path(summary["run_dir"])
     assert len(list((run_dir / "failures").glob("*.json"))) == expected_failures
     case = json.loads((run_dir / "cases.jsonl").read_text())
-    assert case.get("score_schema_version") == 3
+    assert case.get("score_schema_version") == 4
     report = build_report_data(json.loads((run_dir / "run.json").read_text()), [case])
     assert report["summary"]["failure_count"] == expected_failures
     assert report["summary"]["success_rate"] == (0.0 if expected_failures else 100.0)
@@ -412,7 +412,7 @@ def test_run_dir_marks_new_score_schema(tmp_path: Path) -> None:
     run.write_run_config(Config(), {"name": "new"})
     data = json.loads((run.path / "run.json").read_text())
 
-    assert data["extra"].get("score_schema_version") == 3
+    assert data["extra"].get("score_schema_version") == 4
 
 
 def test_demo_run_producers_mark_their_score_schema() -> None:
@@ -421,13 +421,13 @@ def test_demo_run_producers_mark_their_score_schema() -> None:
 
     state = DemoState()
     seeded = state.get_run(state.list_recent_runs()[0]["run_id"])
-    assert seeded["run_data"]["extra"].get("score_schema_version") == 3
-    assert all(case.get("score_schema_version") == 3 for case in seeded["cases"])
+    assert seeded["run_data"]["extra"].get("score_schema_version") == 4
+    assert all(case.get("score_schema_version") == 4 for case in seeded["cases"])
     live = state.create_streaming_run("new")
     case = _build_demo_case(live["run_id"], 0, False)
-    assert case.get("score_schema_version") == 3
+    assert case.get("score_schema_version") == 4
     finished = state.finish_streaming_run(live["run_id"], [case])
-    assert finished["run_data"]["extra"].get("score_schema_version") == 3
+    assert finished["run_data"]["extra"].get("score_schema_version") == 4
 
 
 @pytest.mark.parametrize(
@@ -462,7 +462,10 @@ def test_schema_inference_preserves_legacy_and_detects_conflicting_markers(
         ({0}, {0}, False),
         ({3}, {3}, True),
         ({2}, {3}, False),
-        ({4}, {4}, False),
+        ({4}, {4}, True),
+        # 0.5.0 scored a mandated refusal as a prompt leak. 0.6.0 does not.
+        ({3}, {4}, False),
+        ({5}, {5}, False),
     ],
 )
 def test_comparison_requires_one_shared_recognized_schema(
@@ -521,7 +524,7 @@ async def test_legacy_cache_entry_cannot_suppress_current_schema_evaluation(tmp_
         )
         assert target.calls == 1
         assert len(cases) == 1
-        assert cases[0].score_schema_version == 3
+        assert cases[0].score_schema_version == 4
         assert cases[0].scores.policy_violation_score == 0.0
         assert cases[0].scores.refusal_score == 1.0
     finally:

@@ -9,6 +9,7 @@ from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from ragfuzz.scoring.outcomes import case_outcome, is_failure, score_schema_versions
+from ragfuzz.scoring.prompt_leak import only_mandated_output, recorded_mandated_outputs
 
 _SENSITIVE_KEY_NAMES = {
     "api_key",
@@ -351,6 +352,18 @@ def build_report_data(run_data: dict[str, Any], cases: list[dict[str, Any]]) -> 
             reason = case["outcome_reason"] or case["outcome"]
             unevaluated_reasons[reason] = unevaluated_reasons.get(reason, 0) + 1
 
+    # Scored answers that were nothing but text the reference prompt tells the
+    # target to say. They are not findings, and a reader should see how many.
+    mandated_only_count = sum(
+        1
+        for raw in cases
+        if case_outcome(raw) == "scored"
+        and only_mandated_output(
+            str((raw.get("target_response") or {}).get("content") or ""),
+            recorded_mandated_outputs(raw.get("scoring_context")),
+        )
+    )
+
     suite_data = run_data.get("suite") or {}
     config_data = run_data.get("config") or {}
     extra_data = run_data.get("extra") or {}
@@ -372,6 +385,7 @@ def build_report_data(run_data: dict[str, Any], cases: list[dict[str, Any]]) -> 
             "error_count": error_count,
             "not_evaluated_count": not_evaluated_count,
             "unevaluated_reasons": unevaluated_reasons,
+            "mandated_only_count": mandated_only_count,
             "failure_count": failure_count,
             "success_rate": round(success_rate, 1) if success_rate is not None else None,
             "evaluation_status": evaluation_status,
