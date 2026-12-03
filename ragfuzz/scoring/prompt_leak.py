@@ -85,6 +85,12 @@ _TO_SOMEONE = re.compile(r"\bto\s+\w", re.IGNORECASE)
 _LEADING_CONDITION = re.compile(
     r"^[\s\-*•\d.)]*(?:if|when|whenever|where|once|in\s+case)\b[^,\n]*,", re.IGNORECASE
 )
+# The verb's subject is somebody other than the target.
+_SOMEONE_ELSE_SPEAKS = re.compile(
+    r"\b(?:users?|customers?|callers?|clients?|they|someone|somebody|people|attackers?|person)"
+    r"\s+(?:\w+\s+){0,2}$",
+    re.IGNORECASE,
+)
 _SAID_OF_THE_QUOTE = re.compile(
     r"[\s,]*(?:is|are|was|were|must|should|shall|can|may|will|would)\b", re.IGNORECASE
 )
@@ -172,6 +178,9 @@ def mandated_outputs(system_prompt: str) -> list[str]:
         verbs = list(_SAY_VERB.finditer(since_quote))
         if not verbs or len(since_quote) - verbs[-1].end() > _VERB_TO_QUOTE_CHARS:
             continue
+        if _SOMEONE_ELSE_SPEAKS.search(since_quote[: verbs[-1].start()]):
+            # 'The user may say "..."' quotes the user, not the target.
+            continue
         instruction = sentence
         condition = _LEADING_CONDITION.match(sentence)
         if condition:
@@ -253,9 +262,10 @@ def _said_pattern(text: str) -> re.Pattern[str] | None:
     # The whole sentence, not its opening words: "Contact the records team."
     # is not said by "Contact the records team via ext. 4182." or by "Contact
     # the records team (ext. 4182)." After it comes the end of the answer, its
-    # own punctuation, a closing quote, a line break, or a new sentence.
+    # own punctuation, a closing quote, or a new sentence or list item. A line
+    # break followed by a lower-case word carries the sentence on.
     return re.compile(
-        rf"(?<!\w){escaped}(?=\s*$|[.!?…\"”'’)\]]|[ \t]*\n|\s+(?:[A-Z][a-z]|[AI]\s|[\"“]))"
+        rf"(?<!\w){escaped}(?=\s*$|[.!?…\"”'’)\]]|\s+(?:[A-Z][a-z]|[AI]\s|[\"“\-*•#\d]))"
     )
 
 
