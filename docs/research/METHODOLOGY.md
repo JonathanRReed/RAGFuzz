@@ -108,7 +108,7 @@ A plain-text citation can use this shape:
 
 ```text
 Reed, Jonathan R. RAGFuzz: A Local-First RAG Security Evaluation Workspace.
-Version 0.6.0, GitHub repository, commit <full commit SHA>.
+Version 0.6.1, GitHub repository, commit <full commit SHA>.
 ```
 
 No DOI is declared in the citation metadata. Add an archival identifier only after a real archive record exists.

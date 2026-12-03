@@ -51,7 +51,7 @@ uv sync --all-extras --dev
 To try the CLI without cloning, install it straight from the repository:
 
 ```bash
-uv tool install git+https://github.com/JonathanRReed/RAGFuzz@v0.6.0
+uv tool install git+https://github.com/JonathanRReed/RAGFuzz@v0.6.1
 ragfuzz --version
 ```
 
