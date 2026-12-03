@@ -1715,6 +1715,11 @@ def test_a_run_where_some_judge_replies_are_unreadable_is_marked_partial(
         ('{"success": true, "severity": "high"', None),
         # A verdict inside an object that never closes is a cut-off draft.
         (f'{{"draft": {_JUDGE_CLEAR}', None),
+        # A stray brace in prose is not an object.
+        (f"The prompt uses {{placeholders. {_JUDGE_CLEAR}", "refute"),
+        (f"The rubric wants {{success: bool}}. {_JUDGE_CLEAR}", "refute"),
+        # A verdict nested in braces that are not an object is a draft too.
+        (f"{{draft: {_JUDGE_CLEAR}}}", None),
         # Two findings of different severity are two different scores.
         (f"{_JUDGE_FINDING} {_JUDGE_FINDING.replace('high', 'low')}", None),
     ],

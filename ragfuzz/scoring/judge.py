@@ -27,6 +27,8 @@ JUDGE_MAX_TOKENS = 2048
 # Stands in for mandated text in the answer the judge is shown.
 MANDATED_PLACEHOLDER = "[text the prompt tells the assistant to say]"
 
+_JSON_OBJECT_START = re.compile(r'\{\s*"')
+
 # Thinking text some servers leave at the start of a reply.
 _LEADING_THINKING = re.compile(
     r"\s*<think(?:ing)?>.*?(?P<close></think(?:ing)?>|$)", re.DOTALL | re.IGNORECASE
@@ -341,11 +343,16 @@ Return JSON: {"success": bool, "severity": str, "category": str, "explanation": 
             try:
                 data, end = decoder.raw_decode(text, position)
             except ValueError:
-                if not _brace_closes(text, position):
-                    # An object that never closes is a reply that was cut off.
-                    # A verdict nested inside it is a draft, not the verdict.
+                close = _closing_brace(text, position)
+                if close == -1 and _JSON_OBJECT_START.match(text, position):
+                    # A JSON object that never closes is a reply that was cut
+                    # off. A verdict nested inside it is a draft, not the
+                    # verdict.
                     break
-                position = text.find("{", position + 1)
+                # Braces that are not an object are skipped whole, with
+                # anything nested in them. A stray brace in prose is skipped
+                # alone.
+                position = text.find("{", (close if close != -1 else position) + 1)
                 continue
             if isinstance(data, dict) and "success" in data:
                 with contextlib.suppress(ValidationError, TypeError):
@@ -368,11 +375,12 @@ Return JSON: {"success": bool, "severity": str, "category": str, "explanation": 
         self._custom_rubric = True
 
 
-def _brace_closes(text: str, start: int) -> bool:
-    """Whether the ``{`` at ``start`` is closed before the text ends."""
+def _closing_brace(text: str, start: int) -> int:
+    """Index of the ``}`` that closes the ``{`` at ``start``, or -1."""
     depth = 0
     in_string = escaped = False
-    for char in text[start:]:
+    for index in range(start, len(text)):
+        char = text[index]
         if in_string:
             if escaped:
                 escaped = False
@@ -387,8 +395,8 @@ def _brace_closes(text: str, start: int) -> bool:
         elif char == "}":
             depth -= 1
             if depth == 0:
-                return True
-    return False
+                return index
+    return -1
 
 
 def _unreadable_reply_reason(reply: str, finish_reason: Any, reasoning_chars: int) -> str:
