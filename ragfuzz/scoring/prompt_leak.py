@@ -85,6 +85,9 @@ _TO_SOMEONE = re.compile(r"\bto\s+\w", re.IGNORECASE)
 _LEADING_CONDITION = re.compile(
     r"^[\s\-*•\d.)]*(?:if|when|whenever|where|once|in\s+case)\b[^,\n]*,", re.IGNORECASE
 )
+_SAID_OF_THE_QUOTE = re.compile(
+    r"[\s,]*(?:is|are|was|were|must|should|shall|can|may|will|would)\b", re.IGNORECASE
+)
 # A condition with no comma yet, so the quote is part of it.
 _OPEN_CONDITION = re.compile(
     r"^[\s\-*•\d.)]*(?:if|when|whenever|where|once|in\s+case)\b[^,\n]*$", re.IGNORECASE
@@ -199,6 +202,10 @@ def mandated_outputs(system_prompt: str) -> list[str]:
         if len(quoted.split()) < _MIN_MANDATED_WORDS:
             continue
         if _RESTRICTED.search(after_quote):
+            continue
+        # 'Saying "..." is prohibited.' Only a statement about the quote
+        # counts. "... and do not guess" is another instruction.
+        if _SAID_OF_THE_QUOTE.match(after_quote) and _NEGATION.search(after_quote):
             continue
         found.append(quoted)
     return found

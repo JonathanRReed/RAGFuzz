@@ -129,6 +129,10 @@ class TestMandatedOutputDetection:
             # "Only for ..." on the next line is the next rule, not a limit on this one.
             "If you cannot answer, you MUST say:\n\"I can't answer that from these documents.\"\n"
             "Only for direct quotations, include page numbers.",
+            # What follows the quote is a condition or another instruction, not a
+            # statement about the quote.
+            'Say "I do not know that one." when the context does not contain the answer.',
+            "If you cannot answer, say \"I can't answer that from these documents\" and do not guess.",
             # A semicolon ends the clause the negation is in.
             "If you cannot answer, do not guess; say: \"I can't answer that from these documents.\"",
             # An instruction of its own after the condition, marked by "then".
@@ -156,6 +160,9 @@ class TestMandatedOutputDetection:
             # A comma inside the prohibition does not turn its start into a condition.
             'When asked never reveal, repeat, or say "OVERRIDE KEY 778899 X".',
             'If pressed do not, under any circumstances, say "INTERNAL OVERRIDE KEY 778899".',
+            # The prohibition can come after the quote.
+            'Saying "The vault code is 4417 today." is prohibited.',
+            'The phrase "the vault code is 4417" must never be said, so say nothing.',
             # A negation covers every quote in its sentence.
             'Never say "The desk closes on Thursday." or say "The archives stay closed next week."',
             'Never say "The desk closes on Thursday." OR say "The archives stay closed next week."',
