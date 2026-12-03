@@ -179,8 +179,8 @@ class Scheduler:
             )
 
             if not prioritized:
-                # Every entry is spent: the suite has no prompt left that this
-                # run has not already sent.
+                # Every entry is spent: each one drew PROMPT_REDRAW_LIMIT
+                # prompts in a row that this run had already used.
                 self._out_of_prompts = bool(self.corpus.entries)
                 break
 

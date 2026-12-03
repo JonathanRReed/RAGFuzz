@@ -9,6 +9,7 @@ from typing import Any
 from ragfuzz.scoring.outcomes import (
     is_failure,
     prompt_counts,
+    repeated_prompts_message,
     score_schema_versions,
     score_schemas_compatible,
     scored_cases,
@@ -59,6 +60,13 @@ def compare_runs(run1_path: str, run2_path: str) -> dict[str, Any]:
     ):
         comparison["status"] = "needs_rerun"
         comparison["message"] = "One run has no evaluated cases (only errors or unevaluated cases); rerun it before comparing."
+        return comparison
+    repeats = repeated_prompts_message(
+        ("Run 1", comparison["run1"]["summary"]), ("Run 2", comparison["run2"]["summary"])
+    )
+    if repeats:
+        comparison["status"] = "needs_rerun"
+        comparison["message"] = repeats
         return comparison
     comparison["status"] = "compared"
     # Only scored cases can be compared for new or resolved findings.
@@ -205,13 +213,7 @@ def _total_cases_line(summary: dict[str, Any]) -> str:
     distinct = summary.get("distinct_prompts")
     if distinct is None:
         return f"  Total cases: {summary['total_cases']} (prompts not saved)"
-    line = f"  Total cases: {summary['total_cases']} ({distinct} distinct prompts)"
-    if summary.get("repeated_prompt_cases"):
-        line += (
-            f"\n  WARN {summary['repeated_prompt_cases']} case(s) repeat a prompt already sent. "
-            "The counts below are by case and count each repeat."
-        )
-    return line
+    return f"  Total cases: {summary['total_cases']} ({distinct} distinct prompts)"
 
 
 def _find_new_failures(

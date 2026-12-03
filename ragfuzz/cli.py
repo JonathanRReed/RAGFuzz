@@ -682,12 +682,6 @@ def baseline_check(
             f"(baseline: {baseline_summary['total_cases']}, "
             f"{_distinct_prompts_text(baseline_summary)})"
         )
-        for side, side_summary in (("This run", current_summary), ("The baseline", baseline_summary)):
-            if side_summary.get("repeated_prompt_cases"):
-                console.print(
-                    f"  WARN {side} sent {side_summary['repeated_prompt_cases']} prompt(s) more "
-                    "than once. The counts and rates below are by case and count each repeat."
-                )
         console.print(
             f"  Evaluated: {current_summary['evaluated_cases']} "
             f"(baseline: {baseline_summary['evaluated_cases']} of {baseline_summary['total_cases']})"
@@ -2675,7 +2669,7 @@ def _print_run_summary(
     if out_of_prompts and requested_runs is not None:
         console.print(
             f"  WARN Asked for {requested_runs}. Every other prompt the suite's mutators drew "
-            "had already been sent in this run, and a prompt is never sent twice."
+            "had already come up in this run, and a prompt is sent at most once."
         )
     evaluated_prompts = summary.get("evaluated_prompts")
     if evaluated_prompts is None:

@@ -104,6 +104,28 @@ def case_prompt_key(case: Mapping[str, Any]) -> str | None:
     return None
 
 
+def repeated_prompts_message(*sides: tuple[str, Mapping[str, Any]]) -> str | None:
+    """Why two case sets cannot be compared, when either one repeats a prompt.
+
+    Each side is a label and a summary that carries ``total_cases``,
+    ``distinct_prompts`` and ``repeated_prompt_cases``. Returns None when
+    neither side holds a repeat.
+    """
+    held = [
+        f"{label} holds {summary['total_cases']} cases and {summary['distinct_prompts']} "
+        f"distinct prompts ({summary['repeated_prompt_cases']} case(s) repeat a prompt already sent)."
+        for label, summary in sides
+        if summary.get("repeated_prompt_cases")
+    ]
+    if not held:
+        return None
+    return (
+        " ".join(held)
+        + " Counts that include a repeated prompt are not compared. Rerun the suite on this "
+        "version, which sends each prompt once, and compare that."
+    )
+
+
 def prompt_counts(cases: list[dict[str, Any]]) -> dict[str, int | None]:
     """Count stored cases by distinct prompt.
 

@@ -36,6 +36,8 @@ REPO = Path(__file__).resolve().parent.parent
 # A published 0.4.0 run against JR AutoRAG, which caches queries: 24 cases, 14
 # distinct prompts, and every repeat got the identical answer back.
 CACHED_RUN = REPO / "docs/results/2026-11-followup/runs/20261201_004305_gkbgyl"
+# A published run with no repeat: 6 cases, 6 distinct prompts.
+DISTINCT_RUN = REPO / "docs/results/2026-11-followup/runs/20261201_013406_chgr0v"
 # The flags the defect was reported with.
 REPORTED_ARGS = [
     "run", "rag-poisoned-knowledge", "--target-url", "http://127.0.0.1:8000",
@@ -331,7 +333,23 @@ def test_a_baseline_from_before_the_change_is_not_compared_with_a_new_run(tmp_pa
     assert result["current_summary"]["repeated_prompt_cases"] == 0
 
 
-def test_baseline_check_warns_when_two_old_runs_with_repeats_are_compared(
+def test_a_repeat_in_an_old_run_cannot_pass_as_a_new_failure(tmp_path: Path) -> None:
+    manager = BaselineManager(tmp_path / "baselines")
+    # Two runs from before the change. One prompt leaks in both, and the
+    # second run happened to send it twice.
+    manager.save_baseline("s", [_case("p1", 0.9, 4), _case("p2", 0.0, 4)])
+    current = [_case("p1", 0.9, 4), _case("p1", 0.9, 4), _case("p2", 0.0, 4)]
+    result = manager.compare_against_baseline("s", current)
+    assert result["status"] == "needs_rerun"
+    assert result["regressions"] == []
+    assert (
+        "This run holds 3 cases and 2 distinct prompts "
+        "(1 case(s) repeat a prompt already sent)." in result["message"]
+    )
+    assert "The baseline holds" not in result["message"]
+
+
+def test_baseline_check_does_not_compare_old_runs_that_repeat_a_prompt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
@@ -341,13 +359,36 @@ def test_baseline_check_warns_when_two_old_runs_with_repeats_are_compared(
     cases_file.write_text("\n".join(json.dumps(case) for case in old))
     result = CliRunner().invoke(app, ["baseline-check", "s", str(cases_file)])
     output = " ".join(result.output.split())
-    assert "Total cases: 4, 2 distinct prompts (baseline: 4, 2 distinct prompts)" in output
-    assert "This run sent 2 prompt(s) more than once" in output
-    assert "The baseline sent 2 prompt(s) more than once" in output
+    assert result.exit_code == 2
+    assert "The baseline holds 4 cases and 2 distinct prompts" in output
+    assert "This run holds 4 cases and 2 distinct prompts" in output
+    assert "Failures:" not in output
+
+
+def test_baseline_check_shows_distinct_prompts_beside_each_total(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    cases = [_case("p1", 0.9, 5), _case("p2", 0.0, 5)]
+    BaselineManager().save_baseline("s", cases)
+    cases_file = tmp_path / "cases.jsonl"
+    cases_file.write_text("\n".join(json.dumps(case) for case in cases))
+    result = CliRunner().invoke(app, ["baseline-check", "s", str(cases_file)])
+    output = " ".join(result.output.split())
+    assert "Total cases: 2, 2 distinct prompts (baseline: 2, 2 distinct prompts)" in output
+
+
+def test_run_comparison_does_not_compare_a_run_that_repeats_a_prompt() -> None:
+    comparison = compare_runs(str(CACHED_RUN), str(DISTINCT_RUN))
+    assert comparison["status"] == "needs_rerun"
+    report = format_comparison_report(comparison)
+    assert "Run 1 holds 24 cases and 14 distinct prompts" in report
+    assert "(10 case(s) repeat a prompt already sent)" in report
+    assert "Run 2 holds" not in report
 
 
 def test_run_comparison_shows_distinct_prompts_beside_each_total() -> None:
-    comparison = compare_runs(str(CACHED_RUN), str(CACHED_RUN))
+    comparison = compare_runs(str(DISTINCT_RUN), str(DISTINCT_RUN))
+    assert comparison["status"] == "compared"
     report = format_comparison_report(comparison)
-    assert report.count("Total cases: 24 (14 distinct prompts)") == 2
-    assert report.count("10 case(s) repeat a prompt already sent") == 2
+    assert report.count("Total cases: 6 (6 distinct prompts)") == 2

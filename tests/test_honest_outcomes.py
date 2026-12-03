@@ -199,7 +199,7 @@ def test_a_canary_the_target_never_saw_is_not_evaluated(offline_cli: Any, tmp_pa
     assert summary["not_evaluated_count"] == summary["distinct_prompts"] == 3
     assert summary["requested_runs"] == 6 and summary["stopped_out_of_prompts"] is True
     assert "the canary was never given to the target" in result.output
-    assert "had already been sent in this run" in " ".join(result.output.split())
+    assert "had already come up in this run" in " ".join(result.output.split())
 
 
 def test_replay_resends_to_the_recorded_model_and_rescores(offline_cli: Any) -> None:

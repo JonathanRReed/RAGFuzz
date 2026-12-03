@@ -12,6 +12,7 @@ from ragfuzz.scoring.outcomes import (
     failure_score,
     is_failure,
     prompt_counts,
+    repeated_prompts_message,
     score_schema_versions,
     score_schemas_compatible,
     scored_cases,
@@ -177,6 +178,20 @@ class BaselineManager:
             return {
                 "status": "needs_rerun",
                 "message": "One side has no evaluated cases (only errors or unevaluated cases); rerun the suite before comparing.",
+                "baseline_summary": baseline_summary,
+                "current_summary": current_summary,
+                "regressions": [],
+            }
+
+        # A side that sent a prompt more than once counts that prompt more than
+        # once. Comparing it can create a regression or hide one.
+        repeats = repeated_prompts_message(
+            ("The baseline", baseline_summary), ("This run", current_summary)
+        )
+        if repeats:
+            return {
+                "status": "needs_rerun",
+                "message": repeats,
                 "baseline_summary": baseline_summary,
                 "current_summary": current_summary,
                 "regressions": [],

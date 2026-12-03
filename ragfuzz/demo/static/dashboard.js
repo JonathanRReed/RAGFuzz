@@ -401,7 +401,9 @@
             const demoNote = data.run.synthetic ? ` ${data.run.data_source_note}` : "";
             appendEventCard(
                 "Report ready",
-                `${data.run.run_id}: findings in ${data.run.summary.finding_prompts ?? data.run.summary.failure_count} of ${data.run.summary.distinct_prompts ?? data.run.summary.total_cases} distinct prompts${data.run.synthetic ? " (demo data)" : ""}.`,
+                data.run.summary.distinct_prompts == null
+                    ? `${data.run.run_id}: ${data.run.summary.failure_count} findings across ${data.run.summary.total_cases} cases${data.run.synthetic ? " (demo data)" : ""}.`
+                    : `${data.run.run_id}: findings in ${data.run.summary.finding_prompts} of ${data.run.summary.distinct_prompts} distinct prompts${data.run.synthetic ? " (demo data)" : ""}.`,
                 "pass",
                 `Open the JSON, HTML, or Markdown report from Recent runs.${demoNote}`,
             );

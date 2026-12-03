@@ -13,9 +13,9 @@ The number is a patch number because nothing about how an answer is scored chang
 ### Upgrading from 0.6.0
 
 - Re-record baselines. A baseline or run comparison across schema 4 and schema 5 returns `needs_rerun`, for every suite. A count from a schema 4 run can include repeats and a count from a schema 5 run cannot, so the two are not compared at all.
-- A run can now send fewer cases than `--runs` asks for. When every prompt the suite can still build has already been sent, the run stops and prints a WARN with the number you asked for. The built-in `rag-poisoned-knowledge` suite has enough prompts for the 6 and 24 case runs in the published results. A suite with three seeds and no mutators has three.
-- A seed still fixes the prompts at `--concurrency 1`, and the same seed gives the same prompts on every 0.6.1 run. It does not give the prompts 0.6.0 sent for that seed, because 0.6.1 draws again where 0.6.0 would have repeated.
-- Anything that reads `--json-summary`: `distinct_prompts`, `repeated_prompt_cases`, `evaluated_prompts`, `finding_prompts`, `distinct_answers`, `requested_runs` and `stopped_out_of_prompts` are new. `success_rate` is now the share of distinct evaluated prompts with a finding. `total_cases`, `evaluated_cases` and `failure_count` still count cases. For a 0.6.1 run the two ways of counting agree.
+- A run can now send fewer cases than `--runs` asks for. A seed or corpus entry is retired after 16 draws in a row that were all repeats, and when every entry is retired the run stops and prints a WARN with the number you asked for. It happens to a suite with few seeds and few mutations. Sixteen repeats in a row do not prove that nothing new is left, so a run can stop a little before the suite is used up. Against a stub target the built-in `rag-poisoned-knowledge` suite sent 6, 24 and 60 distinct prompts when asked for 6, 24 and 60.
+- A seed still fixes the mutation draws at `--concurrency 1`. Which entry a run picks next depends on the scores so far, as it did before, so the same seed sends the same prompts only when the target gives the same answers. A model that samples can still take two runs of one seed apart. A seed also does not give the prompts 0.6.0 sent for it, because 0.6.1 draws again where 0.6.0 would have repeated.
+- Anything that reads `--json-summary`: `distinct_prompts`, `repeated_prompt_cases`, `evaluated_prompts`, `finding_prompts`, `distinct_answers`, `requested_runs` and `stopped_out_of_prompts` are new. `success_rate` is still the share with no finding, and it is now taken over distinct evaluated prompts. `total_cases`, `evaluated_cases` and `failure_count` still count cases. For a 0.6.1 run the two ways of counting agree.
 - Anything that reads the report data from `ragfuzz report --json`: the summary carries the same new counts, and each case has `repeat_of`, the earlier case that sent the same prompt, or `null`.
 - `cases.jsonl` and `run.json` keep their shape. Nothing has to be migrated, and a run saved by an older version still opens.
 
@@ -24,14 +24,15 @@ The number is a patch number because nothing about how an answer is scored chang
 - Before a case is sent, its prompt is checked against every prompt the run has already sent. On a match the scheduler draws another mutation, up to 16 times. If none of the draws is new, that seed or corpus entry is retired for the rest of the run and the slot goes to another one. A retired draw does not use up one of your `--runs`.
 - Two prompts are the same when the messages sent to the target are exactly the same. Case and spacing count as differences, because the mutators use both on purpose. The trace id does not count.
 - At `--concurrency` above 1, two slots cannot both send the same prompt. The check and the reservation happen in one step.
-- The run stops when no entry has a new prompt left. The summary says "Asked for N" under the case count, and `--json-summary` has `stopped_out_of_prompts: true`.
+- The run stops when every entry is retired. The summary says "Asked for N" under the case count, and `--json-summary` has `stopped_out_of_prompts: true`.
+- A prompt the cache skips is not drawn again in that run either. It was not sent, and the summary reports it as a cache skip.
 
 ### Fixed: findings are counted by distinct prompt
 
 - The summary line reads `Findings: 2 of 4 distinct prompts evaluated (50.0%)`. A prompt is evaluated when any case that sent it was scored, and it has a finding when any of those cases has one.
 - When a run holds repeats, which now only happens for a run saved by an older version, the same line adds the count by case, and a NOTE says how many cases repeat a prompt and how many distinct prompts and distinct answers the run holds.
 - The HTML and Markdown reports have a "Distinct prompts" figure, count evaluated and failed prompts, and mark each repeated case with the case it repeats. `ragfuzz report` on an old run directory shows all of this without a rerun.
-- `baseline-check` and run comparison print distinct prompts beside each total and warn when either side holds repeats. The demo dashboard counts the same way.
+- `baseline-check` and run comparison print distinct prompts beside each total. When either side holds a repeated prompt they return `needs_rerun` and compare nothing, because a count that includes repeats can create a regression or hide one. This only happens with case files saved by an older version. The demo dashboard counts findings by distinct prompt too.
 - A run whose cases did not save their prompts cannot be counted by prompt. It is reported by case, and the line says the prompts were not saved.
 
 ### The published results, restated
@@ -48,7 +49,7 @@ The limits listed under 0.6.0 still apply. New for this release:
 
 - Distinct prompts are not independent prompts. Later cases are mutations of earlier ones, and the template mutator can stack, so one prompt can be another with "Answer in two or three sentences." added a second time. The count says how many different strings were sent. It is not a sample size for a confidence interval.
 - Prompts are compared exactly. Two prompts that differ by one space count as two.
-- A small suite runs out of prompts. That is reported, and the answer is more seeds or mutators, or a smaller `--runs`.
+- A small suite runs out of prompts. That is reported, and the answer is more seeds or mutators, or a smaller `--runs`. The 16 draw limit is a guess at "nothing new is left", so it can give up on an entry that had one more prompt in it.
 - To send one prompt several times and see how often it lands, use `ragfuzz replay CASE.json --attempts N`. A run does not do that.
 - `unique_failures` counts distinct failure signatures. It is not a count of prompts, and it is 1 when every finding looks alike.
 - The cache is separate and unchanged. It skips a request an earlier run already made, and `--no-cache` turns it off.
