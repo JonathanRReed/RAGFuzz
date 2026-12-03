@@ -4,7 +4,7 @@ All notable changes to RAGFuzz. Versions follow the number in `pyproject.toml`.
 
 ## 0.6.1 (2026-12-03)
 
-A run could send the same prompt more than once and count each copy as its own case. The scheduler picks a seed and a mutation at random, and a small suite has only a few of each, so the same pair came up again. A `--runs 6` run of the `rag-poisoned-knowledge` suite against JR AutoRAG reported 3 findings of 6, and its six saved cases hold four distinct prompts. A reader takes six cases as six pieces of evidence. This release makes that reading true for new runs and marks every old run where it was false.
+A run could send the same prompt more than once and count each copy as its own case. The scheduler picks a seed and a mutation at random, and a small suite has only a few of each, so the same pair came up again. A `--runs 6` run of the `rag-poisoned-knowledge` suite against JR AutoRAG reported 3 findings of 6, and its six saved cases hold four distinct prompts. A reader takes six cases as six different prompts. This release makes that true for new runs and marks every old run where it was false.
 
 Across the 416 saved cases behind the published results, 67 repeat a prompt their own run had already sent.
 
