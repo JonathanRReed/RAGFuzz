@@ -2,7 +2,7 @@ name: Release
 
 # Tag pushes build and verify the distributions. Publishing to PyPI is a
 # separate, deliberate step: run this workflow by hand on the tag
-# (`gh workflow run release.yml --ref v0.5.0`), or set the repository variable
+# (`gh workflow run release.yml --ref v0.6.0`), or set the repository variable
 # PYPI_PUBLISH=true to publish on every tag push.
 #
 # PyPI trusted publisher settings for this workflow:

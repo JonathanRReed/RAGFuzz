@@ -2,7 +2,7 @@
 
 All notable changes to RAGFuzz. Versions follow the number in `pyproject.toml`.
 
-## 0.6.0 (unreleased)
+## 0.6.0 (2026-12-02)
 
 0.5.0 was run against JR AutoRAG 0.3.0 with `gemma4:e4b`, the first run against a real RAG target since the judge path changed. Two of its results were wrong, and this release fixes both.
 

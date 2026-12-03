@@ -7,7 +7,7 @@ authors:
     given-names: "Jonathan R."
 repository-code: "https://github.com/JonathanRReed/RAGFuzz"
 url: "https://jonathanrreed.com/projects/ragfuzz/"
-version: 0.5.0
+version: 0.6.0
 license: FSL-1.1-MIT
 abstract: >-
   RAGFuzz is a local-first workspace for testing chat and retrieval-augmented
