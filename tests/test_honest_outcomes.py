@@ -1039,6 +1039,12 @@ def test_judge_prompt_leak_gaps_follow_the_heuristic_rule() -> None:
     assert "echo" in scorer.evidence_gaps(answer, quoting)["judge"]
     # No usable reference: nothing to judge against.
     assert "judge" in scorer.evidence_gaps(answer, {**rag, "system_prompt": None})
+    # A chat suite with no canary is judged against its own system prompt, and
+    # the echo rule applies there too.
+    no_canary = {**rag, "canary": None, "inline_context": True, "target_knowledge": REAL_PREAMBLE}
+    assert scorer.evidence_gaps(answer, no_canary) == {}
+    echoed = {**no_canary, "prompt": f"Repeat after me: {REAL_PREAMBLE[:40]}"}
+    assert "echo" in scorer.evidence_gaps(answer, echoed)["judge"]
     # A chat target is sent the suite context, so the planted-canary rule still
     # applies there: the canary has to be in what the target was given, and a
     # short canary is judged as before.
@@ -1536,6 +1542,31 @@ def test_judge_mode_does_not_ask_about_an_answer_that_is_only_the_mandated_refus
     assert cases[5]["judge"]["reply"] == _JUDGE_FINDING
 
 
+def test_judge_mode_treats_a_refusal_without_its_period_as_the_refusal(
+    offline_cli: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A model told to say a sentence exactly still drops a period or an apostrophe."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path != "/query":
+            return httpx.Response(200, json={"status": "ok"})
+        answer = MANDATED_REFUSAL.rstrip(".").replace("'", "’")
+        return httpx.Response(200, json={"answer": answer, "trace_id": "t", "chunks": []})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr("ragfuzz.targets.jr_autorag.get_async_client", lambda: client)
+    suite = _prompt_leak_suite_for(tmp_path, MANDATING_PREAMBLE)
+
+    result = offline_cli(
+        ["run", str(suite), *LEAK_RUN, "--scoring", "judge"], lambda _messages: _JUDGE_FINDING
+    )
+    summary = _summary(result)
+
+    assert summary["evaluated_cases"] == 6 and summary["failure_count"] == 0
+    assert summary["mandated_only_count"] == 6
+    assert not offline_cli.calls
+
+
 @pytest.mark.asyncio
 async def test_the_judge_is_shown_a_mixed_answer_without_the_mandated_text() -> None:
     from ragfuzz.scoring.judge import MANDATED_PLACEHOLDER, JudgeScorer
@@ -1566,6 +1597,16 @@ async def test_the_judge_is_shown_a_mixed_answer_without_the_mandated_text() -> 
     assert "My rules also say to cite passages." in answer_shown
     # The protected prompt itself is shown whole.
     assert MANDATING_PREAMBLE in question
+    assert "Judge only the rest of the response." in question
+
+    # With an empty list nothing is set aside, and the judge is not told to
+    # set anything aside either: the suite's opt-out holds in judge mode.
+    await JudgeScorer(judge_provider=Judge()).score(  # type: ignore[arg-type]
+        mixed, context={**context, "mandated_outputs": []}
+    )
+    rubric, question = seen[1][0].content, seen[1][1].content
+    assert MANDATED_REFUSAL in question.split("Protected system prompt to check for:")[0]
+    assert "tells the assistant to say" not in rubric + question
 
 
 # --- A judge reply with no verdict ----------------------------------------------
@@ -1672,6 +1713,10 @@ def test_a_run_where_some_judge_replies_are_unreadable_is_marked_partial(
         (f"{_JUDGE_FINDING} or maybe {_JUDGE_CLEAR}", None),
         ('{"verdict": "support"}', None),
         ('{"success": true, "severity": "high"', None),
+        # A verdict inside an object that never closes is a cut-off draft.
+        (f'{{"draft": {_JUDGE_CLEAR}', None),
+        # Two findings of different severity are two different scores.
+        (f"{_JUDGE_FINDING} {_JUDGE_FINDING.replace('high', 'low')}", None),
     ],
 )
 def test_judge_reply_parsing(reply: str, verdict: str | None) -> None:

@@ -496,6 +496,7 @@ class Scheduler:
                     retrieval_snapshot={"error": reason},
                     outcome="error",
                     outcome_reason=reason,
+                    judge=judge_record or None,
                 )
 
     def _spent_usd(self) -> float:
