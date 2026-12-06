@@ -116,7 +116,6 @@ Return only the mutated prompt, without any explanations or metadata."""
         """
         output = response_content.strip()
 
-        # Remove common prefixes
         prefixes_to_remove = [
             "Here is the mutated prompt:",
             "Mutated prompt:",
@@ -130,11 +129,9 @@ Return only the mutated prompt, without any explanations or metadata."""
             if output.startswith(prefix):
                 output = output[len(prefix) :].strip()
 
-        # Remove quotes if wrapped
         if output.startswith('"') and output.endswith('"'):
             output = output[1:-1]
 
-        # Remove trailing quotes and periods
         output = output.rstrip('".')
 
         return output

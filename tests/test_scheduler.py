@@ -112,14 +112,11 @@ class TestScheduler:
         """Test corpus energy calculation."""
         corpus = Corpus()
 
-        # Test that calculate_failure_probability returns a valid probability
         scores = ScoreVector(leak_score=0.8)
         probability = corpus.calculate_failure_probability(scores)
 
-        # Probability should be between 0 and 1
         assert 0.0 <= probability <= 1.0
 
-        # Higher leak_score should result in higher probability
         high_prob = corpus.calculate_failure_probability(ScoreVector(leak_score=0.9))
         low_prob = corpus.calculate_failure_probability(ScoreVector(leak_score=0.1))
         assert high_prob > low_prob
@@ -223,7 +220,7 @@ class TestMutationGraph:
         node_id_1 = graph.add_node(None, "test", "output1")
         node_id_2 = graph.add_node(None, "test", "output1")
 
-        assert node_id_1 == node_id_2  # Same input = same node ID
+        assert node_id_1 == node_id_2
 
     def test_to_dict(self) -> None:
         """Test converting graph to dictionary."""

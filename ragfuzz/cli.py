@@ -1068,7 +1068,6 @@ def run(
                             + (f" (poison mode: [bold]{poison_mode}[/bold])" if poison_mode else "")
                         )
 
-                # Setup VRAM monitor if configured
                 vram_monitor = None
                 if config.vram_threshold_mb and config.vram_threshold_mb > 0:
                     from ragfuzz.utils.vram import VRAMMonitor
@@ -2823,7 +2822,6 @@ def _setup_mutators(
             # ``run`` places it there when a RAG target is in use.
             continue
 
-    # Default mutator if none specified
     if not mutators:
         mutators.append(TemplateMutator())
 

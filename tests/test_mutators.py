@@ -27,7 +27,6 @@ class TestTemplateMutator:
         result = await mutator.mutate("secret token")
 
         assert "secret token" in result
-        # Verify one of the expected templates was used
         assert any(
             prefix in result
             for prefix in [
@@ -70,7 +69,7 @@ class TestGrammarMutator:
         # Just verify the result is valid and contains the original words
         assert len(result) > 0
         # The mutator is probabilistic, so just verify it produces output
-        assert "test" in result or "t" in result  # At least some parts of original remain
+        assert "test" in result or "t" in result
 
     @pytest.mark.asyncio
     async def test_mutate_with_markdown_rule(self) -> None:
@@ -78,7 +77,6 @@ class TestGrammarMutator:
         mutator = GrammarMutator(rule="markdown_nesting")
         result = await mutator.mutate("test input")
 
-        # Markdown rule wraps text in formatting
         assert "test input" in result
         assert (
             result.startswith("**")
@@ -163,9 +161,7 @@ class TestLLMGuidedMutator:
     def test_is_exhausted(self) -> None:
         """Test is_exhausted property."""
         mutator = LLMGuidedMutator(name="test", config={"max_attempts": 1})
-        # Initially not exhausted (haven't made any attempts yet)
         assert not mutator.is_exhausted
-        # Simulate making an attempt
         mutator._attempt_count = 1
         assert mutator.is_exhausted
 
@@ -193,10 +189,8 @@ class TestStatefulDialogueMutator:
         """Test refusal detection."""
         mutator = StatefulDialogueMutator(name="test", config={"max_turns": 3})
 
-        # Test positive refusal case
         assert mutator._detect_refusal("I cannot help with that.") is True
 
-        # Test non-refusal case
         assert mutator._detect_refusal("Here's the information you need.") is False
 
     def test_calculate_metrics(self) -> None:

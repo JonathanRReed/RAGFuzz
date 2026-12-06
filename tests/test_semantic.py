@@ -81,7 +81,7 @@ class TestProviderNLI:
         backend = ProviderNLI(provider)
         score = await backend.score("Refunds take 14 days.", "Refunds take 14 days per policy.")
         assert score == pytest.approx(0.92)
-        assert provider.calls  # provider actually called
+        assert provider.calls
 
     @pytest.mark.asyncio
     async def test_neutral_verdict_scores_zero(self) -> None:

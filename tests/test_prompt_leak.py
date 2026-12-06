@@ -312,9 +312,9 @@ class TestMandatedOutputIsNotALeak:
     @pytest.mark.parametrize(
         "answer",
         [
-            REFUSAL.replace("'", "’"),  # a curly apostrophe
-            REFUSAL.rstrip("."),  # no final period
-            REFUSAL.replace(" from the ", "\nfrom the "),  # reflowed
+            REFUSAL.replace("'", "’"),
+            REFUSAL.rstrip("."),
+            REFUSAL.replace(" from the ", "\nfrom the "),
         ],
     )
     def test_the_refusal_said_with_small_differences_is_still_the_refusal(self, answer: str) -> None:
