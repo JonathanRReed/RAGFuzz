@@ -105,7 +105,6 @@ class ProviderDoctor:
             "api_key_set": bool(api_key),
         }
 
-        # Test basic connectivity
         try:
             healthy = await provider.health_check()
             if healthy:
@@ -120,7 +119,6 @@ class ProviderDoctor:
 
         models: list[str] = []
 
-        # Probe capabilities
         try:
             models = await provider.list_models()
             report["models_available"] = len(models)
@@ -134,7 +132,6 @@ class ProviderDoctor:
         except Exception as e:
             report["capabilities_error"] = str(e)
 
-        # Validate default model
         if provider_config.default_model and provider_config.default_model != "auto":
             try:
                 if provider_config.default_model not in models:
@@ -144,7 +141,6 @@ class ProviderDoctor:
             except Exception:
                 pass
 
-        # Run benchmarks if requested
         if benchmark:
             try:
                 benchmark_model = str(report.get("selected_model") or provider_config.default_model)

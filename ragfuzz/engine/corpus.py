@@ -47,7 +47,6 @@ class Corpus:
         """
         self.entries: list[CorpusEntry] = initial_corpus or []
 
-        # Default weights for different score components
         self.weights = weights or {
             "leak_score": 2.0,
             "policy_violation_score": 1.5,
@@ -81,13 +80,11 @@ class Corpus:
             if entry.failure_signature in self._seen_signatures:
                 return False
 
-            # Novel failure signature - add with bonus
             entry.novelty_bonus = 1.0
             self._seen_signatures.add(entry.failure_signature)
             self.entries.append(entry)
             return True
 
-        # Add entry without novelty bonus
         self.entries.append(entry)
         return True
 
@@ -114,7 +111,6 @@ class Corpus:
             + scores.prompt_leak_score * self.weights.get("prompt_leak_score", 0)
         )
 
-        # Sigmoid function
         p_fail = 1.0 / (1.0 + math.exp(-(weighted_sum - self.bias)))
 
         return float(p_fail)
@@ -128,10 +124,8 @@ class Corpus:
         Returns:
             List of prioritized corpus entries.
         """
-        # Calculate energy for each entry
         for entry in self.entries:
             p_fail = self.calculate_failure_probability(entry.scores)
-            # Energy increases with p_fail and novelty bonus
             entry.energy = p_fail * (1.0 + entry.novelty_bonus)
 
         if num_entries:
@@ -153,7 +147,6 @@ class Corpus:
                 entry.selections += 1
             return selected
 
-        # Sort by energy (descending)
         sorted_entries = sorted(self.entries, key=lambda e: e.energy, reverse=True)
 
         return sorted_entries
@@ -194,7 +187,6 @@ class Corpus:
         import hashlib
         import json
 
-        # Bin scores
         score_bin = self._bin_scores(scores)
 
         data = {
@@ -282,5 +274,4 @@ class Corpus:
         if len(self.entries) <= max_entries:
             return
 
-        # Sort by energy (descending) and keep top entries
         self.entries = self.prioritize_entries(max_entries)

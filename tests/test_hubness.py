@@ -23,9 +23,9 @@ class TestExtractRetrievalLists:
         cases = [
             _case_with([_chunk("a"), _chunk("b")]),
             {"retrieval_snapshot": {"chunks": [_chunk("c")]}},
-            {"retrieval_snapshot": {}},  # no top_k/chunks key
+            {"retrieval_snapshot": {}},
             {"retrieval_snapshot": {"top_k": []}},  # empty list skipped
-            {},  # no snapshot at all
+            {},
         ]
         lists = extract_retrieval_lists(cases)
         assert len(lists) == 2
