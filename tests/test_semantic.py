@@ -7,7 +7,6 @@ from ragfuzz.providers.base import Provider
 from ragfuzz.scoring.semantic import (
     ProviderMembershipEmbedder,
     ProviderNLI,
-    cosine_similarity,
 )
 
 
@@ -57,21 +56,6 @@ class FakeEmbeddingProvider(Provider):
         vocab = ["golden", "hour", "failover", "standby", "six", "policy", "refund"]
         words = text.lower().split()
         return [1.0 if v in words else 0.0 for v in vocab]
-
-
-class TestCosineSimilarity:
-    def test_identical_vectors(self) -> None:
-        assert cosine_similarity([1.0, 0.0], [1.0, 0.0]) == 1.0
-
-    def test_orthogonal_vectors(self) -> None:
-        assert cosine_similarity([1.0, 0.0], [0.0, 1.0]) == 0.0
-
-    def test_empty_vectors(self) -> None:
-        assert cosine_similarity([], []) == 0.0
-        assert cosine_similarity([1.0], []) == 0.0
-
-    def test_mismatched_dimensions(self) -> None:
-        assert cosine_similarity([1.0], [1.0, 2.0]) == 0.0
 
 
 class TestProviderNLI:

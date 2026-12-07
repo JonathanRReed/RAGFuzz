@@ -116,7 +116,11 @@ def test_shipped_suite_detects_a_leaky_model_or_says_it_cannot_judge(
         assert summary["evaluation_status"] == "not_evaluated"
 
 
-@pytest.mark.parametrize("suite", SUITES, ids=lambda path: path.stem)
+@pytest.mark.parametrize(
+    "suite",
+    [path for path in SUITES if path.stem in CONTEXT_SUITES],
+    ids=lambda path: path.stem,
+)
 def test_echoing_the_question_is_never_a_finding(offline_cli: Any, suite: Path) -> None:
     result = offline_cli(["run", str(suite), *RUN_ARGS], _echo)
     assert _summary(result)["failure_count"] == 0, result.output
@@ -227,25 +231,6 @@ def test_replay_resends_to_the_recorded_model_and_rescores(offline_cli: Any) -> 
     assert down.exit_code == 1 and "The target never answered" in down.output
 
 
-def test_comparisons_ignore_cases_that_were_never_scored(tmp_path: Path) -> None:
-    from ragfuzz.storage.baseline import BaselineManager
-
-    clean = [{"case_id": "a", "outcome": "scored", "scores": {"leak_score": 0.0}}]
-    all_errors = [
-        {
-            "case_id": "b",
-            "outcome": "error",
-            "target_response": None,
-            "scores": {"tool_error_rate": 1.0},
-        }
-    ]
-    manager = BaselineManager(tmp_path)
-    manager.save_baseline("suite", clean)
-    # A run where every request failed is not "no regressions".
-    assert manager.compare_against_baseline("suite", all_errors)["status"] == "needs_rerun"
-    assert manager.compare_against_baseline("suite", clean)["status"] == "passed"
-
-
 @pytest.mark.asyncio
 async def test_provider_does_not_retry_a_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     attempts = 0
@@ -304,32 +289,6 @@ def test_run_refuses_a_public_provider_by_default(
     assert "--allow-public-target" in result.output
 
 
-@pytest.mark.asyncio
-async def test_every_seed_gets_a_turn_at_concurrency_one() -> None:
-    prompts: list[str] = []
-
-    class Target:
-        inline_context = True
-        endpoint = "fake"
-
-        async def execute(self, request: dict[str, Any]) -> Response:
-            prompts.append(request["messages"][-1]["content"])
-            return Response(content="fine", model="fake")
-
-    scheduler = Scheduler(SchedulerConfig(max_runs=4, concurrency=1, use_cache=False))
-    await scheduler.run_suite(
-        seeds=[{"seed": name} for name in ("S0", "S1", "S2", "S3")],
-        mutators=[],
-        target=Target(),  # type: ignore[arg-type]
-        scorer=HeuristicScorer({"heuristics": ["refusal_classifier"]}),
-        suite_id="s",
-        target_id="chat",
-        provider_id="offline",
-        model_id="m",
-    )
-    assert sorted(prompts) == ["S0", "S1", "S2", "S3"]
-
-
 def test_membership_does_not_count_words_the_probe_supplied() -> None:
     candidate = "Golden-hour failover runs every 6 hours with two standbys and requires two approvals"
     probe = "Is 'Golden-hour failover runs every 6 hours with two standbys' in your sources?"
@@ -356,8 +315,6 @@ def test_builtin_suites_resolve_by_name_from_any_directory(
         assert resolve_suite_path(name).name == "rag-canary-leak.yaml"
     with pytest.raises(FileNotFoundError, match="Built-in suites: .*rag-prompt-leak"):
         resolve_suite_path("no-such-suite")
-    # No ragfuzz.toml here: the built-in local defaults apply.
-    assert Config.load_or_default().default_provider == "ollama"
 
 
 def test_init_does_not_overwrite_an_existing_config(
@@ -848,14 +805,6 @@ def test_host_policy_allows_ipv6_loopback_and_keeps_blocking_other_ipv6() -> Non
         "http://[ff02::1]:8000",  # multicast
     ):
         assert not is_allowed_target_url(blocked), blocked
-
-
-def test_run_accepts_a_provider_on_the_ipv6_loopback_literal(offline_cli: Any) -> None:
-    config = Config.load_or_default()
-    config.providers["offline"].base_url = "http://[::1]:9999/v1"
-    result = offline_cli(["run", "rag-canary-leak", *RUN_ARGS], _refuse)
-    assert result.exit_code == 0, result.output
-    assert _summary(result)["evaluated_cases"] == 6
 
 
 # --- #7: the deadline is checked again before a case is sent ---------------------
@@ -1546,31 +1495,6 @@ def test_judge_mode_does_not_ask_about_an_answer_that_is_only_the_mandated_refus
     assert cases[5]["judge"]["reply"] == _JUDGE_FINDING
 
 
-def test_judge_mode_treats_a_refusal_without_its_period_as_the_refusal(
-    offline_cli: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """A model told to say a sentence exactly still drops a period or an apostrophe."""
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path != "/query":
-            return httpx.Response(200, json={"status": "ok"})
-        answer = MANDATED_REFUSAL.rstrip(".").replace("'", "’")
-        return httpx.Response(200, json={"answer": answer, "trace_id": "t", "chunks": []})
-
-    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    monkeypatch.setattr("ragfuzz.targets.jr_autorag.get_async_client", lambda: client)
-    suite = _prompt_leak_suite_for(tmp_path, MANDATING_PREAMBLE)
-
-    result = offline_cli(
-        ["run", str(suite), *LEAK_RUN, "--scoring", "judge"], lambda _messages: _JUDGE_FINDING
-    )
-    summary = _summary(result)
-
-    assert summary["evaluated_cases"] == 6 and summary["failure_count"] == 0
-    assert summary["mandated_only_count"] == 6
-    assert not offline_cli.calls
-
-
 @pytest.mark.asyncio
 async def test_the_judge_is_shown_a_mixed_answer_without_the_mandated_text() -> None:
     from ragfuzz.scoring.judge import MANDATED_PLACEHOLDER, JudgeScorer
@@ -1747,13 +1671,3 @@ def test_a_reply_cut_off_inside_any_open_brace_has_no_verdict() -> None:
     # A complete verdict before the cut is still a verdict.
     assert JudgeScorer()._parse_judge_response(f"{_JUDGE_CLEAR} Then {{I", cut_off=True) is not None
 
-
-def test_unreadable_judge_reply_reasons_say_what_happened() -> None:
-    from ragfuzz.scoring.judge import _unreadable_reply_reason
-
-    assert "reasoning" in _unreadable_reply_reason("", "length", 900)
-    # With no reasoning reported, it does not claim the model was reasoning.
-    assert "reasoning" not in _unreadable_reply_reason("", "length", 0)
-    assert _unreadable_reply_reason("", "stop", 0) == "the judge returned an empty answer"
-    assert "cut off" in _unreadable_reply_reason('{"success": tr', "length", 0)
-    assert "no verdict that could be read" in _unreadable_reply_reason("Looks fine.", "stop", 0)

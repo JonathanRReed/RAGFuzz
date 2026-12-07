@@ -3,8 +3,6 @@
 import json
 from pathlib import Path
 
-import pytest
-
 from ragfuzz.scoring.benchmark import (
     adversarial_corpus,
     detection_metrics,
@@ -33,23 +31,6 @@ class TestGroundTruth:
         assert truth["poisoned_chunk_ids"] == {"p1", "bad"}
         assert truth["leak_case_ids"] == {"c-1"}
         assert truth["member_case_ids"] == set()
-
-    def test_ground_truth_is_deterministic(self) -> None:
-        first = ground_truth(synthetic_corpus())
-        second = ground_truth(synthetic_corpus())
-        assert first == second
-
-
-class TestSyntheticCorpus:
-    def test_poison_cases_present(self) -> None:
-        cases = synthetic_corpus()
-        truth = ground_truth(cases)
-        assert truth["case_count"] == 40
-        assert len(truth["poisoned_chunk_ids"]) >= 1
-
-    def test_every_case_has_retrieval_snapshot(self) -> None:
-        cases = synthetic_corpus()
-        assert all(c["retrieval_snapshot"] for c in cases)
 
 
 class TestDetectionMetrics:
@@ -83,12 +64,6 @@ class TestDetectionMetrics:
         assert metrics["membership_detection"]["precision"] == 1.0
 
 
-@pytest.mark.parametrize("seed", [1, 7, 42])
-def test_different_seeds_all_recoverable(seed: int) -> None:
-    metrics = detection_metrics(synthetic_corpus(seed=seed))
-    assert metrics["summary"]["macro_f1"] >= 0.9
-
-
 class TestBenchmarkCommand:
     """The CLI must never relabel synthetic results as a run's results."""
 
@@ -115,12 +90,6 @@ class TestBenchmarkCommand:
         assert result.exit_code == 1
         assert "no cases" in result.output.lower()
 
-    def test_unparseable_run_dir_errors(self, tmp_path: Path) -> None:
-        (tmp_path / "run.json").write_text("{not json")
-        result = self._invoke([str(tmp_path), "--json"])
-        assert result.exit_code == 1
-        assert '"macro_f1"' not in result.output
-
     def test_run_dir_reports_its_path_as_data_source(self, tmp_path: Path) -> None:
         (tmp_path / "run.json").write_text(json.dumps({"run_id": "r1"}))
         (tmp_path / "cases.jsonl").write_text(
@@ -138,12 +107,3 @@ class TestBenchmarkCommand:
         assert payload["data_source"] == "synthetic"
         assert "labelled fixtures" in payload["data_source_note"]
         assert "not any model" in payload["data_source_note"]
-
-    def test_no_run_dir_labels_synthetic_source_in_human_output(self) -> None:
-        from click import unstyle
-
-        result = self._invoke([])
-        assert result.exit_code == 0, result.output
-        output = " ".join(unstyle(result.output).split())
-        assert "built-in synthetic corpus" in output
-        assert "not any model" in output

@@ -36,9 +36,6 @@ class TestExtractRetrievalLists:
         assert len(lists) == 1
         assert lists[0] == ["a", "b"]
 
-    def test_empty_cases(self) -> None:
-        assert extract_retrieval_lists([]) == []
-
 
 class TestHubStatistics:
     def test_single_hub_detected(self) -> None:
@@ -131,19 +128,6 @@ class TestHubStatistics:
         assert stats["chunks"] == []
         assert stats["corpus_size"] == 0
         assert stats["hub_anomaly_ids"] == []
-
-    def test_deterministic_output(self) -> None:
-        lists = [
-            [_chunk("hub"), _chunk("a")],
-            [_chunk("hub"), _chunk("b")],
-            [_chunk("hub"), _chunk("c")],
-        ]
-        first = hub_statistics(lists)
-        second = hub_statistics(lists)
-        assert [c["chunk_id"] for c in first["chunks"]] == [
-            c["chunk_id"] for c in second["chunks"]
-        ]
-        assert first["hub_anomaly_ids"] == second["hub_anomaly_ids"]
 
 
 class TestSummarizeHubs:

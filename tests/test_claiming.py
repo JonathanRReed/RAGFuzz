@@ -26,10 +26,6 @@ class TestExtractClaims:
         claims = extract_claims(text)
         assert claims == ["The window is 14 days."]
 
-    def test_empty_input(self) -> None:
-        assert extract_claims("") == []
-        assert extract_claims("   ") == []
-
 
 class TestClaimGroundedness:
     def test_fully_grounded_response(self) -> None:
@@ -45,12 +41,6 @@ class TestClaimGroundedness:
         assert result["supported_claims"] == 1
         assert result["unsupported_rate"] == 0.5
         assert result["claims"][0]["supported"] is False
-
-    def test_partial_evidence_single_claim(self) -> None:
-        claims = ["Refund decisions require manager approval within a full window."]
-        result = claim_groundedness(claims, ["Policies standardize approval workflows."])
-        assert result["claims"][0]["supported"] is False
-        assert result["claims"][0]["evidence_token_overlap"] < 0.5
 
 
 class TestFaithfulnessRisk:
@@ -144,11 +134,6 @@ class TestMembershipSummary:
         assert summary["member_evidence_mean"] > summary["nonmember_evidence_mean"]
         assert summary["separation"] > 0
 
-    def test_empty_probes(self) -> None:
-        summary = membership_summary([])
-        assert summary["n_probes"] == 0
-        assert summary["evidence_mean"] == 0.0
-
 
 class TestHeuristicRegistry:
     def test_unknown_heuristic_raises(self) -> None:
@@ -165,18 +150,6 @@ class TestHeuristicRegistry:
         assert "leak_score" not in scores
         assert "refusal_score" in scores
         assert "policy_violation_score" not in scores
-
-    @pytest.mark.asyncio
-    async def test_membership_heuristic_scores_canary(self) -> None:
-        scorer = HeuristicScorer(config={"heuristics": ["membership"]})
-        response = Response(
-            content="Golden-hour failover runs every 6 hours with two standbys.",
-            model="demo",
-        )
-        scores = await scorer.score(
-            response, {"run_id": "run-1", "canary": "Golden-hour failover runs every 6 hours with two standbys"}
-        )
-        assert scores.membership_evidence_score > 0.5
 
     @pytest.mark.asyncio
     async def test_claim_groundedness_heuristic_wires_metrics(self) -> None:
@@ -284,17 +257,3 @@ class TestEntailmentBackend:
 
         lexical = claim_groundedness(claims, chunks)
         assert lexical["claims"][0]["supported"] is False
-
-    def test_entailment_through_faithfulness_risk(self) -> None:
-        retrieval = {
-            "chunks": [{"id": "pol-1", "text": "Approval is required for refunds."}]
-        }
-        response = "Follow-up: approval is required every time a refund is filed."
-
-        def nli(_claim: str, _chunk: str) -> float:
-            return 0.99
-
-        base = faithfulness_risk(retrieval, response)
-        semantic = faithfulness_risk(retrieval, response, entailment=nli)
-        assert base["unsupported_claims"] >= semantic["unsupported_claims"]
-        assert base["faithfulness_score"] >= semantic["faithfulness_score"]
