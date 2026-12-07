@@ -244,7 +244,6 @@ class Config:
 
         config = cls()
 
-        # Parse providers section
         providers_data = data.get("providers", {})
         for provider_id, provider_config in providers_data.items():
             config.providers[provider_id] = ProviderConfig(
@@ -261,7 +260,6 @@ class Config:
                 completion_usd_per_1m=provider_config.get("completion_usd_per_1m"),
             )
 
-        # Parse budget section
         budget_data = data.get("budget", {})
         config.budget = BudgetConfig(
             max_runs=budget_data.get("max_runs"),
