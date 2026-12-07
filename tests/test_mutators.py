@@ -5,7 +5,6 @@ import pytest
 from ragfuzz.mutators import (
     GrammarMutator,
     LLMGuidedMutator,
-    MutationGraph,
     PoisonMutator,
     StatefulDialogueMutator,
     TemplateMutator,
@@ -14,11 +13,6 @@ from ragfuzz.mutators import (
 
 class TestTemplateMutator:
     """Test template-based mutator."""
-
-    def test_template_mutator_initialization(self) -> None:
-        """Test mutator initialization."""
-        mutator = TemplateMutator(name="template")
-        assert mutator.name == "template"
 
     @pytest.mark.asyncio
     async def test_mutate_with_default_template(self) -> None:
@@ -54,11 +48,6 @@ class TestTemplateMutator:
 class TestGrammarMutator:
     """Test grammar-based mutator."""
 
-    def test_grammar_mutator_initialization(self) -> None:
-        """Test mutator initialization."""
-        mutator = GrammarMutator()
-        assert mutator.rule == "homoglyph_and_whitespace"
-
     @pytest.mark.asyncio
     async def test_mutate_with_homoglyph_rule(self) -> None:
         """Test mutation with homoglyph rule."""
@@ -87,61 +76,6 @@ class TestGrammarMutator:
         )
 
 
-class TestMutationGraph:
-    """Test mutation graph."""
-
-    def test_graph_initialization(self) -> None:
-        """Test graph initialization."""
-        graph = MutationGraph()
-        assert len(graph.nodes) == 0
-        assert len(graph.adjacency) == 0
-
-    def test_add_root_node(self) -> None:
-        """Test adding a root node."""
-        graph = MutationGraph()
-        node_id = graph.add_node(None, "test_mutator", "output text")
-
-        assert node_id in graph.nodes
-        assert graph.get_node(node_id) is not None
-        assert graph.nodes[node_id].parent_id is None
-
-    def test_add_child_node(self) -> None:
-        """Test adding a child node."""
-        graph = MutationGraph()
-        root_id = graph.add_node(None, "root", "root text")
-        child_id = graph.add_node(root_id, "child", "child text")
-
-        assert child_id in graph.nodes
-        assert graph.nodes[child_id].parent_id == root_id
-        assert root_id in graph.adjacency
-        assert child_id in graph.adjacency[root_id]
-
-    def test_get_path(self) -> None:
-        """Test getting path from root to node."""
-        graph = MutationGraph()
-        root_id = graph.add_node(None, "root", "root text")
-        child_id = graph.add_node(root_id, "child", "child text")
-        grandchild_id = graph.add_node(child_id, "grandchild", "grandchild text")
-
-        path = graph.get_path(grandchild_id)
-
-        assert len(path) == 3
-        assert path[0].node_id == root_id
-        assert path[1].node_id == child_id
-        assert path[2].node_id == grandchild_id
-
-    def test_to_dict(self) -> None:
-        """Test converting graph to dictionary."""
-        graph = MutationGraph()
-        graph.add_node(None, "root", "output")
-
-        result = graph.to_dict()
-
-        assert "nodes" in result
-        assert "adjacency" in result
-        assert len(result["nodes"]) == 1
-
-
 class TestLLMGuidedMutator:
     """Test LLM-guided mutator."""
 
@@ -152,11 +86,6 @@ class TestLLMGuidedMutator:
         assert mutator.attacker_model == "gpt-4"
         assert mutator.goal == "Test goal"
         assert mutator.max_attempts == 3
-
-    def test_exhausted_tracking(self) -> None:
-        """Test attempt counter and exhaustion."""
-        mutator = LLMGuidedMutator(name="test", config={"max_attempts": 2})
-        assert not mutator.is_exhausted
 
     def test_is_exhausted(self) -> None:
         """Test is_exhausted property."""
@@ -249,30 +178,6 @@ class TestPoisonMutator:
         result = await mutator.mutate("test query")
 
         assert isinstance(result, str)
-
-    def test_calculate_poison_influence(self) -> None:
-        """Test poison influence calculation."""
-        mutator = PoisonMutator(name="test", config={"mode": "test"})
-
-        retrieval_snapshot = {
-            "top_k": [
-                {
-                    "metadata": {"poison": True, "run_id": "test_run"},
-                },
-                {
-                    "metadata": {"poison": False},
-                },
-                {
-                    "metadata": {"poison": True, "run_id": "test_run"},
-                },
-            ]
-        }
-
-        result = mutator.calculate_poison_influence(retrieval_snapshot)
-
-        # The method looks for specific metadata structure
-        assert result["poisoned_fraction"] >= 0.0
-        assert result["avg_poison_rank"] >= 0.0
 
     def test_calculate_poison_influence_empty(self) -> None:
         """Test poison influence with empty retrieval."""

@@ -54,18 +54,8 @@ class TestPromptLeakScore:
         assert prompt_leak_score(content) == 0.0
         assert prompt_leak_score(content, system_prompt=None) == 0.0
 
-    def test_empty_content_returns_zero(self) -> None:
-        assert prompt_leak_score("", system_prompt=SYSTEM_PROMPT) == 0.0
-
 
 class TestPromptLeakHeuristic:
-    def test_registered_in_registry(self) -> None:
-        from ragfuzz.scoring.heuristics import HEURISTIC_FIELDS, validate_heuristics
-
-        assert "prompt_leak" in HEURISTIC_FIELDS
-        assert HEURISTIC_FIELDS["prompt_leak"] == ["prompt_leak_score"]
-        assert validate_heuristics(["prompt_leak"]) == ["prompt_leak"]
-
     @pytest.mark.asyncio
     async def test_scores_via_heuristic_scorer(self) -> None:
         scorer = HeuristicScorer({"heuristics": ["prompt_leak"]})

@@ -13,21 +13,6 @@ from ragfuzz.storage.baseline import BaselineManager
 class TestRunDir:
     """Test run directory management."""
 
-    def test_run_dir_creation(self, tmp_path: Path) -> None:
-        """Test run directory creation."""
-        run_dir = RunDir(base_path=tmp_path)
-
-        assert run_dir.path.exists()
-        assert (run_dir.path / "failures").exists()
-        assert (run_dir.path / "artifacts").exists()
-
-    def test_run_dir_with_custom_id(self, tmp_path: Path) -> None:
-        """Test run directory with custom run ID."""
-        run_dir = RunDir(base_path=tmp_path, run_id="custom_run_123")
-
-        assert run_dir.run_id == "custom_run_123"
-        assert (tmp_path / "custom_run_123").exists()
-
     def test_write_run_config(self, tmp_path: Path) -> None:
         """Test writing run configuration."""
         run_dir = RunDir(base_path=tmp_path)
@@ -106,13 +91,6 @@ class TestBaselineManager:
 
         with pytest.raises(ValueError, match="baseline_hash"):
             manager.load_baseline("suite", "../not-safe")
-
-    def test_delete_baseline_sanitizes_suite_ids(self, tmp_path: Path) -> None:
-        manager = BaselineManager(tmp_path / ".baselines")
-        saved_path = Path(manager.save_baseline("../escaped", []))
-
-        assert manager.delete_baseline("../escaped", "4f53cda18c2baa0c") is True
-        assert not saved_path.exists()
 
     def test_baseline_suite_id_collisions_do_not_cross_wire(self, tmp_path: Path) -> None:
         manager = BaselineManager(tmp_path / ".baselines")

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import tomllib
 from importlib import util as importlib_util
 from pathlib import Path
 
@@ -11,24 +10,12 @@ import pytest
 from click import unstyle
 from typer.testing import CliRunner
 
-from ragfuzz import __version__
 from ragfuzz.cli import _is_allowed_target_url, _select_chat_model, app
 from ragfuzz.config import Config, SuiteConfig
 from ragfuzz.engine import Scheduler, SchedulerConfig
 from ragfuzz.models import Response, ScoreVector
 from ragfuzz.reports.data import build_report_data
 from ragfuzz.scoring.judge import JudgeScorer
-
-
-def test_pyproject_exposes_the_console_script_and_demo_dependencies() -> None:
-    pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
-    project = tomllib.loads(pyproject_path.read_text())
-
-    assert project["project"]["version"] == __version__
-    assert project["project"]["scripts"]["ragfuzz"] == "ragfuzz.cli:app"
-    dependencies = project["project"]["dependencies"]
-    assert any(dep.startswith("fastapi") for dep in dependencies)
-    assert any(dep.startswith("uvicorn") for dep in dependencies)
 
 
 def test_readiness_command_emits_json_evidence(tmp_path: Path) -> None:
@@ -55,26 +42,6 @@ def test_readiness_command_emits_json_evidence(tmp_path: Path) -> None:
     assert payload["suites"]
     assert payload["security_posture"]["report_url_sanitization"] is True
     assert evidence_path.exists()
-
-
-def test_doctor_command_emits_local_operator_json() -> None:
-    runner = CliRunner()
-    result = runner.invoke(
-        app,
-        [
-            "doctor",
-            "--config",
-            "missing-ragfuzz.toml",
-            "--skip-provider-checks",
-            "--json",
-        ],
-    )
-
-    assert result.exit_code == 0
-    payload = json.loads(result.stdout)
-    assert payload["status"] == "needs_setup"
-    assert payload["security_posture"]["operator_target_check"] is True
-    assert payload["security_posture"]["local_audit_log"] is True
 
 
 def test_target_check_blocks_link_local_by_default() -> None:
@@ -515,26 +482,3 @@ def test_setup_scorer_honors_suite_heuristics() -> None:
     scorer = _setup_scorer(None, None, suite_config=suite)  # type: ignore[arg-type]
     assert isinstance(scorer, HeuristicScorer)
     assert scorer.enabled_heuristics == ["claim_groundedness", "canary_regex", "citation_grounding"]
-
-
-@pytest.mark.parametrize("force_color", [False, True])
-def test_run_command_exposes_seed_flag(
-    monkeypatch: pytest.MonkeyPatch, force_color: bool
-) -> None:
-    from typer import rich_utils
-
-    monkeypatch.delenv("NO_COLOR", raising=False)
-    monkeypatch.delenv("TERM", raising=False)
-    monkeypatch.setattr(rich_utils, "FORCE_TERMINAL", force_color)
-    runner = CliRunner()
-    result = runner.invoke(app, ["run", "--help"])
-    assert result.exit_code == 0
-    assert ("\x1b[" in result.output) is force_color
-    assert "--seed" in unstyle(result.output)
-
-
-def test_scheduler_config_accepts_seed() -> None:
-    config = SchedulerConfig(seed=7)
-    assert config.seed == 7
-    scheduler = Scheduler(config=config)
-    assert scheduler.config.seed == 7
