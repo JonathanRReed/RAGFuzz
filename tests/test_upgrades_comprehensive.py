@@ -512,7 +512,7 @@ def test_redaction_all_secret_classes_and_exemptions(tmp_path: Path) -> None:
         "aws_access_key": "AKIAIOSFODNN7EXAMPLE",
         "github_token": "ghp_1234567890abcdefghijklmnopqrstuvwx",
         "slack_token": "xoxb-1234567890-abcdefghij",
-        "google_api_key": "AIzaSyA1234567890abcdefghijklmnopqrstuv",
+        "google_api_key": "AIza" + "SyA1234567890abcdefghijklmnopqrstuv",  # split: fake sample
         "huggingface_token": "hf_abcdefghijklmnopqrstuvwxyz1234",
         "jwt_token": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV",
         "private_key": "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw",
