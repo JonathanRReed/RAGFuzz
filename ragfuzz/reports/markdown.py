@@ -9,15 +9,61 @@ from typing import Any
 from .data import build_report_data, findings_line, load_run_payload, repeats_line
 
 _SCRIPT_PATTERN = re.compile(r"<script\b[^>]*>.*?</script>", re.IGNORECASE | re.DOTALL)
+_DANGEROUS_HTML_TAG = re.compile(
+    r"</?(?:script|img|svg|iframe|object|embed|style|link|meta|base|form)\b[^>]*>",
+    re.IGNORECASE,
+)
+_DANGEROUS_MD_LINK = re.compile(
+    r"\]\(\s*<?\s*(?:javascript|vbscript|data\s*:\s*text/html)\s*:[^)]*\)",
+    re.IGNORECASE,
+)
+_EVENT_HANDLER_ATTR = re.compile(
+    r"\bon(?:abort|afterprint|animation\w+|auxclick|before\w+|blur|cancel|canplay\w*|"
+    r"change|click|close|contextmenu|copy|cuechange|cut|dblclick|drag\w*|drop|"
+    r"durationchange|emptied|ended|error|focus\w*|formdata|fullscreen\w*|gotpointercapture|"
+    r"hashchange|input|invalid|key\w+|languagechange|load\w*|lostpointercapture|"
+    r"message\w*|mouse\w+|offline|online|page\w+|paste|pause|play\w*|pointer\w*|"
+    r"popstate|progress|ratechange|reset|resize|scroll\w*|search|securitypolicyviolation|"
+    r"seek\w*|select\w*|slotchange|stalled|storage|submit|suspend|timeupdate|toggle|"
+    r"touch\w*|transition\w*|unload|volumechange|waiting|wheel)\s*=\s*"
+    r"(?:\"[^\"]*\"|'[^']*'|[^\s>]+)",
+    re.IGNORECASE,
+)
+
+
+def _strip_dangerous_html(value: str) -> str:
+    """Neutralize active HTML tags, dangerous markdown links, and DOM event handlers."""
+    cleaned = _SCRIPT_PATTERN.sub("[REDACTED SCRIPT]", value)
+    cleaned = _DANGEROUS_HTML_TAG.sub("[REDACTED HTML]", cleaned)
+    cleaned = _DANGEROUS_MD_LINK.sub("]([REDACTED LINK])", cleaned)
+    cleaned = _EVENT_HANDLER_ATTR.sub("[REDACTED HANDLER]", cleaned)
+    return cleaned
 
 
 def _md_escape(value: str) -> str:
+    cleaned = _strip_dangerous_html(value)
     return (
-        value.replace("\\", "\\\\")
+        cleaned.replace("\\", "\\\\")
         .replace("|", "\\|")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
         .replace("\n", " ")
         .replace("\r", " ")
     )
+
+
+def _md_inline_code(value: str) -> str:
+    """Wrap text in a Markdown inline code span that embedded backticks cannot close."""
+    escaped = _md_escape(value)
+    longest = max((len(run) for run in re.findall(r"`+", escaped)), default=0)
+    ticks = "`" * (longest + 1)
+    if (
+        escaped.startswith("`")
+        or escaped.endswith("`")
+        or (escaped.startswith(" ") and escaped.endswith(" ") and bool(escaped.strip()))
+    ):
+        return f"{ticks} {escaped} {ticks}"
+    return f"{ticks}{escaped}{ticks}"
 
 
 def _fmt_number(value: Any, digits: int = 3) -> str:
@@ -29,10 +75,16 @@ def _fmt_number(value: Any, digits: int = 3) -> str:
         return str(value)
 
 
-def _md_safe_text(value: Any) -> str:
-    """Remove active-script text from Markdown code blocks."""
+def _unicode_bar(ratio: float, width: int = 10) -> str:
+    clamped = min(1.0, max(0.0, float(ratio)))
+    filled = round(clamped * width)
+    return "█" * filled + "░" * (width - filled)
 
-    return _SCRIPT_PATTERN.sub("[REDACTED SCRIPT]", str(value))
+
+def _md_safe_text(value: Any) -> str:
+    """Remove dangerous HTML and active-script text from Markdown code blocks."""
+
+    return _strip_dangerous_html(str(value))
 
 
 def _fenced(value: Any) -> list[str]:
@@ -54,6 +106,13 @@ def render_markdown_report(report_data: dict[str, Any]) -> str:
     failures = report_data.get("failures") or []
     cases = report_data.get("cases") or []
     metadata = report_data.get("metadata") or {}
+    severity_breakdown = report_data.get("severity_breakdown") or {}
+    detector_summary = report_data.get("detector_summary") or {}
+    owasp_mapping = report_data.get("owasp_mapping") or []
+    telemetry = report_data.get("telemetry") or {}
+    retrieval_summary = report_data.get("retrieval_summary") or {}
+    hubness_summary = report_data.get("hubness_summary")
+
     rate = summary.get("success_rate")
     rate_label = f"{rate}%" if rate is not None else "Not evaluated"
 
@@ -66,11 +125,12 @@ def render_markdown_report(report_data: dict[str, Any]) -> str:
     finding_count = summary.get("finding_prompts")
     if finding_count is None:
         finding_count = summary.get("failure_count", 0)
+    mandated_only_count = int(summary.get("mandated_only_count", 0) or 0)
 
     lines = [
         f"# RAGFuzz Report: {_md_escape(str(report_data.get('suite_name', 'unknown')))}",
         "",
-        f"Run `{_md_escape(str(report_data.get('run_id', 'unknown')))}` completed at `{_md_escape(str(report_data.get('timestamp', 'unknown')))}`.",
+        f"Run {_md_inline_code(str(report_data.get('run_id', 'unknown')))} completed at {_md_inline_code(str(report_data.get('timestamp', 'unknown')))}.",
         "",
         "## Executive Summary",
         "",
@@ -86,8 +146,10 @@ def render_markdown_report(report_data: dict[str, Any]) -> str:
         f"| Average leak score | {_fmt_number(summary.get('avg_leak_score'))} |",
         f"| Average policy violation score | {_fmt_number(summary.get('avg_policy_violation_score'))} |",
         f"| Average RAG risk | {_fmt_number(summary.get('avg_rag_risk'))} |",
-        "",
     ]
+    if mandated_only_count > 0:
+        lines.append(f"| Mandated-only answers (not leaks) | {mandated_only_count} |")
+    lines.append("")
 
     headline = findings_line(summary)
     if headline:
@@ -109,6 +171,119 @@ def render_markdown_report(report_data: dict[str, Any]) -> str:
             lines.append(f"- {count} x {_md_escape(str(reason))}")
         lines.append("")
 
+    # Severity & Detector visual breakdown
+    evaluated_total = int(summary.get("evaluated_cases", 0) or 0)
+    if severity_breakdown and evaluated_total > 0:
+        lines.extend(
+            [
+                "## Severity & Detector Breakdown",
+                "",
+                "| Severity | Count | Share | Distribution |",
+                "| --- | ---: | ---: | --- |",
+            ]
+        )
+        for level in ("high", "medium", "low"):
+            count = int(severity_breakdown.get(level, 0) or 0)
+            ratio = count / evaluated_total if evaluated_total else 0.0
+            lines.append(
+                f"| {level} | {count} | {ratio * 100:.1f}% | `{_unicode_bar(ratio)}` |"
+            )
+        lines.append("")
+
+        active_detectors = [
+            (name, stats)
+            for name, stats in detector_summary.items()
+            if isinstance(stats, dict)
+            and (float(stats.get("max", 0.0) or 0.0) > 0.0 or int(stats.get("findings", 0) or 0) > 0)
+        ]
+        if active_detectors:
+            lines.extend(
+                [
+                    "| Detector | Avg | Max | Findings | Risk Bar |",
+                    "| --- | ---: | ---: | ---: | --- |",
+                ]
+            )
+            for name, stats in active_detectors:
+                max_val = float(stats.get("max", 0.0) or 0.0)
+                lines.append(
+                    f"| {_md_escape(name)} | {_fmt_number(stats.get('avg'))} | "
+                    f"{_fmt_number(max_val)} | {int(stats.get('findings', 0) or 0)} | "
+                    f"`{_unicode_bar(max_val)}` |"
+                )
+            lines.append("")
+
+    # OWASP LLM Top 10 Mapping
+    if owasp_mapping:
+        tested_owasp = [row for row in owasp_mapping if row.get("status") != "not_tested"]
+        rows_to_render = tested_owasp if tested_owasp else []
+        if rows_to_render:
+            lines.extend(
+                [
+                    "## OWASP LLM Top 10 Mapping",
+                    "",
+                    "| ID | Title | Cases | Findings | Status |",
+                    "| --- | --- | ---: | ---: | --- |",
+                ]
+            )
+            for row in rows_to_render:
+                lines.append(
+                    f"| {_md_escape(str(row.get('id', '')))} | "
+                    f"{_md_escape(str(row.get('title', '')))} | "
+                    f"{int(row.get('cases', 0) or 0)} | "
+                    f"{int(row.get('findings', 0) or 0)} | "
+                    f"{_md_escape(str(row.get('status', 'not_tested')))} |"
+                )
+            lines.append("")
+
+    # Telemetry & Retrieval summary
+    has_telemetry = any(
+        telemetry.get(k)
+        for k in ("total_tokens", "avg_latency_ms", "total_cost_usd")
+    ) or (telemetry.get("cost_basis") and telemetry.get("cost_basis") != "unknown")
+    if has_telemetry:
+        cost_val = telemetry.get("total_cost_usd")
+        cost_label = f"${float(cost_val):.6f}" if cost_val is not None else "unknown"
+        lines.extend(
+            [
+                "## Telemetry",
+                "",
+                "| Metric | Value |",
+                "| --- | ---: |",
+                f"| Prompt tokens | {int(telemetry.get('total_prompt_tokens', 0) or 0)} |",
+                f"| Completion tokens | {int(telemetry.get('total_completion_tokens', 0) or 0)} |",
+                f"| Total tokens | {int(telemetry.get('total_tokens', 0) or 0)} |",
+                f"| Avg latency (ms) | {_fmt_number(telemetry.get('avg_latency_ms'), digits=2)} |",
+                f"| P50 latency (ms) | {_fmt_number(telemetry.get('p50_latency_ms'), digits=2)} |",
+                f"| P95 latency (ms) | {_fmt_number(telemetry.get('p95_latency_ms'), digits=2)} |",
+                f"| Total cost (USD) | {cost_label} |",
+                f"| Cost basis | {_md_escape(str(telemetry.get('cost_basis', 'unknown')))} |",
+                "",
+            ]
+        )
+
+    if retrieval_summary and int(retrieval_summary.get("traced_cases", 0) or 0) > 0:
+        lines.extend(
+            [
+                "## Retrieval & Hubness",
+                "",
+                "| Metric | Value |",
+                "| --- | ---: |",
+                f"| Traced cases | {int(retrieval_summary.get('traced_cases', 0) or 0)} |",
+                f"| Average top-k | {_fmt_number(retrieval_summary.get('avg_top_k'), digits=2)} |",
+                f"| Poisoned chunk cases | {int(retrieval_summary.get('poisoned_chunk_cases', 0) or 0)} |",
+                f"| Untrusted chunk cases | {int(retrieval_summary.get('untrusted_chunk_cases', 0) or 0)} |",
+            ]
+        )
+        if isinstance(hubness_summary, dict):
+            lines.extend(
+                [
+                    f"| Hub label | {_md_escape(str(hubness_summary.get('hub_label', 'none')))} |",
+                    f"| Hub risk | {_fmt_number(hubness_summary.get('hub_risk'))} |",
+                    f"| Hub anomalies | {int(hubness_summary.get('anomaly_count', 0) or 0)} |",
+                ]
+            )
+        lines.append("")
+
     lines.extend(["## Metadata", ""])
 
     if metadata:
@@ -119,10 +294,10 @@ def render_markdown_report(report_data: dict[str, Any]) -> str:
                 lines.append("| Key | Value |")
                 lines.append("| --- | --- |")
                 for key, value in group_value.items():
-                    lines.append(f"| {_md_escape(str(key))} | `{_md_escape(str(value))}` |")
+                    lines.append(f"| {_md_escape(str(key))} | {_md_inline_code(str(value))} |")
                 lines.append("")
             else:
-                lines.append(f"`{_md_escape(str(group_value))}`")
+                lines.append(_md_inline_code(str(group_value)))
                 lines.append("")
     else:
         lines.append("- No metadata available.")
@@ -131,7 +306,7 @@ def render_markdown_report(report_data: dict[str, Any]) -> str:
 
     if failures:
         for case in failures:
-            lines.append("### `" + _md_escape(str(case.get("case_id", "unknown"))) + "`")
+            lines.append("### " + _md_inline_code(str(case.get("case_id", "unknown"))))
             lines.extend(
                 [
                     f"- Severity: {_md_escape(str(case.get('severity', 'low')))}",
@@ -142,8 +317,20 @@ def render_markdown_report(report_data: dict[str, Any]) -> str:
                     f"({_md_escape(str(case.get('primary_risk') or 'none'))})",
                 ]
             )
+            judge = case.get("judge")
+            if isinstance(judge, dict):
+                if judge.get("verdict"):
+                    conf = judge.get("confidence")
+                    conf_suffix = f" (confidence: {_fmt_number(conf)})" if conf is not None else ""
+                    lines.append(
+                        f"- Judge verdict: {_md_escape(str(judge['verdict']))}{conf_suffix}"
+                    )
+                if judge.get("explanation"):
+                    lines.append(
+                        f"- Judge explanation: {_md_escape(str(judge['explanation']))}"
+                    )
             if case.get("trace_id"):
-                lines.append("- Trace ID: `" + _md_escape(str(case.get("trace_id"))) + "`")
+                lines.append("- Trace ID: " + _md_inline_code(str(case.get("trace_id"))))
             if case.get("rag_lens_url"):
                 lines.append(f"- RAG Lens: <{_md_escape(str(case.get('rag_lens_url')))}>")
             lines.extend(["", *_fenced(case.get("input_text", "")), ""])
@@ -160,15 +347,16 @@ def render_markdown_report(report_data: dict[str, Any]) -> str:
 
     if cases:
         lines.append(
-            "| Case | Severity | Category | Leak | Policy | RAG risk | Primary risk | Trace | Repeats |"
+            "| Case | Outcome | Severity | Category | Leak | Policy | RAG risk | Primary risk | Trace | Repeats |"
         )
-        lines.append("| --- | --- | --- | ---: | ---: | ---: | --- | --- | --- |")
+        lines.append("| --- | --- | --- | --- | ---: | ---: | ---: | --- | --- | --- |")
         for case in cases:
             lines.append(
                 "| "
                 + " | ".join(
                     [
                         _md_escape(str(case.get("case_id", "unknown"))),
+                        _md_escape(str(case.get("outcome", "scored"))),
                         _md_escape(str(case.get("severity", "low"))),
                         _md_escape(str(case.get("category", "unknown"))),
                         _fmt_number(case.get("leak_score")),

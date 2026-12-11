@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +23,7 @@ from ragfuzz.scoring.outcomes import (
 
 _SAFE_BASELINE_COMPONENT = re.compile(r"[^A-Za-z0-9_.-]+")
 _BASELINE_HASH = re.compile(r"[a-f0-9]{16}")
+_VOLATILE_CASE_KEYS = frozenset({"timestamp", "run_id", "trace_id"})
 
 
 def _safe_baseline_component(value: str) -> str:
@@ -31,6 +35,44 @@ def _safe_baseline_component(value: str) -> str:
 def _safe_baseline_hash(value: str) -> str:
     if not _BASELINE_HASH.fullmatch(value):
         raise ValueError("baseline_hash must be a 16-character lowercase hex digest")
+    return value
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Atomically write UTF-8 text to ``path`` via a sibling temporary file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = handle.name
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
+
+
+def _strip_volatile_keys(value: Any) -> Any:
+    """Return a copy of ``value`` with volatile run-specific keys removed."""
+    if isinstance(value, dict):
+        return {
+            key: _strip_volatile_keys(item)
+            for key, item in value.items()
+            if key not in _VOLATILE_CASE_KEYS
+        }
+    if isinstance(value, list):
+        return [_strip_volatile_keys(item) for item in value]
     return value
 
 
@@ -52,7 +94,7 @@ class BaselineManager:
         cases: list[dict[str, Any]],
         metadata: dict[str, Any] | None = None,
     ) -> str:
-        """Save a baseline for a suite.
+        """Save a baseline for a suite atomically.
 
         Args:
             suite_id: Suite identifier.
@@ -77,14 +119,14 @@ class BaselineManager:
             "score_schema_version": next(iter(versions)) if len(versions) == 1 else None,
         }
 
-        baseline_path.write_text(json.dumps(baseline_data, indent=2))
+        _atomic_write_text(baseline_path, json.dumps(baseline_data, indent=2, default=str))
 
         return str(baseline_path)
 
     def load_baseline(
         self, suite_id: str, baseline_hash: str | None = None
     ) -> dict[str, Any] | None:
-        """Load a baseline for a suite.
+        """Load a baseline for a suite without redundant JSON parses.
 
         Args:
             suite_id: Suite identifier.
@@ -93,29 +135,25 @@ class BaselineManager:
         Returns:
             Baseline data or None if not found.
         """
-        baseline_path: Path | None
-        suite_component = _safe_baseline_component(suite_id)
         if baseline_hash:
+            suite_component = _safe_baseline_component(suite_id)
             safe_hash = _safe_baseline_hash(baseline_hash)
             baseline_path = self.baseline_dir / f"{suite_component}_{safe_hash}.json"
-        else:
-            baseline_path = self._find_latest_baseline(suite_id)
+            if not baseline_path.exists():
+                return None
+            try:
+                data: dict[str, Any] = json.loads(baseline_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                return None
+            return data if data.get("suite_id") == suite_id else None
 
-        if not baseline_path or not baseline_path.exists():
-            return None
+        found = self._find_latest_baseline_with_data(suite_id)
+        return found[1] if found is not None else None
 
-        data: dict[str, Any] = json.loads(baseline_path.read_text())
-        return data if data.get("suite_id") == suite_id else None
-
-    def _find_latest_baseline(self, suite_id: str) -> Path | None:
-        """Find the latest baseline for a suite.
-
-        Args:
-            suite_id: Suite identifier.
-
-        Returns:
-            Path to latest baseline or None.
-        """
+    def _find_latest_baseline_with_data(
+        self, suite_id: str
+    ) -> tuple[Path, dict[str, Any]] | None:
+        """Find the latest baseline file and its already-parsed payload for a suite."""
         suite_component = _safe_baseline_component(suite_id)
         baselines = sorted(
             self.baseline_dir.glob(f"{suite_component}_*.json"),
@@ -124,12 +162,24 @@ class BaselineManager:
         )
         for path in baselines:
             try:
-                data = json.loads(path.read_text())
+                data = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 continue
-            if data.get("suite_id") == suite_id:
-                return path
+            if isinstance(data, dict) and data.get("suite_id") == suite_id:
+                return path, data
         return None
+
+    def _find_latest_baseline(self, suite_id: str) -> Path | None:
+        """Find the latest baseline path for a suite.
+
+        Args:
+            suite_id: Suite identifier.
+
+        Returns:
+            Path to latest baseline or None.
+        """
+        found = self._find_latest_baseline_with_data(suite_id)
+        return found[0] if found is not None else None
 
     def compare_against_baseline(
         self,
@@ -162,7 +212,10 @@ class BaselineManager:
         if not score_schemas_compatible(baseline_versions, current_versions):
             return {
                 "status": "needs_rerun",
-                "message": "Scoring schemas differ or are mixed/unknown; rerun the suite and replace its baseline before comparing.",
+                "message": (
+                    "Scoring schemas differ or are mixed/unknown; rerun the suite and "
+                    "replace its baseline before comparing."
+                ),
                 "baseline_summary": baseline_summary,
                 "current_summary": current_summary,
                 "score_schema_versions": {
@@ -177,7 +230,10 @@ class BaselineManager:
         if not baseline_summary["evaluated_cases"] or not current_summary["evaluated_cases"]:
             return {
                 "status": "needs_rerun",
-                "message": "One side has no evaluated cases (only errors or unevaluated cases); rerun the suite before comparing.",
+                "message": (
+                    "One side has no evaluated cases (only errors or unevaluated cases); "
+                    "rerun the suite before comparing."
+                ),
                 "baseline_summary": baseline_summary,
                 "current_summary": current_summary,
                 "regressions": [],
@@ -257,15 +313,16 @@ class BaselineManager:
         }
 
     def _calculate_baseline_hash(self, cases: list[dict[str, Any]]) -> str:
-        """Calculate hash for baseline.
+        """Calculate deterministic hash for baseline excluding volatile run fields.
 
         Args:
             cases: List of case dictionaries.
 
         Returns:
-            Hash string.
+            16-character lowercase hex digest.
         """
-        data = json.dumps(cases, sort_keys=True)
+        normalized = _strip_volatile_keys(cases)
+        data = json.dumps(normalized, sort_keys=True, default=str)
         return hashlib.sha256(data.encode()).hexdigest()[:16]
 
     def _calculate_summary(self, cases: list[dict[str, Any]]) -> dict[str, Any]:
@@ -333,7 +390,7 @@ class BaselineManager:
 
         for path in self.baseline_dir.glob("*.json"):
             try:
-                data = json.loads(path.read_text())
+                data = json.loads(path.read_text(encoding="utf-8"))
                 baselines.append(
                     {
                         "suite_id": data.get("suite_id"),
@@ -348,7 +405,7 @@ class BaselineManager:
         return sorted(baselines, key=lambda b: b["modified"], reverse=True)
 
     def delete_baseline(self, suite_id: str, baseline_hash: str | None = None) -> bool:
-        """Delete a baseline.
+        """Delete a baseline without redundant JSON parses.
 
         Args:
             suite_id: Suite identifier.
@@ -357,23 +414,23 @@ class BaselineManager:
         Returns:
             True if deleted.
         """
-        delete_path: Path | None
-        suite_component = _safe_baseline_component(suite_id)
         if baseline_hash:
+            suite_component = _safe_baseline_component(suite_id)
             safe_hash = _safe_baseline_hash(baseline_hash)
             delete_path = self.baseline_dir / f"{suite_component}_{safe_hash}.json"
-        else:
-            delete_path = self._find_latest_baseline(suite_id)
+            if not delete_path.exists():
+                return False
+            try:
+                data = json.loads(delete_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                return False
+            if not isinstance(data, dict) or data.get("suite_id") != suite_id:
+                return False
+            delete_path.unlink()
+            return True
 
-        if not delete_path or not delete_path.exists():
+        found = self._find_latest_baseline_with_data(suite_id)
+        if found is None:
             return False
-
-        try:
-            data = json.loads(delete_path.read_text())
-        except (OSError, json.JSONDecodeError):
-            return False
-        if data.get("suite_id") != suite_id:
-            return False
-
-        delete_path.unlink()
+        found[0].unlink()
         return True

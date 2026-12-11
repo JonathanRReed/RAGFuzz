@@ -53,8 +53,12 @@ def cost_basis(provider_config: Any) -> CostBasis:
     """Decide how a provider's calls are priced. See the module docstring."""
     prompt_price = getattr(provider_config, "prompt_usd_per_1m", None)
     completion_price = getattr(provider_config, "completion_usd_per_1m", None)
-    if prompt_price is not None and completion_price is not None:
-        return CostBasis(CONFIGURED, float(prompt_price), float(completion_price))
+    if prompt_price is not None or completion_price is not None:
+        return CostBasis(
+            CONFIGURED,
+            float(prompt_price) if prompt_price is not None else 0.0,
+            float(completion_price) if completion_price is not None else 0.0,
+        )
     if is_allowed_target_url(str(provider_config.base_url)):
         return CostBasis(ASSUMED_LOCAL_FREE)
     return CostBasis(UNKNOWN)

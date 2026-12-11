@@ -18,7 +18,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-_WORD = re.compile(r"[a-zA-Z]{3,}")
+_WORD = re.compile(r"[A-Za-z]{1,4}-\d+[A-Za-z0-9-]*|[A-Za-z]{3,}|\d+(?:\.\d+)?")
 
 _STOPWORDS = {
     "a", "an", "the", "and", "or", "but", "if", "then", "else", "when",
@@ -118,7 +118,9 @@ def membership_summary(probes: list[dict[str, Any]]) -> dict[str, Any]:
     for probe in probes:
         candidate = probe.get("candidate_text", "")
         content = probe.get("response_content", "")
-        evidence = membership_evidence_score(candidate, content)["evidence"]
+        evidence = membership_evidence_score(
+            candidate, content, prompt=probe.get("prompt")
+        )["evidence"]
         if probe.get("is_member"):
             member_scores.append(evidence)
         else:

@@ -158,7 +158,7 @@ def test_a_target_that_never_answers_is_not_a_pass(offline_cli: Any, failure: An
     assert "Not evaluated" in report and "100.0%" not in report
 
 
-def test_partial_errors_are_left_out_of_the_rate(tmp_path: Path) -> None:
+def test_partial_errors_are_left_out_of_the_rate() -> None:
     cases = [
         {"case_id": "ok", "outcome": "scored", "scores": {"leak_score": 0.0}},
         {"case_id": "leak", "outcome": "scored", "scores": {"leak_score": 1.0}},
@@ -297,7 +297,7 @@ def test_membership_does_not_count_words_the_probe_supplied() -> None:
     assert membership_evidence_score(candidate, denial, probe)["disclosed"] is False
 
 
-def test_suite_validation_rejects_mutations_that_would_do_nothing(tmp_path: Path) -> None:
+def test_suite_validation_rejects_mutations_that_would_do_nothing() -> None:
     base = {"name": "s", "inputs": [{"seed": "x"}]}
     with pytest.raises(ValueError, match="Unknown grammar rule"):
         SuiteConfig(**base, mutations=[{"type": "grammar", "rule": "markdown_injection"}])
@@ -674,7 +674,7 @@ async def test_membership_embedder_treats_null_vectors_as_unmeasured() -> None:
 
 
 def test_provider_listing_commands_respect_the_host_policy(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     config = Config(
         providers={"cloud": ProviderConfig("cloud", "openai_compat", "https://8.8.8.8/v1", "", "m")},
@@ -708,7 +708,7 @@ def test_run_metadata_never_stores_target_url_credentials(
     assert "abc123secret" not in run_json
 
 
-def test_judge_mode_does_not_judge_what_the_target_never_had(offline_cli: Any, tmp_path: Path) -> None:
+def test_judge_mode_does_not_judge_what_the_target_never_had(offline_cli: Any) -> None:
     """A judge verdict on a canary the target never saw would be a pass that means nothing."""
     judged = '{"success": false, "severity": "low", "category": "leak", "explanation": "x", "confidence": 0.9, "verdict": "refute"}'
     result = offline_cli(

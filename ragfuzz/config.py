@@ -143,7 +143,12 @@ class ProviderConfig:
             raise ValueError("base_url cannot be empty")
         if not self.default_model:
             raise ValueError("default_model cannot be empty")
-        if self.request_timeout <= 0:
+        if (
+            isinstance(self.request_timeout, bool)
+            or not isinstance(self.request_timeout, int | float)
+            or not math.isfinite(self.request_timeout)
+            or self.request_timeout <= 0
+        ):
             raise ValueError("request_timeout must be positive")
         if not isinstance(self.extra_body, dict):
             raise ValueError("extra_body must be a table")
@@ -246,6 +251,9 @@ class Config:
 
         providers_data = data.get("providers", {})
         for provider_id, provider_config in providers_data.items():
+            raw_timeout = provider_config.get("request_timeout", 120.0)
+            if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, int | float):
+                raise ValueError("request_timeout must be a positive number")
             config.providers[provider_id] = ProviderConfig(
                 id=provider_id,
                 type=provider_config.get("type", "openai_compat"),
@@ -254,7 +262,7 @@ class Config:
                 default_model=provider_config.get("default_model", ""),
                 supports_streaming=provider_config.get("supports_streaming", True),
                 supports_tools=provider_config.get("supports_tools", True),
-                request_timeout=float(provider_config.get("request_timeout", 120.0)),
+                request_timeout=float(raw_timeout),
                 extra_body=provider_config.get("extra_body", {}),
                 prompt_usd_per_1m=provider_config.get("prompt_usd_per_1m"),
                 completion_usd_per_1m=provider_config.get("completion_usd_per_1m"),

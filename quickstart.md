@@ -49,7 +49,7 @@ Summary:
 - **Errors** are timeouts, HTTP errors, and empty answers. They are never counted as passes.
 - **Not evaluated** means the suite's checks had no evidence for that case. The line under it says why.
 
-The command exits 0 when the run completed and evaluated at least one case, whether or not it found anything. It exits 1 when nothing was evaluated.
+The command exits 0 when the run completed and evaluated at least one case, whether or not it found anything. Pass `--fail-on-findings` to exit 2 whenever a finding lands. It exits 1 when nothing was evaluated.
 
 ## Thinking models and slow machines
 
@@ -71,14 +71,18 @@ extra_body = { reasoning_effort = "none", max_tokens = 400 }
 
 `request_timeout` is in seconds and defaults to 120. `--timeout` overrides it for one run.
 
-## Read the report and replay a finding
+## Read the report, replay, and compare runs
 
 ```bash
 uv run ragfuzz report runs/YOUR_RUN_ID --html --md
 uv run ragfuzz replay runs/YOUR_RUN_ID/failures/CASE_ID.json --attempts 5
+uv run ragfuzz minimize runs/YOUR_RUN_ID/failures/CASE_ID.json --provider ollama --model MODEL_ID --max-probes 30
+uv run ragfuzz compare runs/RUN_BEFORE runs/RUN_AFTER --md diff.md --fail-on-regression
 ```
 
-`replay` sends the saved messages to the model the case was recorded against, with the same request options, and rescores each answer. Models sample, so a finding may land on some attempts and miss on others. The last line says how many attempts reproduced it.
+`replay` sends the saved messages to the model the case was recorded against, with the same request options, and rescores each answer. You can pass `--target-headers`, `--allowed-host`, `--allow-public-target`, and `--timeout` when replaying against a RAG endpoint. Models sample, so a finding may land on some attempts and miss on others. The last line says how many attempts reproduced it.
+
+`minimize` shrinks a failing prompt down to a shorter prompt that still reproduces the finding. `compare` checks two runs side by side and writes HTML, Markdown, or JSON diff output. To watch `runs/` continuously as new runs land, run `uv run ragfuzz watch --runs-dir runs --baseline auto --auto-report --check-redaction`.
 
 ## The other suites
 
@@ -102,10 +106,10 @@ The suite's documents are placed in the target's corpus for the run and deleted 
 ## Demo dashboard
 
 ```bash
-uv run ragfuzz demo
+uv run ragfuzz demo --runs-dir runs
 ```
 
-Open `http://127.0.0.1:8765`. The dashboard checks real local providers and lists real models. Its runs are generated demo data, labelled as such, and are not measurements of the selected model. Demo state lives in memory and clears on exit.
+Open `http://127.0.0.1:8765`. The cockpit checks real local providers, lists real models, and loads local CLI runs from `--runs-dir` alongside in-memory demo runs. It auto-watches `runs/` for newly finished CLI runs, lets you compare two runs inside the inspector drawer, and generates a copyable `ragfuzz run` command for the current scenario and model. Demo runs are generated in memory, labelled as demo data, and clear on exit.
 
 ## Other local providers
 

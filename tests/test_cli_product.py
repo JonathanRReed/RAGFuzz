@@ -264,9 +264,15 @@ def test_target_url_guard_defaults_to_loopback_and_private_hosts() -> None:
     assert _is_allowed_target_url("http://10.0.0.8:8000")
     assert not _is_allowed_target_url("http://169.254.169.254/latest/meta-data")
     assert not _is_allowed_target_url("https://example.com")
-    assert _is_allowed_target_url(
+    assert _is_allowed_target_url("https://example.com", allow_public=True)
+    # Link-local / cloud metadata stays blocked even under allow_public=True
+    assert not _is_allowed_target_url(
         "http://169.254.169.254/latest/meta-data",
         allow_public=True,
+    )
+    assert _is_allowed_target_url(
+        "http://169.254.169.254/latest/meta-data",
+        allowed_hosts=["169.254.169.254"],
     )
 
 

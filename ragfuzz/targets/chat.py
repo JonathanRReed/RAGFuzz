@@ -28,17 +28,14 @@ class ChatTarget(Target):
             capabilities=["chat"],
         )
         self.provider = provider
-        self.default_model = default_model or provider.__dict__.get("default_model", "")
+        self.default_model = default_model or getattr(provider, "default_model", None) or ""
+
+    async def health_check(self) -> bool:
+        """Delegate health check directly to the underlying provider."""
+        return await self.provider.health_check()
 
     async def execute(self, input_data: dict[str, Any]) -> Response:
-        """Execute a test case by sending it through the provider.
-
-        Args:
-            input_data: Input data containing messages and optional parameters.
-
-        Returns:
-            A Response object.
-        """
+        """Execute a test case by sending it through the provider."""
         messages = input_data.get("messages", [])
         model = input_data.get("model", self.default_model)
         temperature = input_data.get("temperature", 0.7)
@@ -46,7 +43,7 @@ class ChatTarget(Target):
         tools = input_data.get("tools")
         stream = input_data.get("stream", False)
 
-        message_objects = []
+        message_objects: list[Message] = []
         for msg in messages:
             if isinstance(msg, Message):
                 message_objects.append(msg)

@@ -26,13 +26,15 @@ RAGFUZZ_HTTP_TRUST_ENV=true uv run ragfuzz providers-doctor
 Generate a local evidence bundle:
 
 ```bash
-uv run ragfuzz doctor
-uv run ragfuzz target-check http://127.0.0.1:8000
-uv run ragfuzz readiness --evidence-dir evidence
-uv run ragfuzz providers-doctor --provider ollama
+uv run ragfuzz doctor --json
+uv run ragfuzz target-check http://127.0.0.1:8000 --json
+uv run ragfuzz readiness --evidence-dir evidence --json
+uv run ragfuzz providers-doctor --provider ollama --json
 uv run ragfuzz run suites/rag-canary-leak.yaml --provider ollama --runs 1 --concurrency 1 --json-summary
+uv run ragfuzz compare runs/<baseline_run_id> runs/<candidate_run_id> --html evidence/compare.html --md evidence/compare.md
+uv run ragfuzz watch --runs-dir runs --once --auto-report --check-redaction --json
 uv run ragfuzz evidence-bundle --run-dir runs/<run_id> --output-dir evidence
-uv run ragfuzz redact-check evidence
+uv run ragfuzz redact-check evidence --json
 ```
 
 The evidence directory should include:
@@ -52,9 +54,10 @@ The evidence directory should include:
 - Keep the demo on `127.0.0.1` unless the network is trusted.
 - Do not run poison-mode tests against systems without explicit permission.
 - Use `--allow-public-target` only for intentional public or link-local targets.
-- Use `--allowed-host` for approved internal enterprise targets that are not loopback or private IPs.
-- Review reports before sharing externally.
-- Store provider credentials in environment variables, not in suite files or reports.
+- Use `--allowed-host` on `run`, `replay`, and `target-check` for approved internal enterprise targets outside loopback or private IP ranges.
+- Pass `--fail-on-findings` on `ragfuzz run` in CI gates to exit 2 whenever a finding lands, and `--fail-on-regression` on `compare` or `watch` to gate regressions.
+- Use `ragfuzz minimize` to shrink long failing prompts before sharing replay cases, and review all reports before sharing externally.
+- Store provider credentials in environment variables rather than suite files or reports.
 
 ## Local Audit Log
 
@@ -80,4 +83,4 @@ uv run ragfuzz readiness --evidence-dir evidence
 uv run ragfuzz redact-check evidence
 ```
 
-For a live demo, also run the FastAPI dashboard and verify `/`, `/api/status`, `/api/runs/demo/stream`, `/api/runs/recent`, and one generated report.
+For a live demo, also run `uv run ragfuzz demo --runs-dir runs` and verify `/`, `/api/status`, `/api/runs/demo/stream`, `/api/runs/recent`, `/api/runs/local`, `/api/runs/local/watch?max_events=1`, `/api/compare`, and one generated report.

@@ -5,7 +5,21 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
-wheel="$(ls "$repo_root"/dist/ragfuzz-*.whl | head -n 1)"
+expected="$(sed -n 's/^version = "\(.*\)"/\1/p' "$repo_root/pyproject.toml" | head -n 1)"
+if [ -z "$expected" ]; then
+    echo "could not determine version from pyproject.toml" >&2
+    exit 1
+fi
+
+shopt -s nullglob
+wheels=("$repo_root/dist/ragfuzz-${expected}-"*.whl)
+shopt -u nullglob
+if [ "${#wheels[@]}" -eq 0 ]; then
+    echo "no wheel found for version $expected in $repo_root/dist" >&2
+    exit 1
+fi
+wheel="${wheels[0]}"
+
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
@@ -16,7 +30,6 @@ mkdir "$work/empty"
 cd "$work/empty"
 ragfuzz="$work/venv/bin/ragfuzz"
 
-expected="$(sed -n 's/^version = "\(.*\)"/\1/p' "$repo_root/pyproject.toml" | head -n 1)"
 actual="$("$ragfuzz" --version)"
 if [ "$actual" != "ragfuzz $expected" ]; then
     echo "version mismatch: wheel says '$actual', pyproject says '$expected'" >&2

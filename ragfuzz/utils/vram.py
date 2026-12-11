@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import platform
 import subprocess
+import time
 from dataclasses import dataclass
 from typing import Any
+
+logger = logging.getLogger("ragfuzz")
 
 
 @dataclass
@@ -21,15 +26,19 @@ class VRAMInfo:
 class VRAMMonitor:
     """Monitor GPU VRAM for NVIDIA and Apple Silicon."""
 
-    def __init__(self, threshold_mb: int = 1024):
+    def __init__(self, threshold_mb: int = 1024, cache_ttl_seconds: float = 1.0):
         """Initialize VRAM monitor.
 
         Args:
             threshold_mb: Minimum free VRAM threshold in MB.
+            cache_ttl_seconds: Minimum interval between subprocess polls.
         """
         self.threshold_mb = threshold_mb
+        self._cache_ttl = max(0.0, float(cache_ttl_seconds))
         self._platform = self._detect_platform()
         self._last_check: VRAMInfo | None = None
+        self._last_check_time: float = 0.0
+        self._last_check_platform: str | None = None
 
     def _detect_platform(self) -> str:
         """Detect current platform.
@@ -46,45 +55,53 @@ class VRAMMonitor:
             )
             if result.returncode == 0:
                 return "nvidia"
-        except (FileNotFoundError, subprocess.TimeoutExpired):
+        except (OSError, subprocess.SubprocessError):
             pass
 
-        try:
-            result = subprocess.run(
-                ["system_profiler", "SPHardwareDataType"],
-                capture_output=True,
-                text=True,
-                timeout=5,
+        if platform.system() == "Darwin" and platform.machine().lower() in {"arm64", "aarch64"}:
+            logger.warning(
+                "VRAM monitoring on Apple Silicon is not fully supported. "
+                "Only system RAM is measured. GPU memory monitoring requires Metal APIs."
             )
-            if result.returncode == 0 and "Apple" in result.stdout:
-                import logging
-
-                logger = logging.getLogger("ragfuzz")
-                logger.warning(
-                    "VRAM monitoring on Apple Silicon is not fully supported. "
-                    "Only system RAM is measured. GPU memory monitoring requires Metal APIs."
-                )
-                return "mac"
-        except (FileNotFoundError, subprocess.TimeoutExpired):
-            pass
+            return "mac"
 
         return "none"
 
-    def get_vram_info(self) -> VRAMInfo:
-        """Get current VRAM information.
+    def get_vram_info(self, *, force_refresh: bool = False) -> VRAMInfo:
+        """Get current VRAM information (cached for ``cache_ttl_seconds``).
+
+        Args:
+            force_refresh: Bypass the TTL reading cache.
 
         Returns:
             VRAMInfo object with current memory stats.
         """
+        now = time.monotonic()
+        if (
+            not force_refresh
+            and self._last_check is not None
+            and self._last_check_platform == self._platform
+            and (now - self._last_check_time) < self._cache_ttl
+        ):
+            return self._last_check
+
         if self._platform == "nvidia":
-            return self._get_nvidia_vram()
+            info = self._get_nvidia_vram()
         elif self._platform == "mac":
-            return self._get_mac_vram()
+            info = self._get_mac_vram()
         else:
-            return VRAMInfo(total_mb=0, free_mb=0, used_mb=0, gpu_count=0)
+            info = VRAMInfo(total_mb=0, free_mb=0, used_mb=0, gpu_count=0)
+
+        self._last_check = info
+        self._last_check_time = now
+        self._last_check_platform = self._platform
+        return info
 
     def _get_nvidia_vram(self) -> VRAMInfo:
         """Get VRAM info from nvidia-smi.
+
+        Reports ``min(gpu_free_mb)`` across active GPUs so a nearly OOM GPU is
+        never masked behind an idle sibling GPU.
 
         Returns:
             VRAMInfo object.
@@ -100,32 +117,38 @@ class VRAMMonitor:
                 text=True,
                 timeout=5,
             )
+            if result.returncode != 0:
+                return VRAMInfo(total_mb=0, free_mb=0, used_mb=0, gpu_count=0)
 
-            lines = result.stdout.strip().split("\n")
-            total_mb = 0
-            free_mb = 0
-            used_mb = 0
+            totals: list[int] = []
+            frees: list[int] = []
+            useds: list[int] = []
 
-            for line in lines:
-                parts = line.split(",")
+            for line in result.stdout.splitlines():
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                parts = stripped.split(",")
                 if len(parts) >= 3:
-                    total_mb += int(parts[0].strip())
-                    free_mb += int(parts[1].strip())
-                    used_mb += int(parts[2].strip())
+                    totals.append(int(float(parts[0].strip())))
+                    frees.append(int(float(parts[1].strip())))
+                    useds.append(int(float(parts[2].strip())))
 
-            self._last_check = VRAMInfo(
-                total_mb=total_mb,
-                free_mb=free_mb,
-                used_mb=used_mb,
-                gpu_count=len(lines),
+            if not frees:
+                return VRAMInfo(total_mb=0, free_mb=0, used_mb=0, gpu_count=0)
+
+            return VRAMInfo(
+                total_mb=sum(totals),
+                free_mb=min(frees),
+                used_mb=sum(useds),
+                gpu_count=len(frees),
             )
-            return self._last_check
 
-        except Exception:
+        except (OSError, subprocess.SubprocessError, ValueError):
             return VRAMInfo(total_mb=0, free_mb=0, used_mb=0, gpu_count=0)
 
     def _get_mac_vram(self) -> VRAMInfo:
-        """Get unified memory info from system_profiler (Apple Silicon).
+        """Get unified memory info from vm_stat/sysctl (Apple Silicon).
 
         Note: On Apple Silicon, unified memory is measured. This is system RAM,
         not GPU-specific memory. GPU memory monitoring requires Metal APIs.
@@ -140,12 +163,14 @@ class VRAMMonitor:
                 text=True,
                 timeout=5,
             )
+            if result.returncode != 0:
+                return VRAMInfo(total_mb=0, free_mb=0, used_mb=0, gpu_count=0)
 
             page_size = 4096
             free_pages = 0
             inactive_pages = 0
 
-            for line in result.stdout.split("\n"):
+            for line in result.stdout.splitlines():
                 if "page size of" in line:
                     # Apple Silicon reports 16384-byte pages in the header.
                     try:
@@ -165,19 +190,28 @@ class VRAMMonitor:
                 text=True,
                 timeout=5,
             )
-            total_mb = int(result2.stdout.strip()) // (1024 * 1024)
-            used_mb = total_mb - free_mb
+            if result2.returncode != 0 or not result2.stdout.strip():
+                return VRAMInfo(total_mb=0, free_mb=0, used_mb=0, gpu_count=0)
 
-            self._last_check = VRAMInfo(
+            total_mb = int(result2.stdout.strip()) // (1024 * 1024)
+            used_mb = max(0, total_mb - free_mb)
+
+            return VRAMInfo(
                 total_mb=total_mb,
                 free_mb=free_mb,
                 used_mb=used_mb,
                 gpu_count=1,
             )
-            return self._last_check
 
-        except Exception:
+        except (OSError, subprocess.SubprocessError, ValueError):
             return VRAMInfo(total_mb=0, free_mb=0, used_mb=0, gpu_count=0)
+
+    def _info_should_throttle(self, vram: VRAMInfo) -> bool:
+        if vram.total_mb <= 0:
+            # Memory could not be measured on this host. Never throttle on a
+            # reading that does not exist.
+            return False
+        return vram.free_mb < self.threshold_mb
 
     def should_throttle(self) -> bool:
         """Check if we should throttle based on VRAM.
@@ -185,25 +219,62 @@ class VRAMMonitor:
         Returns:
             True if VRAM is below threshold.
         """
-        vram = self.get_vram_info()
-        if vram.total_mb <= 0:
-            # Memory could not be measured on this host. Never throttle on a
-            # reading that does not exist.
-            return False
-        return vram.free_mb < self.threshold_mb
+        return self._info_should_throttle(self.get_vram_info())
 
-    async def wait_for_vram(self, check_interval: float = 1.0, max_wait: float = 30.0) -> None:
-        """Wait until sufficient VRAM is available, up to ``max_wait`` seconds.
+    async def check_vram_async(self, *, force_refresh: bool = False) -> VRAMInfo:
+        """Non-blocking VRAM check offloaded to a worker thread."""
+        return await asyncio.to_thread(self.get_vram_info, force_refresh=force_refresh)
+
+    async def should_throttle_async(self, *, force_refresh: bool = False) -> bool:
+        """Non-blocking throttle check."""
+        return self._info_should_throttle(
+            await self.check_vram_async(force_refresh=force_refresh)
+        )
+
+    async def wait_for_vram_async(
+        self,
+        check_interval: float = 1.0,
+        max_wait: float = 30.0,
+        deadline: float | None = None,
+    ) -> None:
+        """Wait until sufficient VRAM is available without blocking the event loop.
 
         Args:
             check_interval: Time between checks in seconds.
             max_wait: Longest time to hold a case back. Memory that stays low
                 slows a run down; it must not hang it.
+            deadline: Optional monotonic timestamp after which waiting stops.
         """
-        waited = 0.0
-        while waited < max_wait and self.should_throttle():
-            await asyncio.sleep(check_interval)
-            waited += check_interval
+        started = time.monotonic()
+        while True:
+            now = time.monotonic()
+            if (now - started) >= max_wait:
+                break
+            if deadline is not None and now >= deadline:
+                break
+            if not await self.should_throttle_async(force_refresh=True):
+                break
+
+            remaining_wait = max_wait - (time.monotonic() - started)
+            sleep_for = min(check_interval, remaining_wait)
+            if deadline is not None:
+                sleep_for = min(sleep_for, deadline - time.monotonic())
+            if sleep_for <= 0:
+                break
+            await asyncio.sleep(sleep_for)
+
+    async def wait_for_vram(
+        self,
+        check_interval: float = 1.0,
+        max_wait: float = 30.0,
+        deadline: float | None = None,
+    ) -> None:
+        """Wait until sufficient VRAM is available, up to ``max_wait`` seconds."""
+        await self.wait_for_vram_async(
+            check_interval=check_interval,
+            max_wait=max_wait,
+            deadline=deadline,
+        )
 
     def get_stats(self) -> dict[str, Any]:
         """Get VRAM stats for reporting.
@@ -219,5 +290,5 @@ class VRAMMonitor:
             "used_mb": vram.used_mb,
             "gpu_count": vram.gpu_count,
             "threshold_mb": self.threshold_mb,
-            "should_throttle": self.should_throttle(),
+            "should_throttle": self._info_should_throttle(vram),
         }

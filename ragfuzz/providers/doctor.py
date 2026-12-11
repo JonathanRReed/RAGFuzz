@@ -10,6 +10,13 @@ from ragfuzz.providers.openai_compat import OpenAICompatProvider
 from ragfuzz.utils.hosts import is_allowed_target_url
 
 
+def _sanitize_base_url(url: str) -> str:
+    """Redact credentials and sensitive query params without top-level circular imports."""
+    from ragfuzz.reports.data import safe_report_url
+
+    return safe_report_url(url) or "<redacted>"
+
+
 class ProviderDoctor:
     """Provider health checker and benchmark."""
 
@@ -18,21 +25,14 @@ class ProviderDoctor:
 
         Args:
             config: Application configuration.
-            allow_public: Contact providers on public or link-local hosts too.
+            allow_public: Contact providers on public hosts too.
                 By default only loopback and private hosts are contacted.
         """
         self.config = config
         self.allow_public = allow_public
 
     async def check_all(self, benchmark: bool = False) -> dict[str, dict[str, Any]]:
-        """Check all configured providers.
-
-        Args:
-            benchmark: Whether to run performance benchmarks.
-
-        Returns:
-            Dictionary mapping provider IDs to health reports.
-        """
+        """Check all configured providers."""
         results: dict[str, Any] = {}
 
         tasks = [
@@ -55,15 +55,7 @@ class ProviderDoctor:
         return results
 
     async def check_provider(self, provider_id: str, benchmark: bool = False) -> dict[str, Any]:
-        """Check a single provider.
-
-        Args:
-            provider_id: The provider ID to check.
-            benchmark: Whether to run performance benchmarks.
-
-        Returns:
-            Dictionary with health check results.
-        """
+        """Check a single provider without duplicate ``list_models`` calls."""
         provider_config = self.config.get_provider(provider_id)
         if not provider_config:
             return {
@@ -71,11 +63,13 @@ class ProviderDoctor:
                 "error": f"Provider {provider_id} not found in configuration",
             }
 
+        redacted_url = _sanitize_base_url(provider_config.base_url)
+
         if not is_allowed_target_url(provider_config.base_url, allow_public=self.allow_public):
             return {
                 "status": "blocked",
                 "type": provider_config.type,
-                "base_url": provider_config.base_url,
+                "base_url": redacted_url,
                 "error": (
                     "not contacted: the base URL is not a loopback or private host. "
                     "Pass --allow-public-target only for a system you are authorized to test."
@@ -84,7 +78,6 @@ class ProviderDoctor:
 
         api_key = self.config.get_api_key(provider_id)
 
-        # For some providers, API key is optional
         if not api_key and provider_config.type != "openai_compat":
             return {
                 "status": "missing_api_key",
@@ -95,51 +88,49 @@ class ProviderDoctor:
             provider_id=provider_config.id,
             base_url=provider_config.base_url,
             api_key=api_key,
+            default_model=provider_config.default_model,
+            request_timeout=provider_config.request_timeout,
+            extra_body=provider_config.extra_body,
         )
 
         report: dict[str, Any] = {
             "status": "unknown",
             "type": provider_config.type,
-            "base_url": provider_config.base_url,
+            "base_url": redacted_url,
             "default_model": provider_config.default_model,
             "api_key_set": bool(api_key),
         }
 
         try:
-            healthy = await provider.health_check()
-            if healthy:
-                report["status"] = "healthy"
-            else:
-                report["status"] = "unhealthy"
-                report["error"] = "Health check failed"
-        except Exception as e:
+            models = await provider.list_models()
+        except Exception as exc:
             report["status"] = "error"
-            report["error"] = str(e)
+            report["error"] = str(exc)
             return report
 
-        models: list[str] = []
+        report["models_available"] = len(models)
+        report["models_sample"] = models[:5] if models else []
+        report["supports_streaming"] = provider.supports_streaming()
+        report["supports_tools"] = provider.supports_tools()
+        report["max_context_estimate"] = provider.max_context_estimate()
 
-        try:
-            models = await provider.list_models()
-            report["models_available"] = len(models)
-            report["models_sample"] = models[:5] if models else []
-            selected_model = self._select_chat_model(provider_id, provider_config.default_model, models)
-            report["selected_model"] = selected_model
+        if not models:
+            report["status"] = "unhealthy"
+            report["error"] = "Health check failed (no models returned)"
+            return report
 
-            report["supports_streaming"] = provider.supports_streaming()
-            report["supports_tools"] = provider.supports_tools()
-            report["max_context_estimate"] = provider.max_context_estimate()
-        except Exception as e:
-            report["capabilities_error"] = str(e)
+        report["status"] = "healthy"
+        selected_model = self._select_chat_model(provider_id, provider_config.default_model, models)
+        report["selected_model"] = selected_model
 
-        if provider_config.default_model and provider_config.default_model != "auto":
-            try:
-                if provider_config.default_model not in models:
-                    report["default_model_warning"] = (
-                        f"Default model '{provider_config.default_model}' not found in available models"
-                    )
-            except Exception:
-                pass
+        if (
+            provider_config.default_model
+            and provider_config.default_model != "auto"
+            and provider_config.default_model not in models
+        ):
+            report["default_model_warning"] = (
+                f"Default model '{provider_config.default_model}' not found in available models"
+            )
 
         if benchmark:
             try:
@@ -149,11 +140,8 @@ class ProviderDoctor:
                     model=benchmark_model,
                 )
                 report["benchmark"] = benchmark_results
-            except Exception as e:
-                report["benchmark_error"] = str(e)
-
-        if report.get("status") != "healthy":
-            report["error"] = report.get("error", "Unknown error")
+            except Exception as exc:
+                report["benchmark_error"] = str(exc)
 
         return report
 
@@ -179,14 +167,7 @@ class ProviderDoctor:
         return chat_models[0] if chat_models else models[0]
 
     def format_report(self, results: dict[str, dict[str, Any]]) -> str:
-        """Format provider health check results as a human-readable string.
-
-        Args:
-            results: Dictionary of provider health check results.
-
-        Returns:
-            Formatted report string.
-        """
+        """Format provider health check results as a human-readable string."""
         lines = ["Provider Health Report", "=" * 50, ""]
 
         for provider_id, report in results.items():

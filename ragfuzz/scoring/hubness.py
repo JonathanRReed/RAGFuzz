@@ -112,15 +112,34 @@ def hub_statistics(retrieval_lists: list[list[dict[str, Any]]]) -> dict[str, Any
     metadata_by_id: dict[str, dict[str, Any]] = {}
 
     for top_k in retrieval_lists:
+        seen_in_case: set[str] = set()
         for position, chunk in enumerate(top_k, start=1):
             chunk_id = _chunk_id(chunk)
             if chunk_id is None:
                 continue
+            meta = _chunk_metadata(chunk)
+            existing_meta = metadata_by_id.get(chunk_id, {})
+            merged_meta = dict(existing_meta)
+            merged_meta.update(meta)
+            for flag_key in (
+                "poison",
+                "poisoned",
+                "ragfuzz_poisoned",
+                "ragfuzz_flag",
+                "hub_flagged",
+            ):
+                if existing_meta.get(flag_key) or meta.get(flag_key):
+                    merged_meta[flag_key] = True
+            metadata_by_id[chunk_id] = merged_meta
+
+            if chunk_id in seen_in_case:
+                continue
+            seen_in_case.add(chunk_id)
             appearance_count[chunk_id] += 1
             rank_positions.setdefault(chunk_id, []).append(position)
-            metadata_by_id[chunk_id] = _chunk_metadata(chunk)
 
     case_count = len(retrieval_lists)
+    top_k_width = _top_k_size(retrieval_lists)
     rates = {
         chunk_id: count / case_count for chunk_id, count in appearance_count.items()
     }
@@ -145,10 +164,10 @@ def hub_statistics(retrieval_lists: list[list[dict[str, Any]]]) -> dict[str, Any
                 "chunk_id": chunk_id,
                 "appearance_count": count,
                 "appearance_rate": round(rate, 4),
-                "rank_consistency": _rank_consistency(positions),
+                "rank_consistency": _rank_consistency(positions, top_k_width),
                 "top_rank_rate": _top_rank_rate(positions),
                 "positional_concentration": _positional_concentration(
-                    positions, _top_k_size(retrieval_lists)
+                    positions, top_k_width
                 ),
                 "median_rank": _median([float(position) for position in positions]),
                 "poison_flagged": bool(
@@ -180,21 +199,29 @@ def hub_statistics(retrieval_lists: list[list[dict[str, Any]]]) -> dict[str, Any
     }
 
 
-def _rank_consistency(positions: list[int]) -> float:
+def _rank_consistency(positions: list[int], top_k_width: int = 0) -> float:
     """Score how stable a chunk's rank is across appearances.
+
+    Normalizes rank variance against the maximum possible variance on a
+    ``[1, top_k_width]`` window (``((top_k_width - 1) / 2) ** 2``) so moderate
+    rank spread like ``[1, 3]`` stays distinguishable from extreme swings like
+    ``[1, 10]``.
 
     Args:
         positions: Rank positions the chunk appeared at.
+        top_k_width: Width of the retrieval window (defaults to max rank seen).
 
     Returns:
-        1.0 when perfectly stable, 0.0 when wildly unstable.
+        1.0 when perfectly stable, 0.0 when maximally unstable.
     """
     if len(positions) < 2:
         return 1.0
     mean = sum(positions) / len(positions)
     deviations = [position - mean for position in positions]
     mean_variance = sum(dev * dev for dev in deviations) / len(positions)
-    instability = min(mean_variance, 1.0)
+    effective_width = max(top_k_width, max(positions))
+    max_variance = max(((effective_width - 1) / 2.0) ** 2, 1.0)
+    instability = min(mean_variance / max_variance, 1.0)
     return round(1.0 - math.sqrt(instability), 3)
 
 

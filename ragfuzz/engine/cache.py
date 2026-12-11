@@ -5,9 +5,11 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 
 @dataclass
@@ -24,7 +26,7 @@ class CacheEntry:
 
 
 class Cache:
-    """Deterministic cache for LLM requests."""
+    """Deterministic SQLite cache for LLM requests."""
 
     def __init__(self, cache_dir: str | Path = ".cache"):
         """Initialize cache.
@@ -35,43 +37,51 @@ class Cache:
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.cache_dir / "ragfuzz_cache.db"
+        self._lock = threading.RLock()
+        self._closed = False
+        self.conn: sqlite3.Connection | None = None
 
         self._init_db()
 
-    def __del__(self):
+    def __del__(self) -> None:
         """Ensure database connection is closed."""
         self.close()
 
     def _init_db(self) -> None:
-        """Initialize the SQLite cache database."""
-        self.conn = sqlite3.connect(str(self.db_path))
-        self.conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS cache (
-                key TEXT PRIMARY KEY,
-                value TEXT,
-                timestamp REAL,
-                provider_id TEXT,
-                model_id TEXT,
-                temperature REAL,
-                max_tokens INTEGER
+        """Initialize the SQLite cache database with WAL mode and busy timeout."""
+        with self._lock:
+            self.conn = sqlite3.connect(
+                str(self.db_path),
+                timeout=5.0,
+                check_same_thread=False,
             )
-        """
-        )
-
-        self.conn.execute(
+            self.conn.execute("PRAGMA journal_mode=WAL")
+            self.conn.execute("PRAGMA busy_timeout=5000")
+            self.conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS cache (
+                    key TEXT PRIMARY KEY,
+                    value TEXT,
+                    timestamp REAL,
+                    provider_id TEXT,
+                    model_id TEXT,
+                    temperature REAL,
+                    max_tokens INTEGER
+                )
             """
-            CREATE INDEX IF NOT EXISTS idx_key ON cache(key)
-        """
-        )
-
-        self.conn.execute(
+            )
+            self.conn.execute("DROP INDEX IF EXISTS idx_key")
+            self.conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_timestamp ON cache(timestamp)
             """
-            CREATE INDEX IF NOT EXISTS idx_timestamp ON cache(timestamp)
-        """
-        )
+            )
+            self.conn.commit()
 
-        self.conn.commit()
+    def _require_conn(self) -> sqlite3.Connection:
+        if self._closed or self.conn is None:
+            raise RuntimeError("Cache connection is closed")
+        return self.conn
 
     def generate_key(
         self,
@@ -84,23 +94,8 @@ class Cache:
         score_schema_version: int | None = None,
         scope: str | None = None,
     ) -> str:
-        """Generate a cache key for a request.
-
-        Args:
-            provider_id: The provider ID.
-            model_id: The model ID.
-            messages: The messages array.
-            temperature: The sampling temperature.
-            max_tokens: Maximum tokens.
-            mutator_node_id: Optional mutator node ID.
-            score_schema_version: Optional evaluation namespace for cached requests.
-            scope: Optional evaluation identity (endpoint, suite, scoring
-                reference) so one evaluation cannot suppress a different one.
-
-        Returns:
-            A cache key hash.
-        """
-        data = {
+        """Generate a cache key for a request."""
+        data: dict[str, Any] = {
             "provider_id": provider_id,
             "model_id": model_id,
             "messages": messages,
@@ -116,24 +111,16 @@ class Cache:
         data_str = json.dumps(data, sort_keys=True)
         return hashlib.sha256(data_str.encode()).hexdigest()
 
-    def get(
-        self,
-        key: str,
-    ) -> CacheEntry | None:
-        """Get a cached value.
-
-        Args:
-            key: The cache key.
-
-        Returns:
-            CacheEntry if found, None otherwise.
-        """
-        cursor = self.conn.execute(
-            "SELECT key, value, timestamp, provider_id, model_id, temperature, max_tokens FROM cache WHERE key = ?",
-            (key,),
-        )
-
-        row = cursor.fetchone()
+    def get(self, key: str) -> CacheEntry | None:
+        """Get a cached value."""
+        with self._lock:
+            conn = self._require_conn()
+            cursor = conn.execute(
+                "SELECT key, value, timestamp, provider_id, model_id, temperature, max_tokens "
+                "FROM cache WHERE key = ?",
+                (key,),
+            )
+            row = cursor.fetchone()
 
         if not row:
             return None
@@ -157,68 +144,55 @@ class Cache:
         temperature: float,
         max_tokens: int | None,
     ) -> None:
-        """Store a value in the cache.
-
-        Args:
-            key: The cache key.
-            value: The value to cache.
-            provider_id: The provider ID.
-            model_id: The model ID.
-            temperature: The sampling temperature.
-            max_tokens: Maximum tokens.
-        """
-        import time
-
+        """Store a value in the cache."""
         timestamp = time.time()
-
-        self.conn.execute(
-            """
-            INSERT OR REPLACE INTO cache
-            (key, value, timestamp, provider_id, model_id, temperature, max_tokens)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-        """,
-            (key, value, timestamp, provider_id, model_id, temperature, max_tokens),
-        )
-
-        self.conn.commit()
+        with self._lock:
+            conn = self._require_conn()
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO cache
+                (key, value, timestamp, provider_id, model_id, temperature, max_tokens)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+                (key, value, timestamp, provider_id, model_id, temperature, max_tokens),
+            )
+            conn.commit()
 
     def clear(self) -> None:
         """Clear all cache entries."""
-        self.conn.execute("DELETE FROM cache")
-        self.conn.commit()
+        with self._lock:
+            conn = self._require_conn()
+            conn.execute("DELETE FROM cache")
+            conn.commit()
 
     def cleanup_old(self, max_age_seconds: int = 86400) -> None:
-        """Remove cache entries older than max_age_seconds.
-
-        Args:
-            max_age_seconds: Maximum age in seconds (default: 24 hours).
-        """
-        import time
-
+        """Remove cache entries older than max_age_seconds."""
         cutoff = time.time() - max_age_seconds
-
-        self.conn.execute(
-            "DELETE FROM cache WHERE timestamp < ?",
-            (cutoff,),
-        )
-
-        self.conn.commit()
+        with self._lock:
+            conn = self._require_conn()
+            conn.execute(
+                "DELETE FROM cache WHERE timestamp < ?",
+                (cutoff,),
+            )
+            conn.commit()
 
     def get_stats(self) -> dict[str, Any]:
-        """Get cache statistics.
+        """Get cache statistics."""
+        with self._lock:
+            if self._closed or self.conn is None:
+                return {
+                    "total_entries": 0,
+                    "avg_age_seconds": 0.0,
+                    "db_path": str(self.db_path),
+                    "closed": True,
+                }
+            cursor = self.conn.execute("SELECT COUNT(*) FROM cache")
+            total_entries = cursor.fetchone()[0]
 
-        Returns:
-            Dictionary with cache stats.
-        """
-        cursor = self.conn.execute("SELECT COUNT(*) FROM cache")
-        total_entries = cursor.fetchone()[0]
+            cursor = self.conn.execute("SELECT AVG(timestamp) FROM cache WHERE timestamp > 0")
+            avg_timestamp = cursor.fetchone()[0]
 
-        cursor = self.conn.execute("SELECT AVG(timestamp) FROM cache WHERE timestamp > 0")
-        avg_timestamp = cursor.fetchone()[0]
-
-        import time
-
-        avg_age = (time.time() - avg_timestamp) if avg_timestamp else 0
+        avg_age = (time.time() - avg_timestamp) if avg_timestamp else 0.0
 
         return {
             "total_entries": total_entries,
@@ -227,15 +201,26 @@ class Cache:
         }
 
     def close(self) -> None:
-        """Close the database connection."""
-        if hasattr(self, "conn") and self.conn:
-            self.conn.close()
+        """Close the database connection safely and idempotently."""
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            return
+        with lock:
+            if not getattr(self, "_closed", True) and getattr(self, "conn", None) is not None:
+                try:
+                    assert self.conn is not None
+                    self.conn.close()
+                except Exception:
+                    pass
+                finally:
+                    self.conn = None
+                    self._closed = True
 
-    def __enter__(self):
+    def __enter__(self) -> Cache:
         """Context manager entry."""
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb):
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Literal[False]:
         """Context manager exit."""
         self.close()
         return False

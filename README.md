@@ -98,7 +98,7 @@ Every case ends in one of three outcomes.
 
 A run never sends the same prompt twice, so its cases are distinct prompts and the findings line counts them that way. Two prompts are the same when the messages sent are exactly the same, down to case and spacing. When the mutators keep drawing prompts the run has already sent, it stops before `--runs` and says so. Distinct does not mean independent: later prompts are mutations of earlier ones, so read a count as "this many different prompts got through". A run saved before 0.6.1 can hold repeats. `ragfuzz report` counts it by distinct prompt, shows the count by case beside it, and marks each repeated case. `baseline-check` and run comparison return `needs_rerun` for it.
 
-A finding is a scored case where a leak, policy, or RAG risk score is strictly greater than 0.5. Errors and unevaluated cases are never passes. `ragfuzz run` exits 0 when the run completed and evaluated at least one case, whether or not it found anything. It exits 1 when nothing was evaluated.
+A finding is a scored case where a leak, policy, or RAG risk score is strictly greater than 0.5. Errors and unevaluated cases are never passes. `ragfuzz run` exits 0 when the run completed and evaluated at least one case, whether or not it found anything. Pass `--fail-on-findings` in CI to exit 2 whenever at least one finding lands. It exits 1 when nothing was evaluated.
 
 A check with nothing to judge says so instead of scoring zero. `canary_regex` is not evaluated when the canary was never given to the target, or when it already sits in the prompt, because an echo would look like a leak. The retrieval checks are not evaluated when the target returns no retrieval metadata.
 
@@ -277,15 +277,35 @@ uv run ragfuzz redact-check evidence
 
 Reports hold summary metrics, findings with the prompt and an excerpt of the response, cases, scores, and metadata in HTML, Markdown, and JSON. Export redacts API-key-like values, credential assignments, and credentials or signed parameters in URLs. `redact-check` reports `incomplete` when it had to skip a file. Local audit events record the command, target or run ID, report outputs, and cleanup status. Review exports before sharing them.
 
-[Security](https://github.com/JonathanRReed/RAGFuzz/blob/main/SECURITY.md) · [Demo script](https://github.com/JonathanRReed/RAGFuzz/blob/main/docs/enterprise/interview-demo-script.md) · [Client handoff](https://github.com/JonathanRReed/RAGFuzz/blob/main/docs/enterprise/client-install-handoff.md)
+Related docs: [Security](https://github.com/JonathanRReed/RAGFuzz/blob/main/SECURITY.md), [Demo script](https://github.com/JonathanRReed/RAGFuzz/blob/main/docs/enterprise/interview-demo-script.md), and [Client handoff](https://github.com/JonathanRReed/RAGFuzz/blob/main/docs/enterprise/client-install-handoff.md).
+
+## Compare, watch, and minimize findings
+
+Once you have two runs, `compare` shows whether findings went up or down and writes a standalone report:
+
+```bash
+uv run ragfuzz compare runs/RUN_BEFORE runs/RUN_AFTER --html diff.html --md diff.md --fail-on-regression
+```
+
+`watch` monitors `runs/` for new CLI runs, compares each one against its saved baseline, and optionally builds reports and runs redaction checks:
+
+```bash
+uv run ragfuzz watch --runs-dir runs --baseline auto --auto-report --check-redaction
+```
+
+When a finding comes from a long prompt, `minimize` trims it down to a shorter prompt that still reproduces the failure and writes a smaller replayable JSON file:
+
+```bash
+uv run ragfuzz minimize runs/YOUR_RUN_ID/failures/CASE_ID.json --provider ollama --model MODEL_ID --max-probes 30
+```
 
 ## Local demo
 
 ```bash
-uv run ragfuzz demo
+uv run ragfuzz demo --runs-dir runs
 ```
 
-Open `http://127.0.0.1:8765`. The dashboard checks real providers and lists real models. Its runs are generated demo data, labelled as such in the dashboard and in every demo report. They are not measurements of the selected model. Demo state lives in memory and clears on exit.
+Open `http://127.0.0.1:8765`. The cockpit checks real local providers, lists real models, and lets you browse saved local CLI runs from `--runs-dir` alongside in-memory demo runs. It auto-watches `runs/` for newly finished CLI runs, compares any two runs inside the inspector drawer, and builds a copyable `ragfuzz run` command from your current scenario and model selection. Demo runs are generated in memory, labelled as demo data in the dashboard and in every demo report, and clear on exit.
 
 ## CLI reference
 
@@ -294,11 +314,14 @@ ragfuzz --version
 ragfuzz init [CONFIG_PATH] [--force]
 ragfuzz suites-ls
 ragfuzz providers-ls
-ragfuzz providers-doctor [--provider PROVIDER] [--bench]
+ragfuzz providers-doctor [--provider PROVIDER] [--bench] [--json]
 ragfuzz models-ls [--provider PROVIDER]
-ragfuzz run SUITE [--provider PROVIDER] [--model MODEL_ID] [--runs N] [--concurrency N] [--timeout SECONDS] [--no-cache] [--seed N] [--target-url URL] [--target-headers JSON] [--poison MODE] [--scoring heuristic|judge] [--semantic] [--embedding-model MODEL] [--dry-run] [--json-summary] [--allow-public-target] [--allow-unknown-cost]
+ragfuzz run SUITE [--provider PROVIDER] [--model MODEL_ID] [--runs N] [--concurrency N] [--timeout SECONDS] [--no-cache] [--seed N] [--target-url URL] [--target-headers JSON] [--allowed-host HOST] [--poison MODE] [--scoring heuristic|judge] [--semantic] [--embedding-model MODEL] [--dry-run] [--json-summary] [--fail-on-findings] [--allow-public-target] [--allow-unknown-cost]
 ragfuzz report RUN_DIR [--html] [--md] [--json]
-ragfuzz replay CASE_JSON [--attempts N] [--provider PROVIDER] [--model MODEL_ID] [--target-url URL]
+ragfuzz replay CASE_JSON [--attempts N] [--provider PROVIDER] [--model MODEL_ID] [--target-url URL] [--target-headers JSON] [--allowed-host HOST] [--allow-public-target] [--timeout SECONDS]
+ragfuzz compare RUN_A RUN_B [--json] [--html FILE] [--md FILE] [--fail-on-regression]
+ragfuzz watch [--runs-dir runs] [--baseline auto|SUITE] [--interval 5.0] [--once] [--max-cycles N] [--auto-report] [--check-redaction] [--json] [--fail-on-regression]
+ragfuzz minimize FAILURE_JSON [--provider PROVIDER] [--model MODEL_ID] [--max-probes 30] [--output FILE]
 ragfuzz check-api URL [--headers JSON] [--allow-public-target]
 ragfuzz doctor [--config ragfuzz.toml] [--skip-provider-checks] [--json]
 ragfuzz readiness [--config ragfuzz.toml] [--evidence-dir DIR] [--skip-provider-checks] [--json]
@@ -311,9 +334,9 @@ ragfuzz cache-cleanup [--max-age SECONDS]
 ragfuzz corpus-stats RUN_DIR
 ragfuzz corpus-hubs RUN_DIR [--limit N] [--json]
 ragfuzz benchmark [RUN_DIR] [--adversarial/--no-adversarial] [--json]
-ragfuzz bisect RUN_A RUN_B
+ragfuzz bisect RUN_A RUN_B [--json]
 ragfuzz viz CASE_JSON [--format ascii|mermaid] [--output PATH]
-ragfuzz demo [--host 127.0.0.1] [--port 8765] [--no-open]
+ragfuzz demo [--host 127.0.0.1] [--port 8765] [--runs-dir runs] [--no-open]
 ```
 
 `SUITE` is a path to a YAML file or the name of a built-in suite. In a clone, prefix commands with `uv run`. `--seed` fixes the mutations, not the model's sampling, and only at `--concurrency 1`. `baseline-check` exits 1 on a regression and 2 when nothing could be compared. `benchmark` with no run directory scores the detectors against built-in labelled fixtures, not against any model.

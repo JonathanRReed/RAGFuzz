@@ -25,10 +25,21 @@ import re
 from ragfuzz.models import Message
 from ragfuzz.providers.base import Provider
 
-_NLI_PATTERN = re.compile(
-    r"\{\s*\"verdict\"\s*:\s*\"(entail|neutral|contradict)\"[\s\S]*?"
-    r"\"confidence\"\s*:\s*([0-9]*\.?[0-9]+)"
+_LEADING_THINKING = re.compile(
+    r"\s*<think(?:ing)?>.*?(?:</think(?:ing)?>|$)",
+    re.DOTALL | re.IGNORECASE,
 )
+_CODE_FENCE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+
+_NLI_VERDICT_ALIASES: dict[str, str] = {
+    "entail": "entail",
+    "entails": "entail",
+    "entailment": "entail",
+    "contradict": "contradict",
+    "contradicts": "contradict",
+    "contradiction": "contradict",
+    "neutral": "neutral",
+}
 
 _NLI_SYSTEM = (
     "You are an NLI judge. Given a CLAIM and EVIDENCE, decide whether the "
@@ -47,16 +58,23 @@ def cosine_similarity(a: list[float], b: list[float]) -> float:
         b: Second vector.
 
     Returns:
-        Cosine similarity in ``[0, 1]`` (0 for empty/zero vectors).
+        Cosine similarity in ``[0, 1]`` (0 for empty/zero/non-finite vectors).
     """
     if not a or not b or len(a) != len(b):
+        return 0.0
+    if not all(math.isfinite(x) for x in a) or not all(math.isfinite(y) for y in b):
         return 0.0
     dot = sum(x * y for x, y in zip(a, b, strict=True))
     norm_a = math.sqrt(sum(x * x for x in a))
     norm_b = math.sqrt(sum(y * y for y in b))
-    if norm_a == 0 or norm_b == 0:
+    if not (math.isfinite(dot) and math.isfinite(norm_a) and math.isfinite(norm_b)):
         return 0.0
-    return max(0.0, dot / (norm_a * norm_b))
+    if norm_a == 0.0 or norm_b == 0.0:
+        return 0.0
+    sim = dot / (norm_a * norm_b)
+    if not math.isfinite(sim):
+        return 0.0
+    return min(1.0, max(0.0, sim))
 
 
 class ProviderNLI:
@@ -73,16 +91,7 @@ class ProviderNLI:
         if not self.model:
             raise ValueError("ProviderNLI requires an explicit model.")
 
-    async def score(self, claim: str, evidence: str) -> float:
-        """Return entailment probability of ``claim`` given ``evidence``.
-
-        Returns:
-            1.0-ish for ``entail`` scaled by confidence, 0.0 for ``neutral``
-            and ``contradict``. Falls back to the lexical overlap proxy if
-            the provider call fails or the verdict cannot be parsed.
-        """
-        if not claim.strip() or not evidence.strip():
-            return 0.0
+    async def _query_nli(self, claim: str, evidence: str) -> tuple[str, float]:
         payload = (
             f"CLAIM: {claim}\n\n"
             f"EVIDENCE: {evidence}\n\n"
@@ -90,51 +99,100 @@ class ProviderNLI:
         )
         model = self.model
         assert model is not None
+        response = await self.provider.chat(
+            messages=[
+                Message(role="system", content=_NLI_SYSTEM),
+                Message(role="user", content=payload),
+            ],
+            model=model,
+            temperature=0.0,
+            max_tokens=512,
+        )
+        return self._parse_nli_detailed(response.content)
+
+    async def score_detailed(self, claim: str, evidence: str) -> tuple[str, float]:
+        """Return ``(verdict, confidence)`` for ``claim`` given ``evidence``.
+
+        ``verdict`` is one of ``"entail"``, ``"contradict"``, ``"neutral"``,
+        or ``"unknown"`` (when the model reply cannot be parsed or the
+        provider call fails, letting callers fall back cleanly to
+        ``claiming.claim_groundedness``).
+        """
+        if not claim.strip() or not evidence.strip():
+            return ("neutral", 0.0)
         try:
-            response = await self.provider.chat(
-                messages=[
-                    Message(role="system", content=_NLI_SYSTEM),
-                    Message(role="user", content=payload),
-                ],
-                model=model,
-                temperature=0.0,
-                max_tokens=64,
-            )
-            return self._parse_nli(response.content)
+            return await self._query_nli(claim, evidence)
+        except Exception:
+            return ("unknown", 0.0)
+
+    async def score(self, claim: str, evidence: str) -> float:
+        """Return entailment probability of ``claim`` given ``evidence``.
+
+        Returns:
+            1.0-ish for ``entail`` scaled by confidence, 0.0 for ``neutral``,
+            ``contradict``, or unparseable replies. Falls back to
+            ``claiming.claim_groundedness`` if the provider call fails.
+        """
+        if not claim.strip() or not evidence.strip():
+            return 0.0
+        try:
+            verdict, confidence = await self._query_nli(claim, evidence)
         except Exception:
             return _lexical_fallback(claim, evidence)
+        return confidence if verdict == "entail" else 0.0
+
+    def _parse_nli_detailed(self, content: str) -> tuple[str, float]:
+        """Parse an NLI verdict JSON blob regardless of key order, fences, or casing."""
+        if not content:
+            return ("unknown", 0.0)
+        text = _LEADING_THINKING.sub("", content).strip()
+        candidates: list[str] = [
+            match.group(1).strip() for match in _CODE_FENCE.finditer(text)
+        ]
+        candidates.append(text)
+
+        decoder = json.JSONDecoder()
+        for candidate in candidates:
+            position = candidate.find("{")
+            while position != -1:
+                try:
+                    data, end = decoder.raw_decode(candidate, position)
+                except (ValueError, RecursionError):
+                    position = candidate.find("{", position + 1)
+                    continue
+                if isinstance(data, dict) and "verdict" in data:
+                    raw_verdict = str(data.get("verdict") or "").strip().lower()
+                    verdict = _NLI_VERDICT_ALIASES.get(raw_verdict)
+                    if verdict is not None:
+                        raw_conf = data.get("confidence")
+                        if raw_conf is None:
+                            confidence = 1.0
+                        else:
+                            try:
+                                confidence = float(raw_conf)
+                            except (TypeError, ValueError):
+                                confidence = 1.0
+                            if not math.isfinite(confidence):
+                                confidence = 0.0
+                            confidence = min(1.0, max(0.0, confidence))
+                        if verdict == "neutral":
+                            return ("neutral", 0.0)
+                        return (verdict, confidence)
+                position = candidate.find("{", end)
+        return ("unknown", 0.0)
 
     def _parse_nli(self, content: str) -> float:
         """Parse an NLI verdict JSON blob into a confidence-weighted score."""
-        match = _NLI_PATTERN.search(content)
-        if match:
-            verdict = match.group(1)
-            confidence = min(max(float(match.group(2)), 0.0), 1.0)
-            if verdict == "entail":
-                return confidence
-            return 0.0  # neutral and contradict both fail to support
-        # Last-resort: scan raw JSON.
-        try:
-            data = json.loads(content)
-            verdict = data.get("verdict")
-            confidence = float(data.get("confidence", 1.0))
-        except (json.JSONDecodeError, ValueError, AttributeError):
-            return 0.0
-        if verdict == "entail":
-            return confidence
-        return 0.0
+        verdict, confidence = self._parse_nli_detailed(content)
+        return confidence if verdict == "entail" else 0.0
 
 
 def _lexical_fallback(claim: str, evidence: str) -> float:
-    """Token-overlap entailment proxy (matches heuristics default)."""
-    import re as _re
+    """Groundedness fallback used by ``score()`` on provider outages."""
+    from ragfuzz.scoring.claiming import claim_groundedness
 
-    words = set(_re.findall(r"[a-z]{3,}", claim.lower()))
-    ev = set(_re.findall(r"[a-z]{3,}", evidence.lower()))
-    if not words:
-        return 0.0
-    overlap = len(words & ev) / len(words)
-    return 1.0 if overlap >= 0.5 else 0.0
+    result = claim_groundedness([claim], [evidence])
+    return float(result["supported_rate"])
 
 
 class ProviderMembershipEmbedder:

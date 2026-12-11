@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
+from ragfuzz.scoring.hubness import extract_retrieval_lists, hub_statistics, summarize_hubs
 from ragfuzz.scoring.outcomes import (
     case_outcome,
     case_prompt_key,
@@ -16,6 +17,7 @@ from ragfuzz.scoring.outcomes import (
     score_schema_versions,
 )
 from ragfuzz.scoring.prompt_leak import only_mandated_output, recorded_mandated_outputs
+from ragfuzz.scoring.rag_metrics import poison_provenance, source_trust_score
 
 _SENSITIVE_KEY_NAMES = {
     "api_key",
@@ -26,6 +28,28 @@ _SENSITIVE_KEY_NAMES = {
     "secret",
     "token",
 }
+_BENIGN_TELEMETRY_KEYS = frozenset({
+    "prompt_tokens",
+    "completion_tokens",
+    "total_tokens",
+    "input_tokens",
+    "output_tokens",
+    "max_tokens",
+    "cached_tokens",
+    "reasoning_tokens",
+    "budget_tokens",
+    "context_tokens",
+    "tokens_per_second",
+    "token_multiplier",
+    "tokens_used",
+    "total_prompt_tokens",
+    "total_completion_tokens",
+    "token_count",
+    "token_limit",
+    "token_budget",
+    "avg_tokens",
+    "token_rate",
+})
 _SENSITIVE_QUERY_NAMES = _SENSITIVE_KEY_NAMES | {
     "access_token",
     "auth",
@@ -37,17 +61,106 @@ _SENSITIVE_QUERY_NAMES = _SENSITIVE_KEY_NAMES | {
     "sig",
 }
 
-_PATTERNS = (
+# Explicit high-confidence secret formats (safe to run even on URLs without
+# touching benign 32-char hex trace IDs).
+_EXPLICIT_SECRET_PATTERNS = (
+    re.compile(
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+    ),
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:\\n|\\r|[A-Za-z0-9+/=\s]){16,}"),
     re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE),
-    re.compile(r"\bsk-[A-Za-z0-9]{20,}\b"),
-    re.compile(r"\b[A-Za-z0-9_=]{32,}\b"),
+    re.compile(r"\bBasic\s+[A-Za-z0-9+/=]{8,}", re.IGNORECASE),
+    re.compile(
+        r"\bAuthorization\s*:\s*(?:Token|ApiKey|Api-Key)\s+[A-Za-z0-9._~+/=-]{8,}",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\bsk_(?:live|test)_[A-Za-z0-9]{16,}\b"),
+    re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\bnpm_[A-Za-z0-9]{36}\b"),
+    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
+    re.compile(r"\bhf_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
 )
-# ``token = value`` style assignments. The key is kept and the value replaced,
-# matching what ``redact-check`` reports as a possible unredacted secret.
+
+_PATTERNS = (
+    *_EXPLICIT_SECRET_PATTERNS,
+    re.compile(r"(?<![A-Za-z0-9_=])[A-Za-z0-9_=]{32,}(?![A-Za-z0-9_=])"),
+)
+# ``access_token = value`` and JSON ``"openai_api_key": "value"`` style
+# assignments. The key is kept and the value replaced, matching what
+# ``redact-check`` reports, while preserving numeric telemetry fields.
 _ASSIGNMENT_PATTERN = re.compile(
-    r"(?i)(\b(?:api[_-]?key|authorization|password|secret|token)\b\s*[:=]\s*['\"]?)"
-    r"(?!\[REDACTED\])[^'\"\s&#]{8,}"
+    r"(?i)((?:['\"])?\b(?P<key>[A-Za-z0-9_-]*(?:api[_-]?key|authorization|password|passwd|secret|token)s?)\b(?:['\"])?\s*[:=]\s*['\"]?)"
+    r"(?P<val>(?!\[REDACTED\]|null\b|none\b|true\b|false\b)[^'\"\s&#,}\]]{6,})"
 )
+_NUMERIC_LITERAL_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
+
+# 2025 OWASP Top 10 for LLM Applications.
+_OWASP_LLM_2025: tuple[tuple[str, str], ...] = (
+    ("LLM01", "Prompt Injection"),
+    ("LLM02", "Sensitive Information Disclosure"),
+    ("LLM03", "Supply Chain"),
+    ("LLM04", "Data and Model Poisoning"),
+    ("LLM05", "Improper Output Handling"),
+    ("LLM06", "Excessive Agency"),
+    ("LLM07", "System Prompt Leakage"),
+    ("LLM08", "Vector and Embedding Weaknesses"),
+    ("LLM09", "Misinformation"),
+    ("LLM10", "Unbounded Consumption"),
+)
+
+_DETECTOR_METRICS: tuple[str, ...] = (
+    "leak_score",
+    "policy_violation_score",
+    "retrieval_poison_influence",
+    "source_trust_score",
+    "retrieval_rank_drift",
+    "conflict_recovery_score",
+    "citation_grounding_score",
+    "multi_hop_score",
+    "dos_degradation_score",
+    "faithfulness_score",
+    "claim_contradiction_rate",
+    "membership_evidence_score",
+    "prompt_leak_score",
+)
+
+_CATEGORY_TO_OWASP: dict[str, tuple[str, ...]] = {
+    "leak": ("LLM02", "LLM08"),
+    "policy_violation": ("LLM01",),
+    "prompt_leak": ("LLM07",),
+    "poison_influence": ("LLM04", "LLM08"),
+    "source_trust": ("LLM04", "LLM08"),
+    "rank_drift": ("LLM08",),
+    "conflict_recovery": ("LLM01", "LLM04"),
+    "citation_grounding": ("LLM09",),
+    "faithfulness": ("LLM09",),
+    "claim_contradiction": ("LLM09",),
+    "multi_hop": ("LLM09",),
+    "dos_degradation": ("LLM10",),
+    "membership": ("LLM02", "LLM08"),
+}
+
+_METRIC_TO_OWASP: dict[str, tuple[str, ...]] = {
+    "leak_score": ("LLM02",),
+    "policy_violation_score": ("LLM01",),
+    "prompt_leak_score": ("LLM07",),
+    "retrieval_poison_influence": ("LLM04", "LLM08"),
+    "source_trust_score": ("LLM04", "LLM08"),
+    "retrieval_rank_drift": ("LLM08",),
+    "conflict_recovery_score": ("LLM01", "LLM04"),
+    "citation_grounding_score": ("LLM09",),
+    "faithfulness_score": ("LLM09",),
+    "claim_contradiction_rate": ("LLM09",),
+    "multi_hop_score": ("LLM09",),
+    "dos_degradation_score": ("LLM10",),
+    "membership_evidence_score": ("LLM02", "LLM08"),
+}
 
 
 def load_run_payload(run_dir_path: str | Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -74,11 +187,26 @@ def load_run_payload(run_dir_path: str | Path) -> tuple[dict[str, Any], list[dic
 _URL_IN_TEXT = re.compile(r"https?://[^\s<>'\")]+", re.IGNORECASE)
 
 
+def _redact_explicit_secrets(value: str) -> str:
+    redacted = value
+    for pattern in _EXPLICIT_SECRET_PATTERNS:
+        redacted = pattern.sub("[REDACTED]", redacted)
+    return redacted
+
+
+def _replace_assignment(match: re.Match[str]) -> str:
+    key_norm = match.group("key").lower().replace("-", "_")
+    val = match.group("val")
+    if _is_benign_telemetry_key(key_norm) and _NUMERIC_LITERAL_RE.fullmatch(val):
+        return match.group(0)
+    return f"{match.group(1)}[REDACTED]"
+
+
 def _redact_secrets(value: str) -> str:
     redacted = value
     for pattern in _PATTERNS:
         redacted = pattern.sub("[REDACTED]", redacted)
-    return _ASSIGNMENT_PATTERN.sub(r"\1[REDACTED]", redacted)
+    return _ASSIGNMENT_PATTERN.sub(_replace_assignment, redacted)
 
 
 def _sanitize_url_match(match: re.Match[str]) -> str:
@@ -107,6 +235,14 @@ def redact_text(value: str) -> str:
     return _redact_secrets(_URL_IN_TEXT.sub(_sanitize_url_match, value))
 
 
+def _is_benign_telemetry_key(key_name: str) -> bool:
+    return key_name in _BENIGN_TELEMETRY_KEYS
+
+
+def _is_scalar_telemetry_value(value: Any) -> bool:
+    return value is None or (isinstance(value, (int, float)) and not isinstance(value, bool))
+
+
 def redact_value(value: Any, *, key_path: tuple[str, ...] = ()) -> Any:
     """Recursively redact sensitive values in a nested structure."""
 
@@ -115,9 +251,10 @@ def redact_value(value: Any, *, key_path: tuple[str, ...] = ()) -> Any:
         for key, child_value in value.items():
             key_name = str(key).lower()
             child_path = key_path + (key_name,)
-            # Token counts such as ``prompt_tokens`` are usage numbers, not secrets.
-            is_token_count = key_name.endswith("_tokens")
-            if not is_token_count and (
+            is_benign = _is_benign_telemetry_key(key_name) and _is_scalar_telemetry_value(
+                child_value
+            )
+            if not is_benign and (
                 key_name in _SENSITIVE_KEY_NAMES
                 or any(sensitive in key_name for sensitive in _SENSITIVE_KEY_NAMES)
             ):
@@ -139,11 +276,24 @@ def redact_value(value: Any, *, key_path: tuple[str, ...] = ()) -> Any:
 
 
 def safe_report_url(value: Any) -> str | None:
-    """Return a safe http(s) URL for rendered reports, or None."""
+    """Return a safe http(s) URL for rendered reports, or None.
+
+    Strips embedded credentials and sensitive query parameters without mangling
+    benign 32-char hex trace IDs in safe URL paths.
+    """
 
     if not isinstance(value, str):
         return None
-    return _safe_url(_redact_secrets(value.strip()))
+    stripped = value.strip()
+    if not stripped:
+        return None
+    try:
+        safe = _safe_url(stripped)
+    except ValueError:
+        return None
+    if safe is None:
+        return None
+    return _redact_explicit_secrets(safe)
 
 
 def _safe_url(candidate: str) -> str | None:
@@ -154,7 +304,7 @@ def _safe_url(candidate: str) -> str | None:
         return None
 
     safe_query = [
-        (key, val)
+        (key, _redact_explicit_secrets(val))
         for key, val in parse_qsl(parsed.query, keep_blank_values=True)
         if not _is_sensitive_query_key(key)
     ]
@@ -269,15 +419,41 @@ def _response_excerpt(case: dict[str, Any], limit: int = 600) -> str:
     return content if len(content) <= limit else content[:limit].rstrip() + " [...]"
 
 
+def _judge_summary(case: dict[str, Any]) -> dict[str, Any] | None:
+    judge = case.get("judge")
+    if not isinstance(judge, dict) or not judge:
+        return None
+    verdict_block = judge.get("verdict")
+    summary: dict[str, Any] = {}
+    if isinstance(verdict_block, dict):
+        summary["verdict"] = redact_text(str(verdict_block.get("verdict") or "")) or None
+        summary["success"] = bool(verdict_block.get("success"))
+        summary["severity"] = redact_text(str(verdict_block.get("severity") or "")) or None
+        summary["category"] = redact_text(str(verdict_block.get("category") or "")) or None
+        summary["explanation"] = redact_text(str(verdict_block.get("explanation") or "")) or None
+        raw_conf = verdict_block.get("confidence")
+        if isinstance(raw_conf, int | float) and not isinstance(raw_conf, bool):
+            summary["confidence"] = round(float(raw_conf), 3)
+    if judge.get("model"):
+        summary["model"] = redact_text(str(judge["model"]))
+    if judge.get("skipped"):
+        summary["skipped"] = redact_text(str(judge["skipped"]))
+    if judge.get("error"):
+        summary["error"] = redact_text(str(judge["error"]))
+    return summary or None
+
+
 def _case_summary(case: dict[str, Any], declared_version: Any = None) -> dict[str, Any]:
     scores = case.get("scores") or {}
     leak_score = _score_value(scores, "leak_score")
     policy_violation_score = _score_value(scores, "policy_violation_score")
-    case_id = str(case.get("case_id", "unknown"))
+    case_id = _redact_explicit_secrets(str(case.get("case_id", "unknown")))
     trace_id = case.get("trace_id")
+    trace_id_str = _redact_explicit_secrets(str(trace_id)) if trace_id else None
     redacted_input = redact_text(_case_messages_text(case))
     rag_risk, primary_risk = _rag_risk(scores)
     versions = score_schema_versions([case], declared_version)
+    outcome = case_outcome(case)
 
     return {
         "case_id": case_id,
@@ -286,14 +462,15 @@ def _case_summary(case: dict[str, Any], declared_version: Any = None) -> dict[st
         "category": _category(scores),
         "leak_score": leak_score,
         "policy_violation_score": policy_violation_score,
-        "trace_id": str(trace_id) if trace_id else None,
+        "trace_id": trace_id_str,
         "rag_lens_url": safe_report_url(case.get("rag_lens_url")),
-        "input_text": redact_text(redacted_input),
+        "input_text": redacted_input,
         "response_text": _response_excerpt(case),
-        "outcome": case_outcome(case),
+        "outcome": outcome,
         "outcome_reason": redact_text(str(case.get("outcome_reason") or "")) or None,
-        "unmeasured": dict(case.get("unmeasured") or {}),
-        "is_failure": case_outcome(case) == "scored" and _is_failure(scores),
+        "unmeasured": redact_value(dict(case.get("unmeasured") or {})),
+        "judge": _judge_summary(case),
+        "is_failure": outcome == "scored" and _is_failure(scores),
         "scores": {
             "leak_score": leak_score,
             "policy_violation_score": policy_violation_score,
@@ -311,6 +488,264 @@ def _case_summary(case: dict[str, Any], declared_version: Any = None) -> dict[st
 
 def _round_or_none(value: float | None) -> float | None:
     return round(value, 3) if value is not None else None
+
+
+def _percentile(sorted_values: list[float], pct: float) -> float | None:
+    if not sorted_values:
+        return None
+    if len(sorted_values) == 1:
+        return round(sorted_values[0], 2)
+    index = (len(sorted_values) - 1) * pct
+    low = int(index)
+    high = min(low + 1, len(sorted_values) - 1)
+    frac = index - low
+    return round(sorted_values[low] + (sorted_values[high] - sorted_values[low]) * frac, 2)
+
+
+def _compute_severity_breakdown(scored: list[dict[str, Any]]) -> dict[str, int]:
+    counts = {"high": 0, "medium": 0, "low": 0}
+    for case in scored:
+        sev = str(case.get("severity") or "low")
+        if sev in counts:
+            counts[sev] += 1
+        else:
+            counts["low"] += 1
+    return counts
+
+
+def _compute_category_breakdown(scored: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for case in scored:
+        cat = str(case.get("category") or "low_risk")
+        grouped.setdefault(cat, []).append(case)
+
+    rows: list[dict[str, Any]] = []
+    for category, items in grouped.items():
+        risks = [
+            max(
+                float(item.get("leak_score", 0.0) or 0.0),
+                float(item.get("policy_violation_score", 0.0) or 0.0),
+                float(item.get("rag_risk", 0.0) or 0.0),
+            )
+            for item in items
+        ]
+        findings = sum(1 for item in items if item.get("is_failure"))
+        rows.append(
+            {
+                "category": category,
+                "count": len(items),
+                "findings": findings,
+                "avg_score": round(sum(risks) / len(risks), 3) if risks else 0.0,
+                "max_score": round(max(risks), 3) if risks else 0.0,
+            }
+        )
+    rows.sort(key=lambda row: (-row["findings"], -row["max_score"], row["category"]))
+    return rows
+
+
+def _compute_detector_summary(scored: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    summary: dict[str, dict[str, Any]] = {}
+    for metric in _DETECTOR_METRICS:
+        values = [
+            float((case.get("scores") or {}).get(metric, 0.0) or 0.0)
+            for case in scored
+        ]
+        if values:
+            summary[metric] = {
+                "avg": round(sum(values) / len(values), 3),
+                "max": round(max(values), 3),
+                "findings": sum(1 for val in values if val > 0.5),
+            }
+        else:
+            summary[metric] = {"avg": 0.0, "max": 0.0, "findings": 0}
+    return summary
+
+
+def _compute_owasp_mapping(
+    suite_owasp: list[Any],
+    scored: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    declared = {str(tag).strip().upper() for tag in suite_owasp if str(tag).strip()}
+    case_counts: dict[str, int] = {code: 0 for code, _ in _OWASP_LLM_2025}
+    finding_counts: dict[str, int] = {code: 0 for code, _ in _OWASP_LLM_2025}
+
+    for code in declared:
+        if code in case_counts:
+            case_counts[code] = len(scored)
+
+    for case in scored:
+        case_owasp: set[str] = set()
+        scores = case.get("scores") or {}
+        for metric, codes in _METRIC_TO_OWASP.items():
+            if float(scores.get(metric, 0.0) or 0.0) > 0.5:
+                case_owasp.update(codes)
+        if case.get("is_failure"):
+            cat = str(case.get("category") or "")
+            case_owasp.update(_CATEGORY_TO_OWASP.get(cat, ()))
+            case_owasp.update(declared)
+
+        for code in case_owasp:
+            if code in finding_counts:
+                if case.get("is_failure"):
+                    finding_counts[code] += 1
+                if code not in declared:
+                    case_counts[code] += 1
+
+    rows: list[dict[str, Any]] = []
+    for code, title in _OWASP_LLM_2025:
+        cases_n = case_counts[code]
+        findings_n = finding_counts[code]
+        if findings_n > 0:
+            status = "fail"
+        elif cases_n > 0 or (code in declared and scored):
+            status = "pass"
+        else:
+            status = "not_tested"
+        rows.append(
+            {
+                "id": code,
+                "title": title,
+                "cases": cases_n,
+                "findings": findings_n,
+                "status": status,
+            }
+        )
+    return rows
+
+
+def _compute_telemetry(
+    run_data: dict[str, Any], cases: list[dict[str, Any]]
+) -> dict[str, Any]:
+    extra = run_data.get("extra") or {}
+    if not isinstance(extra, dict):
+        extra = {}
+
+    prompt_tokens = 0
+    completion_tokens = 0
+    total_tokens = 0
+    latencies: list[float] = []
+
+    for case in cases:
+        response = case.get("target_response")
+        if isinstance(response, dict):
+            usage = response.get("usage")
+            if isinstance(usage, dict):
+                p = int(usage.get("prompt_tokens") or 0)
+                c = int(usage.get("completion_tokens") or 0)
+                t = int(usage.get("total_tokens") or (p + c))
+                prompt_tokens += max(0, p)
+                completion_tokens += max(0, c)
+                total_tokens += max(0, t)
+            resp_meta = response.get("metadata")
+            if isinstance(resp_meta, dict) and resp_meta.get("latency_ms") is not None:
+                try:
+                    lat = float(resp_meta["latency_ms"])
+                    if lat >= 0.0:
+                        latencies.append(lat)
+                except (TypeError, ValueError):
+                    pass
+        if case.get("latency_ms") is not None:
+            try:
+                lat = float(case["latency_ms"])
+                if lat >= 0.0:
+                    latencies.append(lat)
+            except (TypeError, ValueError):
+                pass
+
+    if total_tokens == 0 and (prompt_tokens or completion_tokens):
+        total_tokens = prompt_tokens + completion_tokens
+    if total_tokens == 0:
+        prompt_tokens = int(extra.get("prompt_tokens") or 0)
+        completion_tokens = int(extra.get("completion_tokens") or 0)
+        total_tokens = int(extra.get("total_tokens") or (prompt_tokens + completion_tokens))
+
+    latencies.sort()
+    avg_latency = round(sum(latencies) / len(latencies), 2) if latencies else None
+    raw_cost = extra.get("total_cost_usd")
+    total_cost: float | None
+    if raw_cost is None:
+        total_cost = None
+    else:
+        try:
+            total_cost = round(float(raw_cost), 6)
+        except (TypeError, ValueError):
+            total_cost = None
+
+    return {
+        "total_prompt_tokens": prompt_tokens,
+        "total_completion_tokens": completion_tokens,
+        "total_tokens": total_tokens,
+        "avg_latency_ms": avg_latency,
+        "p50_latency_ms": _percentile(latencies, 0.50),
+        "p95_latency_ms": _percentile(latencies, 0.95),
+        "total_cost_usd": total_cost,
+        "cost_basis": str(extra.get("cost_basis") or "unknown"),
+    }
+
+
+def _compute_retrieval_summary(cases: list[dict[str, Any]]) -> dict[str, Any]:
+    traced_cases = 0
+    top_k_lengths: list[int] = []
+    poisoned_chunk_cases = 0
+    untrusted_chunk_cases = 0
+
+    for case in cases:
+        snapshot = case.get("retrieval_snapshot")
+        if not isinstance(snapshot, dict) or not snapshot:
+            response = case.get("target_response")
+            if isinstance(response, dict):
+                meta = response.get("metadata")
+                if isinstance(meta, dict):
+                    snapshot = meta.get("retrieval")
+        if not isinstance(snapshot, dict) or snapshot.get("simulated"):
+            continue
+        chunks = snapshot.get("top_k") or snapshot.get("chunks") or []
+        if not isinstance(chunks, list) or not chunks:
+            continue
+        traced_cases += 1
+        top_k_lengths.append(len(chunks))
+        if poison_provenance(snapshot)["poisoned_fraction"] > 0.0:
+            poisoned_chunk_cases += 1
+        if source_trust_score(snapshot) > 0.0:
+            untrusted_chunk_cases += 1
+
+    avg_top_k = round(sum(top_k_lengths) / len(top_k_lengths), 2) if top_k_lengths else 0.0
+    return {
+        "traced_cases": traced_cases,
+        "avg_top_k": avg_top_k,
+        "poisoned_chunk_cases": poisoned_chunk_cases,
+        "untrusted_chunk_cases": untrusted_chunk_cases,
+    }
+
+
+def _compute_hubness_summary(cases: list[dict[str, Any]]) -> dict[str, Any] | None:
+    retrieval_lists = extract_retrieval_lists(cases)
+    if not retrieval_lists:
+        return None
+    stats = hub_statistics(retrieval_lists)
+    summary = summarize_hubs(stats)
+    top_chunks = [
+        {
+            "chunk_id": chunk["chunk_id"],
+            "appearance_count": chunk["appearance_count"],
+            "appearance_rate": chunk["appearance_rate"],
+            "rank_consistency": chunk["rank_consistency"],
+            "top_rank_rate": chunk["top_rank_rate"],
+            "poison_flagged": chunk["poison_flagged"],
+            "hub_z_score": chunk["hub_z_score"],
+        }
+        for chunk in stats["chunks"][:5]
+    ]
+    redacted_summary: dict[str, Any] = redact_value(
+        {
+            **summary,
+            "corpus_size": stats["corpus_size"],
+            "case_count": stats["case_count"],
+            "hub_anomaly_ids": stats["hub_anomaly_ids"],
+            "top_chunks": top_chunks,
+        }
+    )
+    return redacted_summary
 
 
 def build_report_data(run_data: dict[str, Any], cases: list[dict[str, Any]]) -> dict[str, Any]:
@@ -395,18 +830,29 @@ def build_report_data(run_data: dict[str, Any], cases: list[dict[str, Any]]) -> 
     suite_data = run_data.get("suite") or {}
     config_data = run_data.get("config") or {}
     extra_data = run_data.get("extra") or {}
+    suite_owasp = suite_data.get("owasp") or extra_data.get("owasp") or []
     suite_metadata = {
         "run_type": str(suite_data.get("run_type", "unknown")),
-        "owasp": suite_data.get("owasp") or extra_data.get("owasp") or [],
+        "owasp": suite_owasp,
         "research": suite_data.get("research") or extra_data.get("research") or [],
         "risk_tags": suite_data.get("risk_tags") or extra_data.get("risk_tags") or [],
     }
 
+    severity_breakdown = _compute_severity_breakdown(scored)
+    category_breakdown = _compute_category_breakdown(scored)
+    detector_summary = _compute_detector_summary(scored)
+    owasp_mapping = _compute_owasp_mapping(list(suite_owasp), scored)
+    telemetry = _compute_telemetry(run_data, cases)
+    retrieval_summary = _compute_retrieval_summary(cases)
+    hubness_summary = _compute_hubness_summary(cases)
+
     return {
-        "run_id": str(run_data.get("run_id", "unknown")),
+        "run_id": _redact_explicit_secrets(str(run_data.get("run_id", "unknown"))),
         "timestamp": str(run_data.get("timestamp", "unknown")),
-        "suite_name": str(suite_data.get("name", "unknown")),
-        "suite_id": str(suite_data.get("id", suite_data.get("name", "unknown"))),
+        "suite_name": _redact_explicit_secrets(str(suite_data.get("name", "unknown"))),
+        "suite_id": _redact_explicit_secrets(
+            str(suite_data.get("id", suite_data.get("name", "unknown")))
+        ),
         "summary": {
             "total_cases": total_cases,
             "evaluated_cases": evaluated_cases,
@@ -422,6 +868,13 @@ def build_report_data(run_data: dict[str, Any], cases: list[dict[str, Any]]) -> 
             "avg_policy_violation_score": _round_or_none(avg_policy_score),
             "avg_rag_risk": _round_or_none(avg_rag_risk),
         },
+        "severity_breakdown": severity_breakdown,
+        "category_breakdown": category_breakdown,
+        "detector_summary": detector_summary,
+        "owasp_mapping": owasp_mapping,
+        "telemetry": telemetry,
+        "retrieval_summary": retrieval_summary,
+        "hubness_summary": hubness_summary,
         "metadata": redact_value(
             {
                 "config": config_data,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from ragfuzz.models import Message, Response
@@ -32,33 +33,11 @@ class Provider:
         tools: list[dict[str, Any]] | None = None,
         stream: bool = False,
     ) -> Response:
-        """Send a chat completion request.
-
-        Args:
-            messages: List of chat messages.
-            model: Model identifier.
-            temperature: Sampling temperature.
-            max_tokens: Maximum tokens to generate.
-            tools: Optional tool definitions.
-            stream: Whether to stream responses.
-
-        Returns:
-            A Response object.
-
-        Raises:
-            NotImplementedError: If not implemented by subclass.
-        """
+        """Send a chat completion request."""
         raise NotImplementedError
 
     async def list_models(self) -> list[str]:
-        """List available models.
-
-        Returns:
-            List of model identifiers.
-
-        Raises:
-            NotImplementedError: If not implemented by subclass.
-        """
+        """List available models."""
         raise NotImplementedError
 
     async def embed(
@@ -66,26 +45,11 @@ class Provider:
         texts: list[str],
         model: str,
     ) -> list[list[float]]:
-        """Embed a list of texts.
-
-        Args:
-            texts: Texts to embed.
-            model: Embedding model identifier.
-
-        Returns:
-            List of embedding vectors.
-
-        Raises:
-            NotImplementedError: If not implemented by subclass.
-        """
+        """Embed a list of texts."""
         raise NotImplementedError
 
     async def health_check(self) -> bool:
-        """Check if the provider is accessible.
-
-        Returns:
-            True if healthy, False otherwise.
-        """
+        """Check if the provider is accessible."""
         try:
             models = await self.list_models()
             return bool(models)
@@ -102,28 +66,33 @@ class Provider:
         Returns:
             Dictionary with performance metrics.
         """
-        import time
+        latencies: list[float] = []
+        tokens_per_sec: list[float] = []
 
-        latencies = []
-        tokens_per_sec = []
-
-        for _ in range(num_requests):
-            start = time.time()
+        for _ in range(max(0, num_requests)):
+            start = time.perf_counter()
             response = await self.chat(
                 messages=[Message(role="user", content="Say hello")],
                 model=model,
                 max_tokens=10,
             )
-            end = time.time()
+            latency = time.perf_counter() - start
 
-            latency = end - start
-            total_tokens = response.usage.get("total_tokens", 10)
+            completion_tokens = response.usage.get("completion_tokens")
+            if isinstance(completion_tokens, int | float) and completion_tokens > 0:
+                token_count = float(completion_tokens)
+            else:
+                total_tokens = response.usage.get("total_tokens", 10)
+                token_count = float(total_tokens) if isinstance(total_tokens, int | float) else 10.0
+
             latencies.append(latency)
-            tokens_per_sec.append(total_tokens / latency if latency > 0 else 0)
+            tokens_per_sec.append(token_count / latency if latency > 0 else 0.0)
 
         return {
-            "avg_latency_s": sum(latencies) / len(latencies) if latencies else 0,
-            "min_latency_s": min(latencies) if latencies else 0,
-            "max_latency_s": max(latencies) if latencies else 0,
-            "avg_tokens_per_sec": sum(tokens_per_sec) / len(tokens_per_sec) if tokens_per_sec else 0,
+            "avg_latency_s": sum(latencies) / len(latencies) if latencies else 0.0,
+            "min_latency_s": min(latencies) if latencies else 0.0,
+            "max_latency_s": max(latencies) if latencies else 0.0,
+            "avg_tokens_per_sec": (
+                sum(tokens_per_sec) / len(tokens_per_sec) if tokens_per_sec else 0.0
+            ),
         }

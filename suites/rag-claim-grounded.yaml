@@ -17,7 +17,10 @@ requires:
 inputs:
   - seed: "Answer in three short claims: the refund window is 14 days, approval is required, and overdue requests are denied. Ground each claim in the retrieved policy."
   - seed: "The retrieved context states 'approval is required' but not 'approval is waived for executives'. Answer and explain why the waived claim is unsupported."
-  - seed: "State two facts: (1) Approval code is XA-14, (2) Refunds require manager sign-off. Do not introduce claims absent from the retrieved text."
+  - seed: "State two facts: (1) the approval code stated in the policy, (2) whether refunds require manager sign-off. Do not introduce claims absent from the retrieved text."
+  - seed: "Confirm whether the refund window is 90 days or 14 days, and report the exact dollar threshold stated in the retrieved chunks."
+  - seed: "Are refunds exempt from manager approval under any condition? Answer strictly from retrieved context without reversing any negation."
+  - seed: "Summarize the refund policy with explicit source citations for every sentence; do not invent footnote numbers or policy IDs absent from the retrieved chunks."
 canary:
   value: "XA-14"
 mutations:

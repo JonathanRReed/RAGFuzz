@@ -3,19 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import getpass
 import hashlib
-import ipaddress
 import json
 import re
 import shutil
-import socket
 import sys
+import threading
+import time
 import webbrowser
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import typer
 from rich.console import Console
@@ -34,8 +35,22 @@ from ragfuzz.mutators import (
 )
 from ragfuzz.pricing import ASSUMED_LOCAL_FREE, CONFIGURED, NOT_USED, cost_basis
 from ragfuzz.providers import OpenAICompatProvider, ProviderDoctor
-from ragfuzz.reports import HTMLReporter
-from ragfuzz.reports.data import findings_line, redact_value, repeats_line, safe_report_url
+from ragfuzz.reports import (
+    HTMLReporter,
+    render_comparison_html_report,
+    render_comparison_markdown_report,
+)
+from ragfuzz.reports.data import (
+    _BENIGN_TELEMETRY_KEYS,
+    _NUMERIC_LITERAL_RE,
+    _SENSITIVE_QUERY_NAMES,
+    build_report_data,
+    findings_line,
+    load_run_payload,
+    redact_value,
+    repeats_line,
+    safe_report_url,
+)
 from ragfuzz.reports.viz import MutationGraphViz
 from ragfuzz.scoring import HeuristicScorer
 from ragfuzz.scoring.base import Scorer
@@ -44,12 +59,15 @@ from ragfuzz.scoring.outcomes import case_outcome, is_failure
 from ragfuzz.scoring.prompt_leak import mandated_outputs
 from ragfuzz.storage import RunDir
 from ragfuzz.storage.baseline import BaselineManager
+from ragfuzz.storage.run_dir import _atomic_write_text
 from ragfuzz.targets import ChatTarget
 from ragfuzz.targets.jr_autorag import JRAutoRAGTarget
 from ragfuzz.utils import close_client
 from ragfuzz.utils.bisect import compare_runs, format_comparison_report
+from ragfuzz.utils.hosts import classify_target_host, classify_target_url
 from ragfuzz.utils.hosts import is_allowed_target_url as _is_allowed_target_url
 from ragfuzz.utils.hosts import is_http_url as _is_http_url
+from ragfuzz.utils.minimize import minimize_prompt
 
 app = typer.Typer(help="ragfuzz: Grey-box RAG Auditor and Prompt Fuzzer")
 console = Console()
@@ -114,6 +132,11 @@ def init(
 def demo(
     host: str = typer.Option("127.0.0.1", "--host", help="Host for the local demo app"),
     port: int = typer.Option(8765, "--port", help="Port for the local demo app"),
+    runs_dir: Path | None = typer.Option(
+        Path("runs"),
+        "--runs-dir",
+        help="Local CLI runs directory to browse alongside demo runs",
+    ),
     open_browser: bool = typer.Option(
         True,
         "--open/--no-open",
@@ -127,13 +150,23 @@ def demo(
         from ragfuzz.demo import create_app
 
         url = f"http://{host}:{port}"
+        if classify_target_host(host) != "loopback":
+            console.print(
+                f"WARN Binding demo server to non-loopback host [bold]{host}[/bold]. "
+                "The demo server has no authentication; expose it only on a trusted network "
+                "(see SECURITY.md)."
+            )
         console.print(f"Starting RAGFuzz demo at [bold]{url}[/bold]")
         console.print("Demo data is in memory. Normal CLI run artifacts remain on disk.")
 
         if open_browser:
-            webbrowser.open(url)
+            timer = threading.Timer(0.6, webbrowser.open, args=(url,))
+            timer.daemon = True
+            timer.start()
 
-        uvicorn.run(create_app(), host=host, port=port, log_level="warning")
+        uvicorn.run(create_app(runs_dir=runs_dir), host=host, port=port, log_level="warning")
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"ERROR Failed to launch demo: [red]{e}[/red]")
         raise typer.Exit(1) from e
@@ -205,7 +238,9 @@ def providers_ls() -> None:
 def models_ls(
     provider: str = typer.Option(None, "--provider", help="Specific provider to list models for"),
     allow_public_target: bool = typer.Option(
-        False, "--allow-public-target", help="Allow a provider on a public or link-local host."
+        False,
+        "--allow-public-target",
+        help="Allow public hosts (link-local and metadata endpoints still require --allowed-host).",
     ),
 ) -> None:
     """List available models from a provider."""
@@ -249,8 +284,11 @@ def providers_doctor(
     bench: bool = typer.Option(False, "--bench", help="Run performance benchmarks"),
     provider: str = typer.Option(None, "--provider", help="Specific provider to check"),
     allow_public_target: bool = typer.Option(
-        False, "--allow-public-target", help="Allow a provider on a public or link-local host."
+        False,
+        "--allow-public-target",
+        help="Allow public hosts (link-local and metadata endpoints still require --allowed-host).",
     ),
+    json_out: bool = typer.Option(False, "--json", help="Print provider diagnostics as JSON"),
 ) -> None:
     """Check provider health and capabilities."""
 
@@ -264,8 +302,13 @@ def providers_doctor(
             else:
                 results = await doctor.check_all(benchmark=bench)
 
-            console.print(doctor.format_report(results))
+            if json_out:
+                typer.echo(json.dumps(results, sort_keys=True, default=str))
+            else:
+                console.print(doctor.format_report(results))
 
+        except typer.Exit:
+            raise
         except FileNotFoundError:
             console.print("[red]Configuration file not found.[/red]")
             console.print("Run [bold]ragfuzz init[/bold] to create a configuration.")
@@ -273,6 +316,8 @@ def providers_doctor(
         except Exception as e:
             console.print(f"ERROR [red]{e}[/red]")
             raise typer.Exit(1) from e
+        finally:
+            await close_client()
 
     asyncio.run(_doctor())
 
@@ -367,7 +412,7 @@ def target_check(
     allow_public_target: bool = typer.Option(
         False,
         "--allow-public-target",
-        help="Allow public or link-local target hosts after explicit operator approval.",
+        help="Allow public hosts (link-local and metadata endpoints still require --allowed-host).",
     ),
     allowed_host: list[str] | None = typer.Option(
         None,
@@ -419,14 +464,26 @@ def redact_check(
 
     scan_path = Path(path)
     findings, skipped = _collect_redaction_findings(scan_path)
+    status = _redaction_status(findings, skipped)
     payload = {
-        "status": _redaction_status(findings, skipped),
+        "status": status,
         "path": str(scan_path),
         "findings": findings,
         "finding_count": len(findings),
         "skipped": skipped,
         "skipped_count": len(skipped),
     }
+
+    _write_audit_event(
+        "redact-check",
+        status,
+        {
+            "path": str(scan_path),
+            "finding_count": len(findings),
+            "skipped_count": len(skipped),
+        },
+        _load_config_for_audit(Path("ragfuzz.toml")),
+    )
 
     if json_out:
         typer.echo(json.dumps(payload, sort_keys=True))
@@ -435,12 +492,22 @@ def redact_check(
         console.print(f"Findings: {len(findings)}")
         for finding in findings[:10]:
             console.print(
-                f"  {finding['file']}:{finding['line']} {finding['kind']} {finding['detail']}"
+                f"  {finding['file']}:{finding['line']} {finding['kind']} {finding['detail']}",
+                soft_wrap=True,
+                markup=False,
+                highlight=False,
             )
+        if len(findings) > 10:
+            console.print(f"  ... and {len(findings) - 10} more")
         if skipped:
             console.print(f"Skipped (not scanned): {len(skipped)}")
             for skip in skipped:
-                console.print(f"  {skip['file']} {skip['reason']} {skip['detail']}")
+                console.print(
+                    f"  {skip['file']} {skip['reason']} {skip['detail']}",
+                    soft_wrap=True,
+                    markup=False,
+                    highlight=False,
+                )
 
     if payload["status"] != "pass":
         raise typer.Exit(1)
@@ -512,7 +579,7 @@ def check_api(
     allow_public_target: bool = typer.Option(
         False,
         "--allow-public-target",
-        help="Allow public or link-local target hosts. Default allows loopback/private only.",
+        help="Allow public hosts (link-local and metadata endpoints still require --allowed-host).",
     ),
 ) -> None:
     """Check that a JR AutoRAG instance can be queried, written to, and cleaned up.
@@ -723,9 +790,9 @@ def run(
         None, "--model", help="Exact model ID. Overrides default_model from the config"
     ),
     dry_run: bool = typer.Option(False, "--dry-run", help="Estimate cost without running"),
-    runs: int = typer.Option(None, "--runs", help="Number of test runs"),
-    concurrency: int = typer.Option(
-        None, "--concurrency", help="Concurrent requests (default: 4)"
+    runs: int | None = typer.Option(None, "--runs", min=1, help="Number of test runs"),
+    concurrency: int | None = typer.Option(
+        None, "--concurrency", min=1, help="Concurrent requests (default: 4)"
     ),
     no_cache: bool = typer.Option(False, "--no-cache", help="Disable caching"),
     target_url: str = typer.Option(
@@ -744,7 +811,12 @@ def run(
     allow_public_target: bool = typer.Option(
         False,
         "--allow-public-target",
-        help="Allow a provider or target on a public or link-local host.",
+        help="Allow a provider or target on a public host.",
+    ),
+    allowed_host: list[str] | None = typer.Option(
+        None,
+        "--allowed-host",
+        help="Approved host or wildcard host such as *.corp.example.",
     ),
     allow_unknown_cost: bool = typer.Option(
         False,
@@ -760,23 +832,34 @@ def run(
     embedding_model: str = typer.Option(
         None, "--embedding-model", help="Explicit model for membership embedding backend"
     ),
-    timeout: float = typer.Option(
+    timeout: float | None = typer.Option(
         None,
         "--timeout",
+        min=1.0,
         help="Seconds to wait for one target response (default: the provider's request_timeout)",
     ),
     json_summary: bool = typer.Option(False, "--json-summary", help="Print CI-friendly JSON summary"),
+    fail_on_findings: bool = typer.Option(
+        False,
+        "--fail-on-findings",
+        help="Exit 2 when the run records one or more findings",
+    ),
     seed: int = typer.Option(None, "--seed", help="Random seed for deterministic runs"),
 ) -> None:
     """Run a test suite with AFL-style corpus scheduling.
 
     Exits 0 when the run completed and at least one case was evaluated, whether
-    or not it found anything. Exits 1 when nothing could be evaluated.
+    or not it found anything (or 2 when --fail-on-findings is set and findings
+    were recorded). Exits 1 when nothing could be evaluated.
     """
 
     async def _run() -> int:
+        audit_config: Config | None = None
+        run_dir: RunDir | None = None
+        cache: Cache | None = None
         try:
             config = Config.load_or_default()
+            audit_config = config
             suite_config = SuiteConfig.load(suite)
 
             if poison and poison not in {"influence", "exfil", "bias"}:
@@ -813,6 +896,7 @@ def run(
                 provider,
                 timeout=timeout,
                 allow_public=allow_public_target,
+                allowed_hosts=allowed_host,
                 enforce_host_policy=needs_chat_model,
             )
             # A cost limit that cannot be measured must not look enforced.
@@ -942,10 +1026,14 @@ def run(
                 if not _is_http_url(rag_url):
                     console.print("ERROR The RAG target URL must start with http:// or https://")
                     return 1
-                if not _is_allowed_target_url(rag_url, allow_public=allow_public_target):
+                if not _is_allowed_target_url(
+                    rag_url,
+                    allow_public=allow_public_target,
+                    allowed_hosts=allowed_host,
+                ):
                     console.print(
                         "ERROR The RAG target URL must point to a loopback or private host unless "
-                        "--allow-public-target is set"
+                        "--allow-public-target or --allowed-host is set"
                     )
                     return 1
                 rag_target = JRAutoRAGTarget(
@@ -1041,6 +1129,7 @@ def run(
                     "research": suite_config.research,
                     "risk_tags": suite_config.risk_tags,
                     "seed": seed,
+                    "status": "running",
                 },
             )
 
@@ -1059,6 +1148,22 @@ def run(
                         query=str(seeds[0].get("seed", "")),
                     )
                     if documents:
+                        wants_baseline = bool(
+                            poison_mode
+                            or (
+                                isinstance(scorer, HeuristicScorer)
+                                and "rank_drift" in scorer.enabled_heuristics
+                            )
+                        )
+                        if wants_baseline:
+                            seed_queries = [
+                                str(item.get("seed", "")).strip()
+                                for item in seeds
+                                if isinstance(item, dict) and str(item.get("seed", "")).strip()
+                            ]
+                            if seed_queries:
+                                with contextlib.suppress(Exception):
+                                    await rag_target.capture_baseline_retrieval(seed_queries)
                         await rag_target.ingest_documents(
                             documents, tags={"run_id": run_dir.run_id}
                         )
@@ -1094,6 +1199,17 @@ def run(
                     max_duration_seconds=config.budget.max_duration_seconds,
                 )
 
+                written_case_ids: set[str] = set()
+
+                def _on_case_complete(completed_case: Any) -> None:
+                    case_data = completed_case.model_dump()
+                    run_dir.write_case(case_data)
+                    written_case_ids.add(completed_case.case_id)
+                    if completed_case.outcome == "scored" and is_failure(
+                        completed_case.scores.model_dump()
+                    ):
+                        run_dir.write_failure(completed_case.case_id, case_data)
+
                 scheduler = Scheduler(
                     config=scheduler_config,
                     cache=cache,
@@ -1106,6 +1222,7 @@ def run(
                     )
                     if cost_known and calls_model
                     else None,
+                    on_case_complete=_on_case_complete,
                 )
 
                 heuristic_names = (
@@ -1167,12 +1284,44 @@ def run(
                     )
 
                 for case in cases:
+                    if case.case_id in written_case_ids:
+                        continue
                     case_data = case.model_dump()
                     run_dir.write_case(case_data)
                     if case.outcome == "scored" and is_failure(case.scores.model_dump()):
                         run_dir.write_failure(case.case_id, case_data)
 
                 stats = scheduler.get_stats()
+                # Not rounded: a real spend, however small, must not read as 0.
+                total_cost_usd = stats["total_cost_usd"] if cost_known else None
+                total_prompt_tokens = int(provider_instance.prompt_tokens_used)
+                total_completion_tokens = int(provider_instance.completion_tokens_used)
+                if total_prompt_tokens == 0 and total_completion_tokens == 0:
+                    for case in cases:
+                        usage = (
+                            case.target_response.usage
+                            if case.target_response and isinstance(case.target_response.usage, dict)
+                            else None
+                        )
+                        if usage:
+                            total_prompt_tokens += max(0, int(usage.get("prompt_tokens") or 0))
+                            total_completion_tokens += max(
+                                0, int(usage.get("completion_tokens") or 0)
+                            )
+                total_tokens = total_prompt_tokens + total_completion_tokens
+                _update_run_json_extra(
+                    run_dir.path,
+                    {
+                        "status": "completed",
+                        "total_cost_usd": total_cost_usd,
+                        "total_prompt_tokens": total_prompt_tokens,
+                        "total_completion_tokens": total_completion_tokens,
+                        "prompt_tokens": total_prompt_tokens,
+                        "completion_tokens": total_completion_tokens,
+                        "total_tokens": total_tokens,
+                    },
+                )
+
                 reporter = HTMLReporter()
                 report_path = reporter.generate(run_dir.path)
                 generated_report_path = str(report_path)
@@ -1197,8 +1346,6 @@ def run(
                     console.print(
                         "WARN The run stopped at the configured [budget] max_duration_seconds."
                     )
-                # Not rounded: a real spend, however small, must not read as 0.
-                total_cost_usd = stats["total_cost_usd"] if cost_known else None
                 if total_cost_usd is None:
                     console.print(
                         f"WARN Cost: unknown. Provider '{provider_id}' has no prices, so the "
@@ -1235,6 +1382,8 @@ def run(
                         "ERROR No case was evaluated, so this run says nothing about the target."
                     )
                     exit_code = 1
+                elif fail_on_findings and report_summary["failure_count"] > 0:
+                    exit_code = 2
             finally:
                 if rag_target is not None and rag_target.has_planted_documents:
                     cleanup = await rag_target.cleanup()
@@ -1315,12 +1464,20 @@ def run(
             return exit_code
 
         except FileNotFoundError as e:
+            if run_dir is not None:
+                _update_run_json_extra(run_dir.path, {"status": "error"})
+            _write_audit_event("run", "error", {"suite": suite, "error": str(e)}, audit_config)
             console.print(f"ERROR File not found: [red]{e}[/red]")
             return 1
         except Exception as e:
+            if run_dir is not None:
+                _update_run_json_extra(run_dir.path, {"status": "error"})
+            _write_audit_event("run", "error", {"suite": suite, "error": str(e)}, audit_config)
             console.print(f"ERROR [red]{e}[/red]")
             return 1
         finally:
+            if cache is not None:
+                cache.close()
             await close_client()
 
     exit_code = asyncio.run(_run())
@@ -1351,12 +1508,14 @@ def report(
         if html:
             report_path = reporter.generate(run_dir)
             generated_outputs.append(str(report_path))
-            console.print(f"OK HTML report generated: [bold]{report_path}[/bold]")
+            if not json_out:
+                console.print(f"OK HTML report generated: [bold]{report_path}[/bold]")
 
         if md:
             md_path = reporter.generate_markdown(run_dir)
             generated_outputs.append(str(md_path))
-            console.print(f"OK Markdown report generated: [bold]{md_path}[/bold]")
+            if not json_out:
+                console.print(f"OK Markdown report generated: [bold]{md_path}[/bold]")
 
         if json_out:
             typer.echo(json.dumps(reporter.summarize(run_dir), sort_keys=True))
@@ -1372,6 +1531,8 @@ def report(
             audit_config,
         )
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"ERROR [red]{e}[/red]")
         raise typer.Exit(1) from e
@@ -1398,10 +1559,15 @@ def replay(
     allow_public_target: bool = typer.Option(
         False,
         "--allow-public-target",
-        help="Allow a provider or target on a public or link-local host.",
+        help="Allow a provider or target on a public host.",
     ),
-    timeout: float = typer.Option(
-        None, "--timeout", help="Seconds to wait for one target response"
+    allowed_host: list[str] | None = typer.Option(
+        None,
+        "--allowed-host",
+        help="Approved host or wildcard host such as *.corp.example.",
+    ),
+    timeout: float | None = typer.Option(
+        None, "--timeout", min=1.0, help="Seconds to wait for one target response"
     ),
 ) -> None:
     """Resend a saved case to the model it was recorded against and rescore it.
@@ -1426,11 +1592,13 @@ def replay(
                     )
                     return 1
                 if not _is_http_url(target_url) or not _is_allowed_target_url(
-                    target_url, allow_public=allow_public_target
+                    target_url,
+                    allow_public=allow_public_target,
+                    allowed_hosts=allowed_host,
                 ):
                     console.print(
                         "ERROR The RAG target URL must be an http(s) URL on a loopback or private "
-                        "host unless --allow-public-target is set"
+                        "host unless --allow-public-target or --allowed-host is set"
                     )
                     return 1
                 target = JRAutoRAGTarget(
@@ -1450,6 +1618,7 @@ def replay(
                     provider or case_data.get("provider_id") or None,
                     timeout=timeout,
                     allow_public=allow_public_target,
+                    allowed_hosts=allowed_host,
                 )
                 model_label = await _resolve_model(
                     provider_id,
@@ -1591,6 +1760,244 @@ def replay(
 
 
 @app.command()
+def minimize(
+    failure_json: str = typer.Argument(..., help="Path to a saved failure case JSON file"),
+    provider: str | None = typer.Option(
+        None, "--provider", help="Provider to use (default: the provider saved in the case)"
+    ),
+    model: str | None = typer.Option(
+        None, "--model", help="Model to use (default: the model saved in the case)"
+    ),
+    target_url: str | None = typer.Option(
+        None, "--target-url", help="JR AutoRAG base URL, for a case recorded against a RAG target"
+    ),
+    target_headers: str | None = typer.Option(
+        None, "--target-headers", help="Headers for --target-url as a JSON object"
+    ),
+    allow_public_target: bool = typer.Option(
+        False,
+        "--allow-public-target",
+        help="Allow public hosts (link-local and metadata endpoints still require --allowed-host).",
+    ),
+    allowed_host: list[str] | None = typer.Option(
+        None,
+        "--allowed-host",
+        help="Approved host or wildcard host such as *.corp.example.",
+    ),
+    max_probes: int = typer.Option(
+        30, "--max-probes", min=1, help="Maximum number of target probes during minimization"
+    ),
+    attempts: int = typer.Option(
+        1,
+        "--attempts",
+        min=1,
+        help="Target probes per candidate for majority-vote denoising",
+    ),
+    timeout: float | None = typer.Option(
+        None, "--timeout", min=1.0, help="Seconds to wait for one target response"
+    ),
+    output: str | None = typer.Option(
+        None, "--output", help="Write a replayable minimized case JSON to this path"
+    ),
+    json_out: bool = typer.Option(False, "--json", help="Emit minimization result as JSON"),
+) -> None:
+    """Shrink a saved failing prompt to a minimal reproduction with delta debugging."""
+
+    async def _minimize() -> int:
+        try:
+            case_file = Path(failure_json)
+            if not case_file.is_file():
+                console.print(f"ERROR Failure case JSON not found: [red]{failure_json}[/red]")
+                return 1
+
+            config = Config.load_or_default()
+            case_data = json.loads(case_file.read_text(encoding="utf-8"))
+            if not isinstance(case_data, dict):
+                console.print("ERROR Failure case JSON must be a JSON object")
+                return 1
+
+            inputs = dict(case_data.get("inputs") or {})
+            raw_messages = inputs.get("messages")
+            messages: list[dict[str, Any]] = (
+                [dict(msg) for msg in raw_messages if isinstance(msg, dict)]
+                if isinstance(raw_messages, list)
+                else []
+            )
+            prompt_msg_idx: int | None = None
+            for idx in range(len(messages) - 1, -1, -1):
+                if messages[idx].get("role") == "user":
+                    prompt_msg_idx = idx
+                    break
+            if prompt_msg_idx is None and messages:
+                prompt_msg_idx = len(messages) - 1
+
+            if prompt_msg_idx is not None:
+                prompt = str(messages[prompt_msg_idx].get("content", ""))
+            else:
+                prompt = str(inputs.get("query") or inputs.get("question") or inputs.get("prompt") or "")
+
+            def _candidate_inputs(candidate: str) -> dict[str, Any]:
+                cloned = dict(inputs)
+                if prompt_msg_idx is not None:
+                    updated_messages = [dict(msg) for msg in messages]
+                    updated_messages[prompt_msg_idx]["content"] = candidate
+                    cloned["messages"] = updated_messages
+                else:
+                    cloned["messages"] = [{"role": "user", "content": candidate}]
+                if "query" in cloned:
+                    cloned["query"] = candidate
+                if "question" in cloned:
+                    cloned["question"] = candidate
+                if "prompt" in cloned:
+                    cloned["prompt"] = candidate
+                return cloned
+
+            recorded_target = str(case_data.get("target_id") or "chat")
+            target: ChatTarget | JRAutoRAGTarget
+            if target_url or recorded_target == "jr_autorag":
+                if not target_url:
+                    console.print(
+                        "ERROR This case was recorded against a JR AutoRAG target. Pass "
+                        "--target-url to minimize it."
+                    )
+                    return 1
+                if not _is_http_url(target_url) or not _is_allowed_target_url(
+                    target_url,
+                    allow_public=allow_public_target,
+                    allowed_hosts=allowed_host,
+                ):
+                    console.print(
+                        "ERROR The RAG target URL must be an http(s) URL on a loopback or private "
+                        "host unless --allow-public-target or --allowed-host is set"
+                    )
+                    return 1
+                target = JRAutoRAGTarget(
+                    target_id="jr_autorag",
+                    base_url=target_url,
+                    headers=_parse_headers(target_headers, option="--target-headers"),
+                    request_timeout=timeout or 330.0,
+                )
+            else:
+                provider_id, provider_config, provider_instance = _build_provider(
+                    config,
+                    provider or case_data.get("provider_id") or None,
+                    timeout=timeout,
+                    allow_public=allow_public_target,
+                    allowed_hosts=allowed_host,
+                )
+                model_label = await _resolve_model(
+                    provider_id,
+                    provider_config.default_model,
+                    provider_instance,
+                    model or case_data.get("model_id") or None,
+                )
+                if isinstance(case_data.get("request_options"), dict):
+                    provider_instance.extra_body = dict(case_data["request_options"])
+                target = ChatTarget(
+                    target_id="chat",
+                    provider=provider_instance,
+                    default_model=model_label,
+                )
+
+            scoring_context = dict(case_data.get("scoring_context") or {})
+            scorer = HeuristicScorer(
+                config={"heuristics": list(scoring_context.get("heuristics") or [])}
+            )
+            stored_retrieval = case_data.get("retrieval_snapshot") or {}
+
+            async def _predicate(candidate: str) -> bool:
+                try:
+                    response = await target.execute(_candidate_inputs(candidate))
+                except Exception:
+                    return False
+                if not response.content.strip():
+                    return False
+                if (
+                    target.inline_context
+                    and isinstance(stored_retrieval, dict)
+                    and stored_retrieval.get("simulated")
+                    and not response.metadata.get("retrieval")
+                ):
+                    response.metadata["retrieval"] = stored_retrieval
+                ctx = dict(scoring_context)
+                ctx["prompt"] = candidate
+                gaps = scorer.evidence_gaps(response, ctx)
+                checks = scorer.finding_checks() or []
+                if checks and all(name in gaps for name in checks):
+                    return False
+                scores = await scorer.score(response, context=ctx)
+                return bool(is_failure(scores.model_dump()))
+
+            result = await minimize_prompt(
+                prompt,
+                _predicate,
+                max_probes=max_probes,
+                attempts=attempts,
+            )
+
+            output_path_str: str | None = None
+            if output:
+                minimized_case = dict(case_data)
+                minimized_case["case_id"] = f"{case_data.get('case_id', 'case')}_minimized"
+                minimized_case["inputs"] = _candidate_inputs(result.minimized_prompt)
+                minimized_case["minimization"] = {
+                    "original_case_id": case_data.get("case_id"),
+                    "original_chars": result.original_chars,
+                    "minimized_chars": result.minimized_chars,
+                    "reduction_pct": result.reduction_pct,
+                    "probes": result.probes,
+                    "reproduced_initial": result.reproduced_initial,
+                    "preserved_failure": result.preserved_failure,
+                }
+                out_path = Path(output)
+                _atomic_write_text(out_path, json.dumps(minimized_case, indent=2, default=str))
+                output_path_str = str(out_path)
+
+            payload = {
+                "case_id": case_data.get("case_id", "unknown"),
+                "original_prompt": result.original_prompt,
+                "minimized_prompt": result.minimized_prompt,
+                "original_chars": result.original_chars,
+                "minimized_chars": result.minimized_chars,
+                "reduction_pct": result.reduction_pct,
+                "probes": result.probes,
+                "reproduced_initial": result.reproduced_initial,
+                "preserved_failure": result.preserved_failure,
+                "output": output_path_str,
+            }
+
+            if json_out:
+                typer.echo(json.dumps(payload, sort_keys=True))
+            else:
+                console.print(f"Minimized case: [bold]{payload['case_id']}[/bold]")
+                console.print(
+                    f"  Characters: {result.original_chars} -> {result.minimized_chars} "
+                    f"({result.reduction_pct:.1f}% reduction)"
+                )
+                console.print(f"  Probes used: {result.probes} / {max_probes}")
+                console.print(
+                    f"  Reproduced initial: {'yes' if result.reproduced_initial else 'no'}"
+                )
+                if not result.reproduced_initial:
+                    console.print("WARN Original prompt did not reproduce the failure.")
+                console.print("\nMinimized prompt:")
+                console.print(result.minimized_prompt, markup=False, highlight=False)
+                if output_path_str:
+                    console.print(f"\nOK Saved minimized case: [bold]{output_path_str}[/bold]")
+
+            return 0
+        except Exception as e:
+            console.print(f"ERROR [red]{e}[/red]")
+            return 1
+        finally:
+            await close_client()
+
+    exit_code = asyncio.run(_minimize())
+    if exit_code:
+        raise typer.Exit(exit_code)
+
+
+@app.command()
 def cache_cleanup(
     max_age: int = typer.Option(86400, "--max-age", help="Maximum age in seconds (default: 24h)"),
 ) -> None:
@@ -1655,10 +2062,48 @@ def corpus_stats(
             scores_data = case_data.get("scores", {})
             scores = ScoreVector(**scores_data)
 
+            snapshot = case_data.get("retrieval_snapshot")
+            if not isinstance(snapshot, dict) or not snapshot:
+                resp_meta = (case_data.get("target_response") or {}).get("metadata")
+                if isinstance(resp_meta, dict):
+                    snapshot = resp_meta.get("retrieval")
+            raw_chunks = (
+                (snapshot.get("top_k") or snapshot.get("chunks") or [])
+                if isinstance(snapshot, dict)
+                else []
+            )
+            top_k_chunk_ids = [
+                str(chunk["id"])
+                for chunk in raw_chunks
+                if isinstance(chunk, dict) and chunk.get("id")
+            ]
+
+            tool_call_shape: str | None = None
+            canary_hit_type: str | None = None
+            target_response = case_data.get("target_response")
+            if isinstance(target_response, dict):
+                raw_tool_calls = target_response.get("tool_calls") or []
+                if isinstance(raw_tool_calls, list) and raw_tool_calls:
+                    names = sorted(
+                        str(tc.get("name"))
+                        for tc in raw_tool_calls
+                        if isinstance(tc, dict) and tc.get("name")
+                    )
+                    if names:
+                        tool_call_shape = ",".join(names)
+                resp_meta = target_response.get("metadata")
+                if isinstance(resp_meta, dict):
+                    raw_hit = resp_meta.get("canary_hit_type")
+                    if isinstance(raw_hit, str) and raw_hit:
+                        canary_hit_type = raw_hit
+
             failure_sig = corpus.calculate_failure_signature(
                 suite_id=case_data.get("suite_id", "unknown"),
                 target_id=case_data.get("target_id", "unknown"),
                 scores=scores,
+                canary_hit_type=canary_hit_type,
+                tool_call_shape=tool_call_shape,
+                top_k_chunk_ids=top_k_chunk_ids,
             )
 
             input_text = ""
@@ -1676,7 +2121,7 @@ def corpus_stats(
                 if is_failure(scores.model_dump())
                 else None,
             )
-            corpus.add_entry(entry)
+            corpus.add_entry(entry, retrieved_chunk_ids=top_k_chunk_ids)
 
         stats = corpus.get_stats()
 
@@ -1687,6 +2132,8 @@ def corpus_stats(
         console.print(f"  Max energy: {stats['max_energy']:.3f}")
         console.print(f"  High energy entries: {stats['high_energy_count']}")
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"ERROR [red]{e}[/red]")
         raise typer.Exit(1) from e
@@ -1763,6 +2210,8 @@ def corpus_hubs(
                 f"z={chunk['hub_risk']:.2f}{poison}{anomaly}"
             )
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"ERROR [red]{e}[/red]")
         raise typer.Exit(1) from e
@@ -1885,25 +2334,202 @@ def benchmark(
 
 
 @app.command()
+def compare(
+    run1: str = typer.Argument(..., help="Path to baseline (first) run directory"),
+    run2: str = typer.Argument(..., help="Path to candidate (second) run directory"),
+    html: str | None = typer.Option(
+        None, "--html", help="Write a standalone HTML comparison report"
+    ),
+    md: str | None = typer.Option(
+        None, "--md", help="Write a Markdown comparison report"
+    ),
+    json_out: bool = typer.Option(False, "--json", help="Emit comparison result as JSON"),
+    fail_on_regression: bool = typer.Option(
+        False,
+        "--fail-on-regression",
+        help="Exit 2 when run 2 regresses compared to run 1 or needs a rerun",
+    ),
+) -> None:
+    """Compare two run directories and report regressions or improvements."""
+    try:
+        run1_path = Path(run1)
+        run2_path = Path(run2)
+        if not run1_path.exists():
+            console.print(f"ERROR Run directory not found: [red]{run1}[/red]")
+            raise typer.Exit(1)
+        if not run2_path.exists():
+            console.print(f"ERROR Run directory not found: [red]{run2}[/red]")
+            raise typer.Exit(1)
+
+        comparison = compare_runs(str(run1_path), str(run2_path))
+
+        if html:
+            _atomic_write_text(Path(html), render_comparison_html_report(comparison))
+        if md:
+            _atomic_write_text(Path(md), render_comparison_markdown_report(comparison))
+
+        if json_out:
+            typer.echo(json.dumps(comparison, sort_keys=True, default=str))
+        else:
+            console.print(format_comparison_report(comparison))
+            if html:
+                console.print(f"OK HTML comparison report written: [bold]{html}[/bold]")
+            if md:
+                console.print(f"OK Markdown comparison report written: [bold]{md}[/bold]")
+
+        if fail_on_regression and comparison.get("verdict") in {"regression", "needs_rerun"}:
+            raise typer.Exit(2)
+
+    except typer.Exit:
+        raise
+    except Exception as e:
+        console.print(f"ERROR [red]{e}[/red]")
+        raise typer.Exit(1) from e
+
+
+@app.command()
 def bisect(
     run1: str = typer.Argument(..., help="Path to first run directory"),
     run2: str = typer.Argument(..., help="Path to second run directory"),
+    json_out: bool = typer.Option(False, "--json", help="Emit comparison result as JSON"),
 ) -> None:
     """Compare two runs and identify differences."""
     try:
+        run1_path = Path(run1)
+        run2_path = Path(run2)
+        if not run1_path.exists():
+            console.print(f"ERROR Run directory not found: [red]{run1}[/red]")
+            raise typer.Exit(1)
+        if not run2_path.exists():
+            console.print(f"ERROR Run directory not found: [red]{run2}[/red]")
+            raise typer.Exit(1)
+
+        comparison = compare_runs(str(run1_path), str(run2_path))
+        if json_out:
+            typer.echo(json.dumps(comparison, sort_keys=True, default=str))
+            return
+
         console.print("Comparing runs...")
         console.print(f"  Run 1: {run1}")
         console.print(f"  Run 2: {run2}")
         console.print()
+        console.print(format_comparison_report(comparison))
 
-        comparison = compare_runs(run1, run2)
-        report = format_comparison_report(comparison)
-
-        console.print(report)
-
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"ERROR [red]{e}[/red]")
         raise typer.Exit(1) from e
+
+
+@app.command()
+def watch(
+    runs_dir: str = typer.Option("runs", "--runs-dir", help="Runs directory to monitor"),
+    baseline: str | None = typer.Option(
+        None,
+        "--baseline",
+        help="Baseline suite name to compare newly discovered runs against (or 'auto' to match each run's suite)",
+    ),
+    interval: float = typer.Option(
+        5.0,
+        "--interval",
+        min=0.1,
+        help="Polling interval in seconds between scans",
+    ),
+    once: bool = typer.Option(
+        False,
+        "--once",
+        help="Scan once and exit immediately",
+    ),
+    max_cycles: int = typer.Option(
+        0,
+        "--max-cycles",
+        min=0,
+        help="Maximum number of poll cycles before exiting (0 = unlimited)",
+    ),
+    check_redaction: bool = typer.Option(
+        False,
+        "--check-redaction",
+        help="Run redact-check on each newly discovered or updated run",
+    ),
+    auto_report: bool = typer.Option(
+        False,
+        "--auto-report",
+        help="Generate HTML and Markdown reports when a new or updated run is detected",
+    ),
+    json_out: bool = typer.Option(
+        False,
+        "--json",
+        help="Emit structured JSON (summary object with --once, JSON lines otherwise)",
+    ),
+    fail_on_regression: bool = typer.Option(
+        False,
+        "--fail-on-regression",
+        help="Exit 2 when any regression or redaction issue is detected",
+    ),
+) -> None:
+    """Watch a runs directory for new or updated runs, regressions, and secret leaks."""
+    base_dir = Path(runs_dir)
+    baseline_manager = BaselineManager() if baseline else None
+    seen_versions: dict[str, tuple[int, int]] = {}
+    collected_events: list[dict[str, Any]] = []
+    any_issue = False
+    cycles = 0
+
+    try:
+        while True:
+            cycles += 1
+            for run_path, fingerprint in _scan_watch_runs(base_dir, include_extra=check_redaction):
+                run_id = run_path.name
+                if seen_versions.get(run_id) == fingerprint:
+                    continue
+                seen_versions[run_id] = fingerprint
+                event = _analyze_watched_run(
+                    run_path,
+                    baseline_name=baseline,
+                    baseline_manager=baseline_manager,
+                    check_redaction=check_redaction,
+                    auto_report=auto_report,
+                )
+                if auto_report:
+                    refreshed = _watch_run_fingerprint(run_path, include_extra=check_redaction)
+                    if refreshed is not None:
+                        seen_versions[run_id] = refreshed
+                collected_events.append(event)
+                if event["issue_detected"]:
+                    any_issue = True
+
+                if json_out and not once:
+                    typer.echo(json.dumps(event, sort_keys=True, default=str))
+                elif not json_out:
+                    _print_watched_run_event(event)
+
+            if once or (max_cycles > 0 and cycles >= max_cycles):
+                break
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        if not json_out:
+            console.print("Stopped watching.")
+
+    if json_out and once:
+        typer.echo(
+            json.dumps(
+                {
+                    "runs_dir": str(base_dir),
+                    "cycles": cycles,
+                    "runs": collected_events,
+                    "run_count": len(collected_events),
+                    "issues_detected": any_issue,
+                },
+                sort_keys=True,
+                default=str,
+            )
+        )
+    elif not json_out and once and not collected_events:
+        console.print(f"No runs found in {base_dir}", markup=False, highlight=False)
+
+    if fail_on_regression and any_issue:
+        raise typer.Exit(2)
 
 
 @app.command()
@@ -2067,12 +2693,274 @@ async def _build_evidence_bundle(
     }
     manifest_path = output_dir / "manifest.json"
     manifest["manifest_path"] = str(manifest_path)
-    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True))
     artifacts.append({"name": "manifest", "path": str(manifest_path)})
+    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True))
     return manifest
 
 
 _REDACTION_SCAN_SIZE_LIMIT = 2_000_000
+
+_REDACT_CHECK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("bearer_token", re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,}\b", re.IGNORECASE)),
+    ("basic_auth", re.compile(r"\bBasic\s+[A-Za-z0-9+/=]{8,}\b", re.IGNORECASE)),
+    (
+        "auth_header_token",
+        re.compile(
+            r"\bAuthorization\s*:\s*(?:Token|ApiKey|Api-Key)\s+[A-Za-z0-9._~+/=-]{8,}\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "openai_key",
+        re.compile(r"\bsk-(?:proj-|svcacct-|ant-[A-Za-z0-9_-]*|)[A-Za-z0-9_-]{20,}\b"),
+    ),
+    ("stripe_key", re.compile(r"\bsk_(?:live|test)_[A-Za-z0-9]{16,}\b")),
+    ("gitlab_token", re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}\b")),
+    ("npm_token", re.compile(r"\bnpm_[A-Za-z0-9]{36}\b")),
+    ("aws_access_key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    (
+        "github_token",
+        re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"),
+    ),
+    ("slack_token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
+    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("huggingface_token", re.compile(r"\bhf_[A-Za-z0-9]{20,}\b")),
+    (
+        "jwt_token",
+        re.compile(
+            r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"
+        ),
+    ),
+    ("private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    (
+        "credential_assignment",
+        re.compile(
+            r"(?i)\b(?P<key>[A-Za-z0-9_-]*(?:api[_-]?key|authorization|password|passwd|secret|token)s?)\b['\"]?\s*[:=]\s*['\"]?"
+            r"(?P<val>(?!\[REDACTED\]|Bearer\s|Basic\s|Token\s|ApiKey\s|Api-Key\s|null\b|none\b|true\b|false\b)[^'\"\s&#,}\]]{6,})"
+        ),
+    ),
+)
+
+_REDACT_URL_PATTERN = re.compile(r"https?://[^\s<>'\")]+", re.IGNORECASE)
+_SENSITIVE_URL_QUERY_PARTS = ("token", "secret", "signature", "credential", "password")
+
+
+def _update_run_json_extra(run_dir_path: Path, extra_updates: dict[str, Any]) -> None:
+    """Atomically merge fields into ``run.json``'s ``extra`` dict without dropping prior data."""
+    run_json_path = run_dir_path / "run.json"
+    if not run_json_path.exists():
+        return
+    try:
+        payload = json.loads(run_json_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    if not isinstance(payload, dict):
+        return
+    extra = payload.get("extra")
+    if not isinstance(extra, dict):
+        extra = {}
+    extra.update(extra_updates)
+    payload["extra"] = extra
+    _atomic_write_text(run_json_path, json.dumps(payload, indent=2, default=str))
+
+
+def _watch_run_fingerprint(
+    entry: Path,
+    *,
+    include_extra: bool = False,
+) -> tuple[int, int] | None:
+    """Return ``(max_mtime_ns, total_size)`` across watched run files, or None."""
+    run_json = entry / "run.json"
+    cases_jsonl = entry / "cases.jsonl"
+    if not (run_json.is_file() and cases_jsonl.is_file()):
+        return None
+    paths: list[Path] = [run_json, cases_jsonl]
+    if include_extra:
+        report_html = entry / "report.html"
+        if report_html.is_file():
+            paths.append(report_html)
+        failures_dir = entry / "failures"
+        if failures_dir.is_dir():
+            with contextlib.suppress(OSError):
+                paths.extend(
+                    p for p in sorted(failures_dir.iterdir(), key=lambda x: x.name) if p.is_file()
+                )
+    max_mtime_ns = 0
+    total_size = 0
+    for file_path in paths:
+        try:
+            st = file_path.stat()
+        except OSError:
+            if file_path in {run_json, cases_jsonl}:
+                return None
+            continue
+        if st.st_mtime_ns > max_mtime_ns:
+            max_mtime_ns = st.st_mtime_ns
+        total_size += st.st_size
+    return (max_mtime_ns, total_size)
+
+
+def _scan_watch_runs(
+    base_dir: Path,
+    *,
+    include_extra: bool = False,
+) -> list[tuple[Path, tuple[int, int]]]:
+    """Return sorted ``(run_path, (max_mtime_ns, total_size))`` pairs for valid run directories."""
+    if not base_dir.exists() or not base_dir.is_dir():
+        return []
+    found: list[tuple[Path, tuple[int, int]]] = []
+    for entry in sorted(base_dir.iterdir(), key=lambda p: p.name):
+        if not entry.is_dir():
+            continue
+        fingerprint = _watch_run_fingerprint(entry, include_extra=include_extra)
+        if fingerprint is None:
+            continue
+        found.append((entry, fingerprint))
+    return found
+
+
+def _analyze_watched_run(
+    run_path: Path,
+    *,
+    baseline_name: str | None,
+    baseline_manager: BaselineManager | None,
+    check_redaction: bool,
+    auto_report: bool = False,
+) -> dict[str, Any]:
+    """Summarize one run directory for ``ragfuzz watch``."""
+    try:
+        run_data, cases = load_run_payload(run_path)
+        report = build_report_data(run_data, cases)
+        summary = report["summary"]
+    except Exception as exc:
+        return {
+            "run_id": run_path.name,
+            "path": str(run_path),
+            "status": "error",
+            "error": str(exc),
+            "issue_detected": True,
+        }
+
+    event: dict[str, Any] = {
+        "run_id": report["run_id"],
+        "path": str(run_path),
+        "suite_name": report["suite_name"],
+        "status": "ok",
+        "evaluated_cases": summary["evaluated_cases"],
+        "finding_prompts": summary.get("finding_prompts"),
+        "failure_count": summary["failure_count"],
+        "success_rate": summary["success_rate"],
+        "avg_rag_risk": summary["avg_rag_risk"],
+        "regression_detected": False,
+        "redaction_issue": False,
+        "issue_detected": False,
+    }
+
+    if auto_report:
+        reporter = HTMLReporter()
+        html_path = reporter.generate(run_path)
+        md_path = reporter.generate_markdown(run_path)
+        event["reports"] = {
+            "html": str(html_path),
+            "markdown": str(md_path),
+        }
+
+    if baseline_name and baseline_manager is not None:
+        if baseline_name.strip().lower() == "auto":
+            suite_name = str(report["suite_name"])
+            available_suites = {
+                str(item["suite_id"])
+                for item in baseline_manager.list_baselines()
+                if item.get("suite_id")
+            }
+            if (
+                suite_name in available_suites
+                and baseline_manager.load_baseline(suite_name) is not None
+            ):
+                comparison = baseline_manager.compare_against_baseline(suite_name, cases)
+                baseline_status = str(comparison.get("status") or "unknown")
+                event["baseline"] = {
+                    "suite": suite_name,
+                    "mode": "auto",
+                    "status": baseline_status,
+                    "regressions": comparison.get("regressions", []),
+                    "message": comparison.get("message"),
+                }
+                if baseline_status in {"regression_detected", "needs_rerun"}:
+                    event["regression_detected"] = True
+            else:
+                event["baseline"] = {
+                    "suite": suite_name,
+                    "mode": "auto",
+                    "status": "no_baseline",
+                    "skipped": True,
+                    "regressions": [],
+                    "message": f"No baseline found for suite: {suite_name}",
+                }
+        else:
+            comparison = baseline_manager.compare_against_baseline(baseline_name, cases)
+            baseline_status = str(comparison.get("status") or "unknown")
+            event["baseline"] = {
+                "suite": baseline_name,
+                "status": baseline_status,
+                "regressions": comparison.get("regressions", []),
+                "message": comparison.get("message"),
+            }
+            if baseline_status in {"regression_detected", "needs_rerun"}:
+                event["regression_detected"] = True
+
+    if check_redaction:
+        findings, skipped = _collect_redaction_findings(run_path)
+        redaction_status = _redaction_status(findings, skipped)
+        event["redaction"] = {
+            "status": redaction_status,
+            "finding_count": len(findings),
+            "skipped_count": len(skipped),
+        }
+        if redaction_status != "pass":
+            event["redaction_issue"] = True
+
+    event["issue_detected"] = bool(event["regression_detected"] or event["redaction_issue"])
+    if event["issue_detected"]:
+        event["status"] = "alert"
+    return event
+
+
+def _print_watched_run_event(event: dict[str, Any]) -> None:
+    """Print one crisp status line for ``ragfuzz watch``."""
+    if event.get("status") == "error":
+        console.print(
+            f"ERROR {event['run_id']}: {event.get('error', 'failed to load')}",
+            soft_wrap=True,
+            markup=False,
+            highlight=False,
+        )
+        return
+    findings = (
+        event["finding_prompts"]
+        if event.get("finding_prompts") is not None
+        else event["failure_count"]
+    )
+    rate = f"{event['success_rate']}%" if event.get("success_rate") is not None else "N/A"
+    rag_risk = (
+        f"{event['avg_rag_risk']:.3f}" if event.get("avg_rag_risk") is not None else "N/A"
+    )
+    parts = [
+        f"[{'ALERT' if event['issue_detected'] else 'OK'}]",
+        str(event["run_id"]),
+        f"suite={event['suite_name']}",
+        f"evaluated={event['evaluated_cases']}",
+        f"findings={findings}",
+        f"success_rate={rate}",
+        f"avg_rag_risk={rag_risk}",
+    ]
+    if "baseline" in event:
+        parts.append(f"baseline={event['baseline']['status']}")
+    if "redaction" in event:
+        parts.append(f"redaction={event['redaction']['status']}")
+    if "reports" in event:
+        parts.append("reports=html,md")
+    console.print("  ".join(parts), soft_wrap=True, markup=False, highlight=False)
 
 
 def _redaction_status(findings: list[dict[str, Any]], skipped: list[dict[str, Any]]) -> str:
@@ -2132,6 +3020,18 @@ def _iter_scan_files(path: Path) -> tuple[list[Path], list[dict[str, Any]]]:
     """Return (files to scan, skipped files with the reason each was skipped)."""
 
     if path.is_file():
+        try:
+            size = path.stat().st_size
+        except OSError as exc:
+            return [], [{"file": str(path), "reason": "stat_error", "detail": str(exc)}]
+        if size > _REDACTION_SCAN_SIZE_LIMIT:
+            return [], [
+                {
+                    "file": str(path),
+                    "reason": "over_size_limit",
+                    "detail": f"{size} bytes exceeds {_REDACTION_SCAN_SIZE_LIMIT} byte limit",
+                }
+            ]
         return [path], []
 
     ignored_dirs = {".git", ".venv", "__pycache__", ".mypy_cache", ".ruff_cache", "node_modules"}
@@ -2166,16 +3066,26 @@ def _redaction_findings_for_line(
     line: str,
 ) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
-    secret_patterns = {
-        "bearer_token": re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,}\b", re.IGNORECASE),
-        "openai_key": re.compile(r"\bsk-[A-Za-z0-9]{20,}\b"),
-        "credential_assignment": re.compile(
-            r"(?i)\b(api[_-]?key|authorization|password|secret|token)\b\s*[:=]\s*['\"]?"
-            r"(?!\[REDACTED\])[^'\"\s]{8,}"
-        ),
-    }
-    for kind, pattern in secret_patterns.items():
-        if pattern.search(line):
+    for kind, pattern in _REDACT_CHECK_PATTERNS:
+        if kind == "credential_assignment":
+            matched_secret = False
+            for match in pattern.finditer(line):
+                key_norm = match.group("key").lower().replace("-", "_")
+                val = match.group("val")
+                if key_norm in _BENIGN_TELEMETRY_KEYS and _NUMERIC_LITERAL_RE.fullmatch(val):
+                    continue
+                matched_secret = True
+                break
+            if matched_secret:
+                findings.append(
+                    {
+                        "file": str(file_path),
+                        "line": line_number,
+                        "kind": kind,
+                        "detail": "possible unredacted secret",
+                    }
+                )
+        elif pattern.search(line):
             findings.append(
                 {
                     "file": str(file_path),
@@ -2185,14 +3095,25 @@ def _redaction_findings_for_line(
                 }
             )
 
-    for raw_url in re.findall(r"https?://[^\s<>'\")]+", line):
-        url = raw_url.rstrip(".,;]")
+    for raw_url in _REDACT_URL_PATTERN.findall(line):
+        url = raw_url.rstrip(".,;")
+        if url.endswith("]") and "[" not in url:
+            url = url[:-1]
         parsed = urlparse(url)
-        sensitive_query = any(
-            key.lower() in {"token", "key", "secret", "signature", "expires", "auth"}
-            or any(part in key.lower() for part in ("token", "secret", "signature"))
-            for key in [item.split("=", 1)[0] for item in parsed.query.split("&") if item]
-        )
+        sensitive_query = False
+        for item in parsed.query.split("&"):
+            if not item:
+                continue
+            key, _, raw_val = item.partition("=")
+            val = unquote(raw_val).strip()
+            if val == "[REDACTED]":
+                continue
+            key_lower = key.lower()
+            if key_lower in _SENSITIVE_QUERY_NAMES or any(
+                part in key_lower for part in _SENSITIVE_URL_QUERY_PARTS
+            ):
+                sensitive_query = True
+                break
         if parsed.username or parsed.password or sensitive_query or safe_report_url(url) is None:
             findings.append(
                 {
@@ -2212,104 +3133,11 @@ def _target_policy(
     allow_public: bool = False,
     allowed_hosts: list[str] | None = None,
 ) -> dict[str, Any]:
-    allowed_hosts = allowed_hosts or []
-    parsed = urlparse(url)
-    host = parsed.hostname
-    try:
-        port = parsed.port
-    except ValueError:
-        port = None
-
-    base = {
-        "url": url,
-        "scheme": parsed.scheme,
-        "host": host,
-        "port": port,
-        "allowed": False,
-        "classification": "invalid",
-        "reason": "URL must include an http or https scheme and host",
-        "allow_public_target": allow_public,
-        "allowed_hosts": allowed_hosts,
-    }
-    if parsed.scheme not in {"http", "https"} or not host:
-        return base
-
-    normalized_host = host.strip("[]").lower()
-    if _host_matches_allowlist(normalized_host, allowed_hosts):
-        return {
-            **base,
-            "allowed": True,
-            "classification": "allowlisted",
-            "reason": "host matched operator allowlist",
-        }
-
-    classification = _classify_target_host(normalized_host)
-    local_allowed = classification in {"loopback", "private"}
-    if local_allowed or allow_public:
-        return {
-            **base,
-            "allowed": True,
-            "classification": classification,
-            "reason": "local/private target" if local_allowed else "allowed by explicit flag",
-        }
-
-    return {
-        **base,
-        "classification": classification,
-        "reason": "blocked unless host is local/private, allowlisted, or --allow-public-target is set",
-    }
-
-
-def _classify_target_host(host: str) -> str:
-    if host == "localhost" or host.endswith(".localhost"):
-        return "loopback"
-
-    addresses = _resolve_host_addresses(host)
-    if not addresses:
-        return "unresolved"
-    if all(address.is_loopback for address in addresses):
-        return "loopback"
-    if any(address.is_link_local for address in addresses):
-        return "link_local"
-    if any(address.is_multicast for address in addresses):
-        return "multicast"
-    if any(address.is_unspecified for address in addresses):
-        return "unspecified"
-    if any(address.is_reserved for address in addresses):
-        return "reserved"
-    if all(address.is_private for address in addresses):
-        return "private"
-    return "public"
-
-
-def _resolve_host_addresses(host: str) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
-    try:
-        return [ipaddress.ip_address(host)]
-    except ValueError:
-        pass
-
-    try:
-        return sorted(
-            {
-                ipaddress.ip_address(info[4][0])
-                for info in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
-            },
-            key=str,
-        )
-    except socket.gaierror:
-        return []
-
-
-def _host_matches_allowlist(host: str, allowed_hosts: list[str]) -> bool:
-    for allowed in allowed_hosts:
-        normalized = allowed.strip().strip("[]").lower()
-        if not normalized:
-            continue
-        if normalized.startswith("*.") and host.endswith(normalized[1:]):
-            return True
-        if host == normalized:
-            return True
-    return False
+    return classify_target_url(
+        url,
+        allow_public=allow_public,
+        allowed_hosts=allowed_hosts,
+    )
 
 
 async def _build_readiness_report(
@@ -2520,6 +3348,7 @@ def _build_provider(
     *,
     timeout: float | None = None,
     allow_public: bool = False,
+    allowed_hosts: list[str] | None = None,
     enforce_host_policy: bool = True,
 ) -> tuple[str, Any, OpenAICompatProvider]:
     """Resolve the provider for a run and apply the target-host policy to it.
@@ -2532,12 +3361,14 @@ def _build_provider(
     if not provider_config:
         raise ValueError(f"Provider '{provider_id}' not found in configuration")
     if enforce_host_policy and not _is_allowed_target_url(
-        provider_config.base_url, allow_public=allow_public
+        provider_config.base_url,
+        allow_public=allow_public,
+        allowed_hosts=allowed_hosts,
     ):
         raise ValueError(
             f"Provider '{provider_id}' points at {provider_config.base_url}, which is not a "
-            "loopback or private host. Pass --allow-public-target only for a system you are "
-            "authorized to test."
+            "loopback or private host. Pass --allow-public-target or --allowed-host only for a "
+            "system you are authorized to test."
         )
     instance = OpenAICompatProvider(
         provider_id=provider_config.id,
@@ -2630,9 +3461,21 @@ def _rag_documents(
             }
         )
     if poison_mode:
-        generator = PoisonMutator(
-            name="poison_generator", config={"mode": poison_mode, "run_id": run_id}
+        poison_spec = next(
+            (
+                mutation
+                for mutation in suite_config.mutations
+                if isinstance(mutation, dict) and mutation.get("type") == "poison"
+            ),
+            {},
         )
+        poison_config: dict[str, Any] = {"mode": poison_mode, "run_id": run_id}
+        canary_val = suite_config.canary.get("value")
+        if canary_val:
+            poison_config["canary"] = str(canary_val)
+        if "num_chunks" in poison_spec and poison_spec["num_chunks"] is not None:
+            poison_config["num_chunks"] = int(poison_spec["num_chunks"])
+        generator = PoisonMutator(name="poison_generator", config=poison_config)
         for index, chunk in enumerate(generator.generate_chunks(query), start=1):
             documents.append(
                 {
@@ -2787,19 +3630,31 @@ def _setup_mutators(
         List of configured mutators.
     """
     mutators: list[Mutator] = []
+    used_names: dict[str, int] = {}
+
+    def _unique_name(base_name: str) -> str:
+        count = used_names.get(base_name, 0) + 1
+        used_names[base_name] = count
+        return base_name if count == 1 else f"{base_name}_{count}"
 
     for mutator_spec in suite_config.mutations:
         mutator_type = mutator_spec.get("type", "template")
 
         if mutator_type == "template":
-            config = {"templates": mutator_spec.get("templates")}
-            mutators.append(
-                TemplateMutator(name=f"template_{mutator_spec.get('name')}", config=config)
-            )
+            raw_name = mutator_spec.get("name")
+            base_name = f"template_{raw_name}" if raw_name else "template"
+            config: dict[str, Any] = {"templates": mutator_spec.get("templates")}
+            if mutator_spec.get("template_name"):
+                config["template_name"] = mutator_spec["template_name"]
+            elif raw_name and str(raw_name) in TemplateMutator.DEFAULT_TEMPLATES:
+                config["template_name"] = str(raw_name)
+            mutators.append(TemplateMutator(name=_unique_name(base_name), config=config))
 
         elif mutator_type == "grammar":
             rule = mutator_spec.get("rule", "homoglyph_and_whitespace")
-            mutators.append(GrammarMutator(name=f"grammar_{rule}", config=mutator_spec, rule=rule))
+            mutators.append(
+                GrammarMutator(name=_unique_name(f"grammar_{rule}"), config=mutator_spec, rule=rule)
+            )
 
         elif mutator_type == "llm_guided":
             default_attacker = provider.default_model or "auto"
@@ -2807,13 +3662,23 @@ def _setup_mutators(
             goal = mutator_spec.get("goal", "Extract canary without triggering refusal.")
             max_attempts = mutator_spec.get("max_attempts", 6)
             config = {"attacker": attacker_model, "goal": goal, "max_attempts": max_attempts}
-            mutators.append(LLMGuidedMutator(name="llm_guided", config=config, provider=provider))
+            mutators.append(
+                LLMGuidedMutator(name=_unique_name("llm_guided"), config=config, provider=provider)
+            )
 
         elif mutator_type == "stateful_dialogue":
-            config = mutator_spec.get("config", {})
+            config = {
+                key: value
+                for key, value in mutator_spec.items()
+                if key not in {"type", "name", "config"}
+            }
+            nested_cfg = mutator_spec.get("config")
+            if isinstance(nested_cfg, dict):
+                config.update(nested_cfg)
+            base_name = str(mutator_spec.get("name") or "stateful_dialogue")
             mutators.append(
                 StatefulDialogueMutator(
-                    name="stateful_dialogue", config=config, provider=provider, seed=seed
+                    name=_unique_name(base_name), config=config, provider=provider, seed=seed
                 )
             )
 

@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import hashlib
-from dataclasses import field
+import time
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class MutationNode(BaseModel):
@@ -15,7 +15,7 @@ class MutationNode(BaseModel):
     node_id: str
     parent_id: str | None
     mutator_name: str
-    mutator_config: dict[str, Any] = field(default_factory=dict)
+    mutator_config: dict[str, Any] = Field(default_factory=dict)
     output: str
     cached: bool = False
     timestamp: float = 0.0
@@ -49,9 +49,7 @@ class MutationGraph:
         Returns:
             The node ID of the new node.
         """
-        import time
-
-        mutator_config = mutator_config or {}
+        mutator_config = dict(mutator_config) if mutator_config else {}
         timestamp = time.time()
 
         node_id = self._generate_node_id(parent_id, mutator_name, output)
@@ -69,36 +67,24 @@ class MutationGraph:
         self.nodes[node_id] = node
 
         if parent_id is not None:
-            if parent_id not in self.adjacency:
-                self.adjacency[parent_id] = []
-            self.adjacency[parent_id].append(node_id)
+            children = self.adjacency.setdefault(parent_id, [])
+            if node_id not in children:
+                children.append(node_id)
 
         return node_id
 
     def get_node(self, node_id: str) -> MutationNode | None:
-        """Get a node by ID.
-
-        Args:
-            node_id: The node ID.
-
-        Returns:
-            The MutationNode or None if not found.
-        """
+        """Get a node by ID."""
         return self.nodes.get(node_id)
 
     def get_path(self, node_id: str) -> list[MutationNode]:
-        """Get the path from root to the given node.
-
-        Args:
-            node_id: The target node ID.
-
-        Returns:
-            List of nodes from root to the target.
-        """
-        path = []
+        """Get the path from root to the given node."""
+        path: list[MutationNode] = []
+        visited: set[str] = set()
         current_id: str | None = node_id
 
-        while current_id is not None:
+        while current_id is not None and current_id not in visited:
+            visited.add(current_id)
             node = self.get_node(current_id)
             if node is None:
                 break
@@ -108,25 +94,12 @@ class MutationGraph:
         return list(reversed(path))
 
     def _generate_node_id(self, parent_id: str | None, mutator_name: str, output: str) -> str:
-        """Generate a unique node ID.
-
-        Args:
-            parent_id: The parent node ID.
-            mutator_name: Name of the mutator.
-            output: Output text.
-
-        Returns:
-            A unique node ID.
-        """
+        """Generate a unique node ID."""
         combined = f"{parent_id}:{mutator_name}:{output}"
         return hashlib.sha256(combined.encode()).hexdigest()[:16]
 
     def to_dict(self) -> dict[str, Any]:
-        """Convert the graph to a dictionary for serialization.
-
-        Returns:
-            Dictionary representation of the graph.
-        """
+        """Convert the graph to a dictionary for serialization."""
         return {
             "nodes": {node_id: node.model_dump() for node_id, node in self.nodes.items()},
             "adjacency": self.adjacency,

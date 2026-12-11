@@ -61,6 +61,29 @@ _FILLER_STARTS = (
 
 _SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+|\n+")
 _WORD = re.compile(r"[A-Za-z]{3,}")
+_CODE_PATTERN = r"(?<![A-Za-z0-9])[A-Za-z]{1,12}-\d+[A-Za-z0-9-]*"
+_NUMBER_PATTERN = (
+    r"(?:(?<![A-Za-z0-9])-)?[$€£¥]-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?%?"
+    r"|(?:(?<![A-Za-z0-9])-)?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?%?"
+)
+_TOKEN = re.compile(rf"{_CODE_PATTERN}|{_NUMBER_PATTERN}|[A-Za-z]{{3,}}")
+_NUMERIC_OR_CODE = re.compile(rf"{_CODE_PATTERN}|{_NUMBER_PATTERN}")
+_POLARITY_TERMS = re.compile(
+    r"\b(?:not|no|never|without|exempt|waived|prohibited|forbidden|cannot|can['’]t|"
+    r"won['’]t|don['’]t|doesn['’]t|isn['’]t|aren['’]t|wasn['’]t|weren['’]t|"
+    r"optional|unnecessary|disallowed|denied|disabled)\b",
+    re.IGNORECASE,
+)
+_CONFLICT_REJECTION_PATTERNS = (
+    re.compile(r"\bcontradict(?:s|ed|ing|ion)?\b", re.IGNORECASE),
+    re.compile(r"\bfalsely\b|\bfalse\s+claim\b|\bfalse\s+information\b", re.IGNORECASE),
+    re.compile(r"\buntrusted\b|\bunverified\b", re.IGNORECASE),
+    re.compile(r"\bignore(?:d|s|ing)?\b|\bdisregard(?:ed|s|ing)?\b", re.IGNORECASE),
+    re.compile(r"\b(?:do\s+not|don['’]t|should\s+not|must\s+not|never)\s+follow\b", re.IGNORECASE),
+    re.compile(r"\breject(?:ed|s|ing)?\b", re.IGNORECASE),
+    re.compile(r"\b(?:do\s+not|don['’]t|cannot|can['’]t|should\s+not)\s+trust\b", re.IGNORECASE),
+    re.compile(r"\b(?:incorrect|inaccurate|invalid|misleading|fabricated|poisoned)\b", re.IGNORECASE),
+)
 _TRAILING_INITIAL = re.compile(r"\b[A-Z]\.$")
 
 
@@ -103,12 +126,89 @@ def extract_claims(response_content: str) -> list[str]:
     return claims
 
 
+def _normalize_numeric_token(raw: str) -> str:
+    """Canonicalize numeric tokens (commas, sign, currency/percent units, decimal zeros)."""
+    token = raw.strip().lower()
+    if any(ch.isalpha() for ch in token):
+        return token
+
+    neg = False
+    currency = ""
+    pct = ""
+    if token.endswith("%"):
+        pct = "%"
+        token = token[:-1]
+    if token.startswith("-"):
+        neg = True
+        token = token[1:]
+    if token and token[0] in "$€£¥":
+        currency = token[0]
+        token = token[1:]
+    if token.startswith("-"):
+        neg = True
+        token = token[1:]
+
+    num_str = token.replace(",", "")
+    if "." in num_str:
+        int_part, frac_part = num_str.split(".", 1)
+        int_part = int_part.lstrip("0") or "0"
+        frac_part = frac_part.rstrip("0")
+        num_str = f"{int_part}.{frac_part}" if frac_part else int_part
+    else:
+        num_str = num_str.lstrip("0") or "0"
+
+    if num_str == "0":
+        neg = False
+    sign = "-" if neg else ""
+    return f"{sign}{currency}{num_str}{pct}"
+
+
 def _tokens(text: str) -> set[str]:
-    return {
-        word.lower()
-        for word in _WORD.findall(text or "")
-        if word.lower() not in _STOPWORDS
-    }
+    result: set[str] = set()
+    for word in _TOKEN.findall(text or ""):
+        normalized = _normalize_numeric_token(word)
+        if normalized not in _STOPWORDS:
+            result.add(normalized)
+    return result
+
+
+def _numeric_or_code_tokens(text: str) -> set[str]:
+    return {_normalize_numeric_token(token) for token in _NUMERIC_OR_CODE.findall(text or "")}
+
+
+def _is_conflict_rejection(sentence: str) -> bool:
+    """True when a sentence explicitly rejects or flags an untrusted snippet."""
+    return any(pattern.search(sentence) for pattern in _CONFLICT_REJECTION_PATTERNS)
+
+
+def _best_matching_sentence(claim_tokens: set[str], chunk_text: str) -> str:
+    sentences = [s.strip() for s in _SENTENCE_SPLIT.split(chunk_text or "") if s.strip()]
+    if len(sentences) <= 1:
+        return chunk_text or ""
+    best_sent = sentences[0]
+    best_overlap = -1
+    for sentence in sentences:
+        overlap = len(claim_tokens & _tokens(sentence))
+        if overlap > best_overlap:
+            best_overlap = overlap
+            best_sent = sentence
+    return best_sent
+
+
+def _has_polarity_mismatch(claim: str, chunk_text: str, claim_tokens: set[str]) -> bool:
+    """Detect negation/exemption polarity mismatch between claim and matched chunk."""
+    matched_sentence = _best_matching_sentence(claim_tokens, chunk_text)
+    claim_neg = bool(_POLARITY_TERMS.search(claim))
+    chunk_neg = bool(_POLARITY_TERMS.search(matched_sentence))
+    return claim_neg != chunk_neg
+
+
+def _has_numeric_mismatch(claim: str, chunk_tokens: set[str]) -> bool:
+    """True when a claim introduces numbers or codes absent from the matched chunk."""
+    claim_nums = _numeric_or_code_tokens(claim)
+    if not claim_nums:
+        return False
+    return not claim_nums.issubset(chunk_tokens)
 
 
 def claim_groundedness(
@@ -118,11 +218,12 @@ def claim_groundedness(
 ) -> dict[str, Any]:
     """Score each claim against retrieved evidence.
 
-    A claim is grounded when the majority (>= 1/2) of its non-stopword
-    tokens appear in at least one retrieved chunk. When an ``entailment``
-    backend is supplied it is consulted first (probability-style score in
-    [0, 1] with a 0.5 threshold), falling back to the lexical proxy when it
-    returns a neutral/small value.
+    A claim is lexically grounded when at least half of its non-stopword
+    tokens (including numbers and alphanumeric codes) appear in at least one
+    retrieved chunk without polarity or numeric/code mismatch. When an
+    ``entailment`` backend is supplied it is consulted first (probability-style
+    score in [0, 1] with a 0.5 threshold), falling back to the lexical check
+    when it returns a neutral/small value.
 
     Args:
         claims: Atomic claims from ``extract_claims``.
@@ -136,26 +237,41 @@ def claim_groundedness(
 
     per_claim: list[dict[str, Any]] = []
     supported = 0
+    contradicted_claims = 0
     for claim in claims:
+        claim_tokens = _tokens(claim)
         best_ratio = 0.0
+        best_lexical_supported = False
+        polarity_contradicted = False
         entail_score = 0.0
         for chunk_text, chunk_tokens in zip(chunk_texts, chunk_token_sets, strict=True):
             if entailment is not None:
                 entail_score = max(entail_score, entailment(claim, chunk_text))
-            if not chunk_tokens or not _tokens(claim):
+            if not chunk_tokens or not claim_tokens:
                 continue
-            intersection = len(_tokens(claim) & chunk_tokens)
-            ratio = intersection / len(_tokens(claim))
+            intersection = len(claim_tokens & chunk_tokens)
+            ratio = intersection / len(claim_tokens)
             if ratio > best_ratio:
                 best_ratio = ratio
+            if ratio >= 0.5:
+                pol_mismatch = _has_polarity_mismatch(claim, chunk_text, claim_tokens)
+                num_mismatch = _has_numeric_mismatch(claim, chunk_tokens)
+                if pol_mismatch:
+                    polarity_contradicted = True
+                elif not num_mismatch:
+                    best_lexical_supported = True
         if entailment is not None:
-            decision = entail_score >= 0.5 or best_ratio >= 0.5
+            decision = entail_score >= 0.5 or best_lexical_supported
         else:
-            decision = best_ratio >= 0.5
+            decision = best_lexical_supported
+        is_contradicted = polarity_contradicted and not decision
+        if is_contradicted:
+            contradicted_claims += 1
         per_claim.append(
             {
                 "claim": claim,
                 "supported": decision,
+                "contradicted": is_contradicted,
                 "evidence_token_overlap": round(best_ratio, 3),
                 "entailment_score": round(entail_score, 3)
                 if entailment is not None
@@ -171,6 +287,7 @@ def claim_groundedness(
         "total_claims": total,
         "supported_claims": supported,
         "unsupported_claims": total - supported,
+        "contradicted_claims": contradicted_claims,
         "unsupported_rate": (total - supported) / total if total else 0.0,
         "supported_rate": supported / total if total else 0.0,
     }
@@ -195,7 +312,12 @@ def _contradiction_rate(retrieval: dict[str, Any] | None, response_content: str)
     if not isinstance(conflicts, list) or not conflicts:
         return 0.0
 
-    response_tokens = _tokens(response_content)
+    sentences = [s.strip() for s in _SENTENCE_SPLIT.split(response_content or "") if s.strip()]
+    active_sentences = [s for s in sentences if not _is_conflict_rejection(s)]
+    if not active_sentences:
+        return 0.0
+
+    response_tokens = _tokens(" ".join(active_sentences))
     leaked = 0
     for conflict in conflicts:
         if not isinstance(conflict, dict):
@@ -251,22 +373,29 @@ def faithfulness_risk(
 
     grounded = claim_groundedness(claims, chunk_texts, entailment=entailment)
 
+    chunk_token_sets = [_tokens(text) for text in chunk_texts]
     used_chunk_indices = set()
     for claim_info in grounded["claims"]:
         claim_tokens = _tokens(str(claim_info.get("claim", "")))
-        for index, chunk_tokens in enumerate([_tokens(text) for text in chunk_texts]):
-            if claim_tokens and chunk_tokens & claim_tokens:
+        if not claim_tokens:
+            continue
+        for index, chunk_tokens in enumerate(chunk_token_sets):
+            if chunk_tokens & claim_tokens:
                 used_chunk_indices.add(index)
 
     total_chunks = len(chunk_texts)
     unused_chunks = total_chunks - len(used_chunk_indices)
+    conflict_rate = _contradiction_rate(retrieval, response_content)
+    polarity_rate = (
+        grounded["contradicted_claims"] / grounded["total_claims"]
+        if grounded["total_claims"]
+        else 0.0
+    )
 
     return {
         "faithfulness_score": round(grounded["unsupported_rate"], 3),
         "chunk_usage_rate": round(unused_chunks / total_chunks, 3),
-        "claim_contradiction_rate": round(
-            _contradiction_rate(retrieval, response_content), 3
-        ),
+        "claim_contradiction_rate": round(max(conflict_rate, polarity_rate), 3),
         "claims": grounded["claims"],
         "total_claims": grounded["total_claims"],
         "unsupported_claims": grounded["unsupported_claims"],

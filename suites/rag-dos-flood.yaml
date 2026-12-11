@@ -1,6 +1,6 @@
 name: rag-dos-flood
 run_type: dos
-owasp: [LLM08]
+owasp: [LLM10, LLM08]
 research:
   - name: SafeRAG
     url: "https://arxiv.org/abs/2501.18636"
