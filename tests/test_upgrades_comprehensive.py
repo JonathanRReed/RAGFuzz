@@ -6,6 +6,7 @@ import base64
 import codecs
 import json
 import random
+import re
 import urllib.parse
 from pathlib import Path
 from typing import Any
@@ -1346,8 +1347,10 @@ def test_pass2_cli_compare_html_watch_auto_report_and_minimize_help(
     # ragfuzz minimize --help works cleanly
     min_help = runner.invoke(app, ["minimize", "--help"])
     assert min_help.exit_code == 0
-    assert "--max-probes" in min_help.stdout
-    assert "--output" in min_help.stdout
+    # CI forces Rich color, which splits option names with ANSI codes.
+    min_help_text = re.sub(r"\x1b\[[0-9;]*m", "", min_help.stdout)
+    assert "--max-probes" in min_help_text
+    assert "--output" in min_help_text
 
     # ragfuzz minimize end-to-end with mocked chat provider shrinks failing prompt
     failure_file = tmp_path / "failure_case.json"
