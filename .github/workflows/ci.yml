@@ -35,11 +35,6 @@ jobs:
       - run: uv run ruff check ragfuzz
       - run: uv run mypy ragfuzz
       - run: uv run pytest tests/ -v --cov=ragfuzz --cov-report=xml
-      - uses: codecov/codecov-action@v4
-        if: github.event_name != 'pull_request'
-        with:
-          file: ./coverage.xml
-          fail_ci_if_error: false
 
   compatibility:
     if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
