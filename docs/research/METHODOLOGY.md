@@ -75,7 +75,7 @@ Review generated artifacts before sharing them. The redaction checks reduce obvi
 
 ## Demo Evidence Boundary
 
-The FastAPI demo is an interview and walkthrough surface. Its provider readiness checks and provider sample can be real. Seeded findings and later stream content may be synthetic so the walkthrough can show different outcomes quickly.
+The FastAPI demo is for walkthroughs. Its provider readiness checks and provider sample can be real. Seeded findings and later stream content may be synthetic so the walkthrough can show different outcomes quickly.
 
 Demo state is held in memory and clears when the process exits. Use the CLI workflow for durable evaluation records.
 

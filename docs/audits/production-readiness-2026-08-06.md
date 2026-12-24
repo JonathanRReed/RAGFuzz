@@ -2,7 +2,7 @@
 
 ## Current Status
 
-RAGFuzz 0.4.0 is an interview-ready and local-client-evaluation-ready RAG security workspace when run through the documented uv workflow. It is not positioned as a hosted multi-tenant SaaS.
+RAGFuzz 0.4.0 is a local-client-evaluation-ready RAG security workspace when run through the documented uv workflow. It is not positioned as a hosted multi-tenant SaaS.
 
 The enterprise target is local IT and security operation: offline-capable setup, private provider endpoints, target authorization checks, redacted evidence bundles, repeatable CLI gates, and now retrieval-conditioned RAG metrics.
 
@@ -22,7 +22,7 @@ The enterprise target is local IT and security operation: offline-capable setup,
 - Default local-first outbound HTTP behavior with enterprise proxy opt-in.
 - Local operator commands for health checks, target policy validation, redaction scanning, and evidence bundle generation.
 - Append-only local audit events for operator commands, runs, reports, target URLs, run ids, report paths, and poison cleanup status.
-- Repo-level security policy, interview demo script, and client install handoff.
+- Repo-level security policy and client install handoff.
 
 ## Current Release Gate
 
@@ -60,7 +60,3 @@ uv run ragfuzz redact-check evidence
 - Packaged binary or container release artifacts, checksums, and signed releases remain future distribution work.
 - The local audit log is suitable for workstation evidence, not centralized compliance retention.
 - A hosted or multi-tenant SaaS deployment is out of scope for this local enterprise utility.
-
-## Handoff Positioning
-
-The best interview framing is that RAGFuzz is a focused local security evaluation product, not a generic chatbot wrapper. It shows concrete judgment in provider readiness, adversarial suite design, retrieval-conditioned scoring, redacted evidence, repeatable reports, and operator safety.

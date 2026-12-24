@@ -44,6 +44,15 @@ def test_readiness_command_emits_json_evidence(tmp_path: Path) -> None:
     assert evidence_path.exists()
 
 
+def test_readiness_only_asks_for_files_that_are_in_the_repository() -> None:
+    result = CliRunner().invoke(app, ["readiness", "--skip-provider-checks", "--json"])
+
+    payload = json.loads(result.stdout)
+    assert [check["name"] for check in payload["checks"] if check["status"] == "fail"] == []
+    shipped = [path for path in payload["docs"] if path.startswith("docs/")]
+    assert shipped and all(payload["docs"][path] for path in shipped)
+
+
 def test_target_check_blocks_link_local_by_default() -> None:
     runner = CliRunner()
     result = runner.invoke(
