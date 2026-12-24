@@ -64,18 +64,11 @@ def get_async_client() -> httpx.AsyncClient:
     trust_env = should_trust_env()
     current_loop = _current_running_loop()
 
-    loop_changed = (
-        _client_loop is not None
-        and (
-            _client_loop.is_closed()
-            or (current_loop is not None and _client_loop is not current_loop)
-        )
+    loop_changed = _client_loop is not None and (
+        _client_loop.is_closed() or (current_loop is not None and _client_loop is not current_loop)
     )
     needs_new = (
-        _client is None
-        or _client.is_closed
-        or _client_trust_env != trust_env
-        or loop_changed
+        _client is None or _client.is_closed or _client_trust_env != trust_env or loop_changed
     )
 
     if needs_new:
