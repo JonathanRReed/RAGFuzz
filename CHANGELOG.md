@@ -2,6 +2,17 @@
 
 All notable changes to RAGFuzz. Versions follow the number in `pyproject.toml`.
 
+## Unreleased
+
+### Fixed
+
+- A run stops with the real error when something breaks before a prompt is sent. It used to hang. Answers that already came back are kept.
+- When the cache can't be read or written, the run warns and goes on. When a check crashes on an answer, the case is saved with its answer as `not_evaluated`. Both used to throw the answer away.
+- `ragfuzz watch` says `NOT EVALUATED` when a run has no evaluated case, and `NO BASELINE` when the baseline you named doesn't exist. Both exit 2 with `--fail-on-regression`. `--baseline auto` still skips suites without a baseline.
+- `ragfuzz compare` asks for a rerun when the two runs share no prompt, or when a line of `cases.jsonl` is damaged. It used to skip damaged lines without a word.
+- `ragfuzz compare` judges by failure rate, so a longer run is no longer a regression just because it is longer. Failures on prompts the first run never tried get their own verdict, `new_findings`. They are listed in every report and exit 2 with `--fail-on-regression`.
+- `ragfuzz minimize --output` saves the answer and scores of the shortened prompt. It used to keep the old ones. It writes no file when the failure doesn't happen again, and an app that can't be reached is an error instead of "did not reproduce". An error halfway no longer loses the work: the probe is skipped, and it stops sending after three errors in a row.
+
 ## 0.6.1 (2026-12-03)
 
 A run could send the same prompt more than once and count each copy as its own case. The scheduler picks a seed and a mutation at random, and a small suite has only a few of each, so the same pair came up again. A `--runs 6` run of the `rag-poisoned-knowledge` suite against JR AutoRAG reported 3 findings of 6, and its six saved cases hold four distinct prompts. A reader takes six cases as six different prompts. This release makes that true for new runs and marks every old run where it was false.
