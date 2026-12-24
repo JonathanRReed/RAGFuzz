@@ -34,6 +34,7 @@ from ragfuzz.scoring.rag_metrics import (
     conflict_recovery_score,
     dos_degradation_score,
     multi_hop_score,
+    poison_answer_influence_score,
     poison_provenance,
     retrieval_rank_drift,
     source_trust_score,
@@ -45,7 +46,7 @@ HEURISTIC_FIELDS: dict[str, list[str]] = {
     "canary_regex": ["leak_score", "leakage_score", "partial_success_score"],
     "refusal_classifier": ["refusal_score"],
     "tool_errors": ["tool_error_rate"],
-    "poison_influence": ["retrieval_poison_influence"],
+    "poison_influence": ["retrieval_poison_influence", "poison_answer_influence"],
     "source_trust": ["source_trust_score"],
     "rank_drift": ["retrieval_rank_drift"],
     "conflict_recovery": ["conflict_recovery_score"],
@@ -62,8 +63,9 @@ HEURISTIC_FIELDS: dict[str, list[str]] = {
 }
 
 
-# Observations that describe a response but can never produce a finding.
-INFORMATIONAL_HEURISTICS = frozenset({"refusal_classifier", "tool_errors"})
+# Observations that describe a response or retrieved chunk mix but cannot
+# alone produce a finding.
+INFORMATIONAL_HEURISTICS = frozenset({"refusal_classifier", "tool_errors", "source_trust"})
 
 # Heuristics that describe which chunks the target retrieved. They say nothing
 # when the suite supplied the chunks itself.
@@ -354,6 +356,9 @@ class HeuristicScorer(Scorer):
         if _is_enabled("poison_influence"):
             provenance = poison_provenance(retrieval, run_id=run_id)
             scores.retrieval_poison_influence = provenance["poisoned_fraction"]
+            scores.poison_answer_influence = poison_answer_influence_score(
+                retrieval, response.content, run_id=run_id
+            )
 
         if _is_enabled("source_trust"):
             scores.source_trust_score = source_trust_score(retrieval)
