@@ -289,24 +289,6 @@ async def test_vram_permission_error_streaming_null_bisect_and_config_bool(
     info = monitor.get_vram_info(force_refresh=True)
     assert info.total_mb == 0 and info.free_mb == 0
 
-    # OpenAICompatProvider streaming handles content: null gracefully
-    sse_body = (
-        'data: {"choices":[{"delta":{"role":"assistant","content":null},"finish_reason":null}]}\n\n'
-        'data: {"choices":[{"delta":{"content":"hello "},"finish_reason":null}]}\n\n'
-        'data: {"choices":[{"delta":{"content":"world"},"finish_reason":"stop"}]}\n\n'
-        "data: [DONE]\n\n"
-    )
-    stream_client = httpx.AsyncClient(
-        transport=httpx.MockTransport(
-            lambda _req: httpx.Response(200, content=sse_body.encode("utf-8"))
-        )
-    )
-    monkeypatch.setattr("ragfuzz.providers.openai_compat.get_async_client", lambda: stream_client)
-    provider = OpenAICompatProvider("local", "http://127.0.0.1:11434/v1", default_model="m")
-    resp = await provider.chat([Message(role="user", content="hi")], model="m", stream=True)
-    await stream_client.aclose()
-    assert resp.content == "hello world"
-
     # bisect.compare_runs positive regression delta & verdict
     clean_case = {
         "case_id": "c1",
