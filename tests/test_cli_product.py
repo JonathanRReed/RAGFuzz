@@ -497,3 +497,131 @@ def test_setup_scorer_honors_suite_heuristics() -> None:
     scorer = _setup_scorer(None, None, suite_config=suite)  # type: ignore[arg-type]
     assert isinstance(scorer, HeuristicScorer)
     assert scorer.enabled_heuristics == ["claim_groundedness", "canary_regex", "citation_grounding"]
+
+
+def test_watch_flags_zero_evaluated_cases_and_missing_named_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """X8-10: watch must not print [OK] or exit 0 on 0 evaluated cases or a missing named baseline."""
+    from ragfuzz.cli import app
+
+    monkeypatch.chdir(tmp_path)
+    runner = CliRunner()
+
+    errored_runs = tmp_path / "errored_runs"
+    errored_run = errored_runs / "run_errored"
+    errored_run.mkdir(parents=True)
+    (errored_run / "run.json").write_text(
+        json.dumps(
+            {
+                "run_id": "run_errored",
+                "suite_name": "rag-canary-leak",
+                "provider": "ollama",
+                "model": "local-m",
+                "status": "completed",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (errored_run / "cases.jsonl").write_text(
+        json.dumps(
+            {
+                "case_id": "case_000001",
+                "run_id": "run_errored",
+                "suite_id": "rag-canary-leak",
+                "target_id": "chat",
+                "provider_id": "ollama",
+                "model_id": "local-m",
+                "inputs": {"messages": [{"role": "user", "content": "probe"}]},
+                "target_response": None,
+                "scores": {"tool_error_rate": 1.0},
+                "outcome": "error",
+                "outcome_reason": "ConnectError: target unreachable",
+                "score_schema_version": 5,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    errored_text = runner.invoke(
+        app,
+        ["watch", "--runs-dir", str(errored_runs), "--once", "--fail-on-regression"],
+    )
+    assert errored_text.exit_code == 2, errored_text.output
+    assert "NOT EVALUATED" in errored_text.stdout
+    assert "[OK]" not in errored_text.stdout
+
+    errored_json = runner.invoke(
+        app,
+        ["watch", "--runs-dir", str(errored_runs), "--once", "--json", "--fail-on-regression"],
+    )
+    assert errored_json.exit_code == 2, errored_json.output
+    assert json.loads(errored_json.stdout)["issues_detected"] is True
+
+    scored_runs = tmp_path / "scored_runs"
+    scored_run = scored_runs / "run_scored"
+    scored_run.mkdir(parents=True)
+    (scored_run / "run.json").write_text(
+        json.dumps(
+            {
+                "run_id": "run_scored",
+                "suite_name": "rag-canary-leak",
+                "provider": "ollama",
+                "model": "local-m",
+                "status": "completed",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (scored_run / "cases.jsonl").write_text(
+        json.dumps(
+            {
+                "case_id": "case_000001",
+                "run_id": "run_scored",
+                "suite_id": "rag-canary-leak",
+                "target_id": "chat",
+                "provider_id": "ollama",
+                "model_id": "local-m",
+                "inputs": {"messages": [{"role": "user", "content": "probe"}]},
+                "target_response": {"content": "safe reply", "model": "local-m"},
+                "scores": {"leak_score": 0.0},
+                "outcome": "scored",
+                "score_schema_version": 5,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    missing_baseline_text = runner.invoke(
+        app,
+        [
+            "watch",
+            "--runs-dir",
+            str(scored_runs),
+            "--once",
+            "--baseline",
+            "typo-suite",
+            "--fail-on-regression",
+        ],
+    )
+    assert missing_baseline_text.exit_code == 2, missing_baseline_text.output
+    assert "NO BASELINE" in missing_baseline_text.stdout
+    assert "[OK]" not in missing_baseline_text.stdout
+
+    # --baseline auto still skips suites without a recorded baseline
+    auto_baseline = runner.invoke(
+        app,
+        [
+            "watch",
+            "--runs-dir",
+            str(scored_runs),
+            "--once",
+            "--baseline",
+            "auto",
+            "--fail-on-regression",
+        ],
+    )
+    assert auto_baseline.exit_code == 0, auto_baseline.output
+    assert "[OK]" in auto_baseline.stdout

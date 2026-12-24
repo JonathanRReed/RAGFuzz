@@ -2841,6 +2841,8 @@ def _analyze_watched_run(
             "issue_detected": True,
         }
 
+    not_evaluated = int(summary["evaluated_cases"]) == 0
+    missing_baseline = False
     event: dict[str, Any] = {
         "run_id": report["run_id"],
         "path": str(run_path),
@@ -2851,6 +2853,8 @@ def _analyze_watched_run(
         "failure_count": summary["failure_count"],
         "success_rate": summary["success_rate"],
         "avg_rag_risk": summary["avg_rag_risk"],
+        "not_evaluated": not_evaluated,
+        "missing_baseline": False,
         "regression_detected": False,
         "redaction_issue": False,
         "issue_detected": False,
@@ -2908,6 +2912,8 @@ def _analyze_watched_run(
             }
             if baseline_status in {"regression_detected", "needs_rerun"}:
                 event["regression_detected"] = True
+            elif baseline_status == "no_baseline":
+                missing_baseline = True
 
     if check_redaction:
         findings, skipped = _collect_redaction_findings(run_path)
@@ -2920,9 +2926,19 @@ def _analyze_watched_run(
         if redaction_status != "pass":
             event["redaction_issue"] = True
 
-    event["issue_detected"] = bool(event["regression_detected"] or event["redaction_issue"])
-    if event["issue_detected"]:
+    event["missing_baseline"] = missing_baseline
+    event["issue_detected"] = bool(
+        event["regression_detected"]
+        or event["redaction_issue"]
+        or not_evaluated
+        or missing_baseline
+    )
+    if event["regression_detected"] or event["redaction_issue"]:
         event["status"] = "alert"
+    elif not_evaluated:
+        event["status"] = "not_evaluated"
+    elif missing_baseline:
+        event["status"] = "no_baseline"
     return event
 
 
@@ -2945,8 +2961,18 @@ def _print_watched_run_event(event: dict[str, Any]) -> None:
     rag_risk = (
         f"{event['avg_rag_risk']:.3f}" if event.get("avg_rag_risk") is not None else "N/A"
     )
+    if event.get("regression_detected") or event.get("redaction_issue"):
+        label = "ALERT"
+    elif event.get("not_evaluated") or event.get("evaluated_cases") == 0:
+        label = "NOT EVALUATED"
+    elif event.get("missing_baseline"):
+        label = "NO BASELINE"
+    elif event.get("issue_detected"):
+        label = "ALERT"
+    else:
+        label = "OK"
     parts = [
-        f"[{'ALERT' if event['issue_detected'] else 'OK'}]",
+        f"[{label}]",
         str(event["run_id"]),
         f"suite={event['suite_name']}",
         f"evaluated={event['evaluated_cases']}",
