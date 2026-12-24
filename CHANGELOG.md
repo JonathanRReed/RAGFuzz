@@ -6,12 +6,12 @@ All notable changes to RAGFuzz. Versions follow the number in `pyproject.toml`.
 
 ### Fixed
 
-- Pre-target scheduler failures no longer spin forever silently: a failed cache read logs a warning once and continues as a cache miss, and unexpected pre-target errors cancel in-flight work and stop the run with the real error (`X8-8`).
-- Cache write failures and unexpected scorer errors after a target responds no longer discard the target's answer or findings: cache write errors warn and preserve the scored case, and scorer errors preserve `target_response` with `outcome="not_evaluated"` (`X8-9`).
-- `ragfuzz watch` now reports `NOT EVALUATED` when zero cases were evaluated and `NO BASELINE` when an explicitly named `--baseline` is missing, setting `issue_detected = True` so `--fail-on-regression` exits `2` (`--baseline auto` still skips suites without a baseline) (`X8-10`).
-- Run comparison (`ragfuzz compare` / `compare_run_payloads`) now returns `needs_rerun` when two runs share zero evaluated prompts, judges regressions by failure rate and shared-prompt regressions instead of raw failure counts, and lists failures on newly added prompts separately in `new_prompt_failures` (`R46-20`).
-- Added a shared UTF-8 `cases.jsonl` loader (`load_cases_jsonl`) across reports, CLI commands, and run comparison; `ragfuzz compare` now refuses to issue a clean or improvement verdict when damaged lines are skipped, returning `needs_rerun` with the exact damaged-line counts (`X8-20`).
-- `ragfuzz minimize --output` now records the reproducing probe's response and scores (clearing stale `mutation_path`, `trace_id`, and `judge`), skips writing `--output` when the original prompt fails to reproduce, and fails with an error instead of "did not reproduce" when the target is unreachable (`R40-10`, `X8-13`).
+- A run stops with the real error when something breaks before a prompt is sent. It used to hang. Answers that already came back are kept.
+- When the cache can't be read or written, the run warns and goes on. When a check crashes on an answer, the case is saved with its answer as `not_evaluated`. Both used to throw the answer away.
+- `ragfuzz watch` says `NOT EVALUATED` when a run has no evaluated case, and `NO BASELINE` when the baseline you named doesn't exist. Both exit 2 with `--fail-on-regression`. `--baseline auto` still skips suites without a baseline.
+- `ragfuzz compare` asks for a rerun when the two runs share no prompt, or when a line of `cases.jsonl` is damaged. It used to skip damaged lines without a word.
+- `ragfuzz compare` judges by failure rate, so a longer run is no longer a regression just because it is longer. Failures on prompts the first run never tried get their own verdict, `new_findings`. They are listed in every report and exit 2 with `--fail-on-regression`.
+- `ragfuzz minimize --output` saves the answer and scores of the shortened prompt. It used to keep the old ones. It writes no file when the failure doesn't happen again, and an app that can't be reached is an error instead of "did not reproduce". An error halfway no longer loses the work: the probe is skipped, and it stops sending after three errors in a row.
 
 ## 0.6.1 (2026-12-03)
 

@@ -255,15 +255,14 @@ class Scheduler:
                     return_when=asyncio.FIRST_COMPLETED,
                 )
 
-                done_list = list(done)
-                for idx, finished_task in enumerate(done_list):
+                # Keep every answer that came back before an error stops the run.
+                error: BaseException | None = None
+                for finished_task in done:
                     try:
                         result = finished_task.result()
-                    except BaseException:
-                        for other in done_list[idx + 1 :]:
-                            if other.done() and not other.cancelled():
-                                other.exception()
-                        raise
+                    except BaseException as exc:
+                        error = error or exc
+                        continue
                     if result is not None:
                         case, step_mutators = result
                         cases.append(case)
@@ -275,6 +274,8 @@ class Scheduler:
                         )
                         if self._on_case_complete is not None:
                             self._on_case_complete(case)
+                if error is not None:
+                    raise error
 
                 if len(self.corpus.entries) > self.config.corpus_max_size:
                     self.corpus.prune(self.config.corpus_max_size)

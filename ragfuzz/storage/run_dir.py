@@ -257,7 +257,8 @@ def load_cases_jsonl(
     raw_text = file_path.read_text(encoding="utf-8")
     cases: list[dict[str, Any]] = []
     damaged = 0
-    for line_no, line in enumerate(raw_text.splitlines(), start=1):
+    # Not splitlines(): it also cuts at U+2028 and U+0085, which JSON allows inside a string.
+    for line_no, line in enumerate(raw_text.split("\n"), start=1):
         stripped = line.strip()
         if not stripped:
             continue

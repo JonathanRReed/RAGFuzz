@@ -328,6 +328,9 @@ def compare_run_payloads(
             f"({s1_summary['evaluated_cases']} of {s1_summary['total_cases']}); "
             "rerun before claiming an improvement or no regression."
         )
+    elif new_prompt_failures_run2:
+        # Not a regression, because run 1 never tried these prompts, but not clean either.
+        comparison["verdict"] = "new_findings"
     elif is_improvement:
         comparison["verdict"] = "improvement"
     else:
@@ -580,8 +583,13 @@ def _get_input_text(case: dict[str, Any]) -> str:
 
 def format_comparison_report(comparison: dict[str, Any]) -> str:
     """Format comparison result as readable report."""
+    new_prompt_failures = comparison.get("new_prompt_failures") or []
+    new_prompt_line = (
+        f"  • Failures on newly added prompts (not in run 1): {len(new_prompt_failures)}"
+    )
     if comparison.get("status") == "needs_rerun":
-        return f"Run Comparison Report\n\nNeeds rerun: {comparison['message']}\n"
+        report = f"Run Comparison Report\n\nNeeds rerun: {comparison['message']}\n"
+        return report + (f"{new_prompt_line}\n" if new_prompt_failures else "")
     verdict = comparison.get("verdict", "unchanged")
     lines = [
         "Run Comparison Report",
@@ -626,14 +634,13 @@ def format_comparison_report(comparison: dict[str, Any]) -> str:
                 for example in diff.get("examples", [])[:2]:
                     excerpt = redact_text(_get_input_text(example))[:60]
                     lines.append(f"      - {excerpt}...")
-    else:
+    elif not new_prompt_failures:
         lines.append("No significant differences detected.")
 
-    new_prompt_failures = comparison.get("new_prompt_failures") or []
     if new_prompt_failures:
-        lines.append(
-            f"  • Failures on newly added prompts (not in run 1): {len(new_prompt_failures)}"
-        )
+        lines.append(new_prompt_line)
+        for example in new_prompt_failures[:2]:
+            lines.append(f"      - {redact_text(_get_input_text(example))[:60]}...")
 
     lines.append("")
     return "\n".join(lines)

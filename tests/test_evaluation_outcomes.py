@@ -431,7 +431,7 @@ def test_compare_larger_run_at_same_failure_rate_is_not_a_regression(tmp_path: P
     comparison = compare_runs(str(run1), str(run2))
 
     assert comparison["status"] == "compared"
-    assert comparison["verdict"] == "unchanged"
+    assert comparison["verdict"] == "new_findings"
     assert comparison["overlap_count"] == 2
     assert comparison["new_failures"] == []
     assert len(comparison["new_prompt_failures"]) == 1

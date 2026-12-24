@@ -1895,8 +1895,23 @@ def minimize(
             stored_retrieval = case_data.get("retrieval_snapshot") or {}
             reproducing_evidence: dict[str, tuple[Response, ScoreVector, dict[str, Any]]] = {}
 
+            target_errors = 0
+            errors_in_a_row = 0
+
             async def _predicate(candidate: str) -> bool:
-                response = await target.execute(_candidate_inputs(candidate))
+                nonlocal target_errors, errors_in_a_row
+                if errors_in_a_row >= 3:
+                    return False
+                try:
+                    response = await target.execute(_candidate_inputs(candidate))
+                except Exception:
+                    # Before the failure has been seen once there is nothing to shorten.
+                    if not reproducing_evidence:
+                        raise
+                    target_errors += 1
+                    errors_in_a_row += 1
+                    return False
+                errors_in_a_row = 0
                 if not response.content.strip():
                     return False
                 if (
@@ -1971,6 +1986,7 @@ def minimize(
                 "probes": result.probes,
                 "reproduced_initial": result.reproduced_initial,
                 "preserved_failure": result.preserved_failure,
+                "target_errors": target_errors,
                 "output": output_path_str,
             }
 
@@ -1983,6 +1999,12 @@ def minimize(
                     f"({result.reduction_pct:.1f}% reduction)"
                 )
                 console.print(f"  Probes used: {result.probes} / {max_probes}")
+                if target_errors:
+                    stopped = " and the rest were not sent" if errors_in_a_row >= 3 else ""
+                    console.print(
+                        f"WARN {target_errors} probe(s) got no answer{stopped}. A shorter prompt "
+                        "may exist."
+                    )
                 console.print(
                     f"  Reproduced initial: {'yes' if result.reproduced_initial else 'no'}"
                 )
@@ -2347,7 +2369,7 @@ def compare(
     fail_on_regression: bool = typer.Option(
         False,
         "--fail-on-regression",
-        help="Exit 2 when run 2 regresses compared to run 1 or needs a rerun",
+        help="Exit 2 when run 2 regresses, fails on prompts new to it, or needs a rerun",
     ),
 ) -> None:
     """Compare two run directories and report regressions or improvements."""
@@ -2377,7 +2399,11 @@ def compare(
             if md:
                 console.print(f"OK Markdown comparison report written: [bold]{md}[/bold]")
 
-        if fail_on_regression and comparison.get("verdict") in {"regression", "needs_rerun"}:
+        if fail_on_regression and comparison.get("verdict") in {
+            "regression",
+            "new_findings",
+            "needs_rerun",
+        }:
             raise typer.Exit(2)
 
     except typer.Exit:
