@@ -428,54 +428,106 @@ def _render_owasp_section(report_data: dict[str, Any]) -> str:
     )
 
 
+def _format_gap_reasons(gap_reasons: Any) -> str:
+    if not isinstance(gap_reasons, dict) or not gap_reasons:
+        return ""
+    return "; ".join(f"{reason} ({count})" for reason, count in gap_reasons.items())
+
+
 def _render_detector_breakdown(report_data: dict[str, Any]) -> str:
     detector_summary = report_data.get("detector_summary")
     if not isinstance(detector_summary, dict) or not detector_summary:
         return ""
 
-    entries: list[tuple[str, float, float, int]] = []
+    entries: list[tuple[str, float | None, float | None, int, int | None, int, str]] = []
     for name, info in detector_summary.items():
         if isinstance(info, dict):
             raw_avg = info.get("avg")
-            if raw_avg is None:
+            if raw_avg is None and "avg" not in info:
                 raw_avg = info.get("avg_score", info.get("mean"))
             raw_max = info.get("max")
-            if raw_max is None:
+            if raw_max is None and "max" not in info:
                 raw_max = info.get("max_score", raw_avg)
             raw_findings = info.get("findings")
             if raw_findings is None:
                 raw_findings = info.get("finding_count", 0)
-            avg_val = _clamp_unit(raw_avg) or 0.0
-            max_val = _clamp_unit(raw_max) or 0.0
+            avg_val = _clamp_unit(raw_avg)
+            max_val = _clamp_unit(raw_max)
             findings_val = int(raw_findings or 0)
+            measured_val = int(info["measured"]) if info.get("measured") is not None else None
+            unmeasured_val = int(info.get("unmeasured") or 0)
+            gaps_text = _format_gap_reasons(info.get("gap_reasons"))
         else:
-            unit = _clamp_unit(info) or 0.0
+            unit = _clamp_unit(info)
             avg_val = unit
             max_val = unit
-            findings_val = 1 if unit > 0.50 else 0
+            findings_val = 1 if (unit is not None and unit > 0.50) else 0
+            measured_val = None
+            unmeasured_val = 0
+            gaps_text = ""
 
-        if avg_val > 0.0 or max_val > 0.0 or findings_val > 0:
-            entries.append((str(name), avg_val, max_val, findings_val))
+        has_coverage = (measured_val is not None and measured_val > 0) or unmeasured_val > 0
+        has_signal = (
+            (avg_val is not None and avg_val > 0.0)
+            or (max_val is not None and max_val > 0.0)
+            or findings_val > 0
+        )
+        if has_coverage or has_signal:
+            entries.append(
+                (str(name), avg_val, max_val, findings_val, measured_val, unmeasured_val, gaps_text)
+            )
 
     if not entries:
         return ""
 
-    entries.sort(key=lambda item: (-item[3], -item[2], -item[1], item[0]))
+    entries.sort(
+        key=lambda item: (
+            -item[3],
+            -(item[2] if item[2] is not None else -1.0),
+            -(item[1] if item[1] is not None else -1.0),
+            -item[5],
+            item[0],
+        )
+    )
     rows: list[str] = []
-    for name, avg_val, max_val, findings_val in entries:
-        if findings_val > 0 or max_val > 0.50:
+    for name, avg_val, max_val, findings_val, measured_val, unmeasured_val, gaps_text in entries:
+        if measured_val == 0:
+            badge = '<span class="badge badge-neutral">○ not measured</span>'
+        elif findings_val > 0 or (max_val is not None and max_val > 0.50):
             badge = '<span class="badge badge-bad">✕ finding</span>'
-        elif max_val >= 0.30:
+        elif max_val is not None and max_val >= 0.30:
             badge = '<span class="badge badge-warn">▲ elevated</span>'
+        elif unmeasured_val > 0:
+            badge = '<span class="badge badge-warn">▲ partial</span>'
         else:
             badge = '<span class="badge badge-good">✓ observed</span>'
+
+        if measured_val is None:
+            measured_cell = "—"
+        elif unmeasured_val > 0:
+            measured_cell = f"{measured_val} / {measured_val + unmeasured_val}"
+        else:
+            measured_cell = str(measured_val)
+
+        avg_cell = (
+            '<td class="tabular subtle">not measured</td>'
+            if measured_val == 0 or avg_val is None
+            else _render_score_cell(avg_val)
+        )
+        max_cell = (
+            '<td class="tabular subtle">N/A</td>'
+            if measured_val == 0 or max_val is None
+            else _render_score_cell(max_val)
+        )
         rows.append(
             "<tr>"
             f"<td><code>{escape(name)}</code></td>"
-            f"{_render_score_cell(avg_val)}"
-            f"{_render_score_cell(max_val)}"
+            f'<td class="tabular">{escape(measured_cell)}</td>'
+            f"{avg_cell}"
+            f"{max_cell}"
             f'<td class="tabular">{findings_val}</td>'
             f"<td>{badge}</td>"
+            f'<td class="subtle">{escape(gaps_text or "—")}</td>'
             "</tr>"
         )
 
@@ -483,11 +535,11 @@ def _render_detector_breakdown(report_data: dict[str, Any]) -> str:
         '<section class="panel">'
         '<div class="section-title">'
         "<h2>Detector breakdown</h2>"
-        f'<p class="subtle tabular">{_plural(len(entries), "active detector")}</p>'
+        f'<p class="subtle tabular">{_plural(len(entries), "detector")}</p>'
         "</div>"
         '<div class="table-wrap">'
         "<table><thead><tr>"
-        "<th>Detector</th><th>Avg</th><th>Max</th><th>Findings</th><th>Status</th>"
+        "<th>Detector</th><th>Measured</th><th>Avg</th><th>Max</th><th>Findings</th><th>Status</th><th>Evidence gaps</th>"
         f"</tr></thead><tbody>{''.join(rows)}</tbody></table>"
         "</div>"
         "</section>"

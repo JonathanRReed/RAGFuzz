@@ -567,21 +567,62 @@ def _compute_category_breakdown(scored: list[dict[str, Any]]) -> list[dict[str, 
     return rows
 
 
-def _compute_detector_summary(scored: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+def _compute_detector_summary(
+    scored_pairs: list[tuple[dict[str, Any], dict[str, Any]]],
+    *,
+    suite_run_type: str = "",
+    suite_heuristics: list[str] | None = None,
+) -> dict[str, dict[str, Any]]:
+    heuristics = list(suite_heuristics or [])
     summary: dict[str, dict[str, Any]] = {}
+    measured_per_case: list[tuple[dict[str, Any], dict[str, Any], set[str]]] = []
+    for raw_case, norm_case in scored_pairs:
+        scoring_context = raw_case.get("scoring_context")
+        ctx_run_type = (
+            scoring_context.get("run_type") if isinstance(scoring_context, dict) else None
+        )
+        run_type = str(raw_case.get("run_type") or ctx_run_type or suite_run_type or "")
+        measured_set = _measured_metrics_for_case(
+            raw_case, heuristics, default_run_type=run_type
+        )
+        measured_per_case.append((raw_case, norm_case, measured_set))
+
     for metric in _DETECTOR_METRICS:
-        values = [
-            float((case.get("scores") or {}).get(metric, 0.0) or 0.0)
-            for case in scored
-        ]
-        if values:
+        heuristic = _METRIC_TO_HEURISTIC.get(metric, "")
+        values: list[float] = []
+        unmeasured_count = 0
+        gap_reasons: dict[str, int] = {}
+
+        for raw_case, norm_case, measured_set in measured_per_case:
+            raw_unmeasured = raw_case.get("unmeasured")
+            if isinstance(raw_unmeasured, dict) and heuristic in raw_unmeasured:
+                unmeasured_count += 1
+                reason = redact_text(str(raw_unmeasured.get(heuristic) or "unmeasured")).strip()
+                if reason:
+                    gap_reasons[reason] = gap_reasons.get(reason, 0) + 1
+                continue
+            if metric in measured_set:
+                values.append(_score_value(norm_case.get("scores") or {}, metric))
+
+        measured_count = len(values)
+        if measured_count > 0:
             summary[metric] = {
-                "avg": round(sum(values) / len(values), 3),
+                "avg": round(sum(values) / measured_count, 3),
                 "max": round(max(values), 3),
                 "findings": sum(1 for val in values if val > 0.5),
+                "measured": measured_count,
+                "unmeasured": unmeasured_count,
+                "gap_reasons": gap_reasons,
             }
         else:
-            summary[metric] = {"avg": 0.0, "max": 0.0, "findings": 0}
+            summary[metric] = {
+                "avg": None,
+                "max": None,
+                "findings": 0,
+                "measured": 0,
+                "unmeasured": unmeasured_count,
+                "gap_reasons": gap_reasons,
+            }
     return summary
 
 
@@ -957,7 +998,11 @@ def build_report_data(run_data: dict[str, Any], cases: list[dict[str, Any]]) -> 
     ]
     severity_breakdown = _compute_severity_breakdown(scored)
     category_breakdown = _compute_category_breakdown(scored)
-    detector_summary = _compute_detector_summary(scored)
+    detector_summary = _compute_detector_summary(
+        scored_pairs,
+        suite_run_type=suite_run_type,
+        suite_heuristics=suite_heuristics,
+    )
     owasp_mapping = _compute_owasp_mapping(
         list(suite_owasp),
         scored_pairs,

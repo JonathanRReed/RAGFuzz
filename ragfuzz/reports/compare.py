@@ -180,20 +180,52 @@ def _collect_metric_rows(comparison: dict[str, Any]) -> list[dict[str, Any]]:
             key = str(det_name)
             if key in seen_keys or not isinstance(info, dict):
                 continue
-            v1 = _float_or_none(info.get("run1"))
-            v2 = _float_or_none(info.get("run2"))
-            det_delta = _float_or_none(info.get("delta"))
+            v1 = _float_or_none(info.get("run1_avg") if "run1_avg" in info else info.get("run1"))
+            v2 = _float_or_none(info.get("run2_avg") if "run2_avg" in info else info.get("run2"))
+            det_delta = _float_or_none(
+                info.get("delta_avg") if "delta_avg" in info else info.get("delta")
+            )
             if det_delta is None and v1 is not None and v2 is not None:
                 det_delta = v2 - v1
-            if v1 is None and v2 is None and det_delta is None:
+            m1 = info.get("run1_measured")
+            m2 = info.get("run2_measured")
+            u1 = int(info.get("run1_unmeasured") or 0)
+            u2 = int(info.get("run2_unmeasured") or 0)
+            has_coverage = (
+                (m1 is not None and int(m1) > 0)
+                or (m2 is not None and int(m2) > 0)
+                or u1 > 0
+                or u2 > 0
+            )
+            if v1 is None and v2 is None and det_delta is None and not has_coverage:
                 continue
+
+            gap_notes: list[str] = []
+            for side_label, raw_gaps in (
+                ("Run 1", info.get("run1_gap_reasons")),
+                ("Run 2", info.get("run2_gap_reasons")),
+            ):
+                if isinstance(raw_gaps, dict) and raw_gaps:
+                    joined = "; ".join(f"{r} ({c})" for r, c in raw_gaps.items())
+                    gap_notes.append(f"{side_label}: {joined}")
+
+            measured_note = ""
+            if m1 is not None or m2 is not None:
+                c1 = f"{int(m1 or 0)}/{int(m1 or 0) + u1}" if u1 else str(int(m1 or 0))
+                c2 = f"{int(m2 or 0)}/{int(m2 or 0) + u2}" if u2 else str(int(m2 or 0))
+                measured_note = f" (measured {c1} vs {c2})"
+
+            label = f"{key.replace('_', ' ')}{measured_note}"
+            if gap_notes:
+                label += f" — gaps: {' | '.join(gap_notes)}"
+
             rows.append(
                 {
                     "key": key,
-                    "label": key.replace("_", " "),
+                    "label": label,
                     "run1": v1,
                     "run2": v2,
-                    "delta": det_delta if det_delta is not None else 0.0,
+                    "delta": det_delta,
                     "is_int": False,
                 }
             )
@@ -454,7 +486,7 @@ def render_comparison_html_report(comparison: dict[str, Any]) -> str:
 
     metric_rows = _collect_metric_rows(comparison)
     max_int_delta = max(
-        (abs(float(row["delta"])) for row in metric_rows if row["is_int"]),
+        (abs(float(row["delta"])) for row in metric_rows if row["is_int"] and row["delta"] is not None),
         default=1.0,
     )
     table_rows: list[str] = []
@@ -462,10 +494,16 @@ def render_comparison_html_report(comparison: dict[str, Any]) -> str:
         is_int = bool(row["is_int"])
         v1_str = str(int(round(row["run1"]))) if is_int and row["run1"] is not None else _fmt_float(row["run1"])
         v2_str = str(int(round(row["run2"]))) if is_int and row["run2"] is not None else _fmt_float(row["run2"])
-        delta_val = float(row["delta"])
-        dtone = _delta_tone(delta_val)
-        delta_str = _fmt_delta(delta_val, is_int=is_int)
-        svg = _render_delta_svg(delta_val, max_abs=max_int_delta if is_int else 1.0)
+        raw_delta = row["delta"]
+        if raw_delta is None:
+            dtone = "neutral"
+            delta_str = "N/A"
+            svg = '<span class="subtle">not measured</span>'
+        else:
+            delta_val = float(raw_delta)
+            dtone = _delta_tone(delta_val)
+            delta_str = _fmt_delta(delta_val, is_int=is_int)
+            svg = _render_delta_svg(delta_val, max_abs=max_int_delta if is_int else 1.0)
         table_rows.append(
             "<tr>"
             f"<td>{escape(str(row['label']))}</td>"
@@ -948,7 +986,7 @@ def render_comparison_markdown_report(comparison: dict[str, Any]) -> str:
             is_int = bool(row["is_int"])
             v1_str = str(int(round(row["run1"]))) if is_int and row["run1"] is not None else _fmt_float(row["run1"])
             v2_str = str(int(round(row["run2"]))) if is_int and row["run2"] is not None else _fmt_float(row["run2"])
-            delta_str = _fmt_delta(float(row["delta"]), is_int=is_int)
+            delta_str = _fmt_delta(row["delta"], is_int=is_int)
             lines.append(
                 f"| {_md_escape(str(row['label']))} | {v1_str} | {v2_str} | {delta_str} |"
             )

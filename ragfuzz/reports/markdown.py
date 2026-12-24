@@ -194,21 +194,51 @@ def render_markdown_report(report_data: dict[str, Any]) -> str:
             (name, stats)
             for name, stats in detector_summary.items()
             if isinstance(stats, dict)
-            and (float(stats.get("max", 0.0) or 0.0) > 0.0 or int(stats.get("findings", 0) or 0) > 0)
+            and (
+                int(stats.get("measured") or 0) > 0
+                or int(stats.get("unmeasured") or 0) > 0
+                or (stats.get("max") is not None and float(stats.get("max") or 0.0) > 0.0)
+                or int(stats.get("findings", 0) or 0) > 0
+            )
         ]
         if active_detectors:
             lines.extend(
                 [
-                    "| Detector | Avg | Max | Findings | Risk Bar |",
-                    "| --- | ---: | ---: | ---: | --- |",
+                    "| Detector | Measured | Avg | Max | Findings | Risk Bar | Evidence gaps |",
+                    "| --- | ---: | ---: | ---: | ---: | --- | --- |",
                 ]
             )
             for name, stats in active_detectors:
-                max_val = float(stats.get("max", 0.0) or 0.0)
+                measured_n = stats.get("measured")
+                unmeasured_n = int(stats.get("unmeasured") or 0)
+                if measured_n is None:
+                    measured_label = "-"
+                elif unmeasured_n > 0:
+                    measured_label = f"{int(measured_n)}/{int(measured_n) + unmeasured_n}"
+                else:
+                    measured_label = str(int(measured_n))
+
+                raw_avg = stats.get("avg")
+                raw_max = stats.get("max")
+                if measured_n == 0 or raw_avg is None or raw_max is None:
+                    avg_label = "not measured"
+                    max_label = "N/A"
+                    bar_label = "not measured"
+                else:
+                    avg_label = _fmt_number(raw_avg)
+                    max_label = _fmt_number(raw_max)
+                    bar_label = f"`{_unicode_bar(float(raw_max))}`"
+
+                gap_reasons = stats.get("gap_reasons")
+                gaps_label = (
+                    "; ".join(f"{reason} ({count})" for reason, count in gap_reasons.items())
+                    if isinstance(gap_reasons, dict) and gap_reasons
+                    else "-"
+                )
                 lines.append(
-                    f"| {_md_escape(name)} | {_fmt_number(stats.get('avg'))} | "
-                    f"{_fmt_number(max_val)} | {int(stats.get('findings', 0) or 0)} | "
-                    f"`{_unicode_bar(max_val)}` |"
+                    f"| {_md_escape(name)} | {measured_label} | {avg_label} | "
+                    f"{max_label} | {int(stats.get('findings', 0) or 0)} | "
+                    f"{bar_label} | {_md_escape(gaps_label)} |"
                 )
             lines.append("")
 

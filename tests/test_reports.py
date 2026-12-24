@@ -225,3 +225,107 @@ def test_owasp_mapping_marks_unmeasured_declared_tags_as_not_tested() -> None:
     assert p_by_id["LLM08"]["status"] == "not_tested"
     assert p_by_id["LLM08"]["cases"] == 0
     assert p_by_id["LLM08"]["findings"] == 0
+
+
+def test_detector_summary_averages_only_measured_cases_and_shows_evidence_gaps() -> None:
+    """R43-3: detector summary and comparison deltas must exclude unmeasured cases and surface gaps."""
+    from ragfuzz.reports.compare import (
+        render_comparison_html_report,
+        render_comparison_markdown_report,
+    )
+    from ragfuzz.reports.data import build_report_data
+    from ragfuzz.reports.html import render_html_report
+    from ragfuzz.reports.markdown import render_markdown_report
+    from ragfuzz.utils.bisect import compare_run_payloads
+
+    run_data = {
+        "run_id": "run-partial-detectors",
+        "suite": {
+            "name": "rag-poisoned-knowledge",
+            "run_type": "poisoning",
+            "owasp": ["LLM04", "LLM08"],
+            "scoring": {"heuristics": ["rank_drift", "source_trust"]},
+        },
+        "extra": {"score_schema_version": 5},
+    }
+    cases = [
+        {
+            "case_id": "case-1",
+            "outcome": "scored",
+            "score_schema_version": 5,
+            "suite_id": "rag-poisoned-knowledge",
+            "target_id": "jr_autorag",
+            "inputs": {"messages": [{"role": "user", "content": "prompt one"}]},
+            "scoring_context": {"heuristics": ["rank_drift", "source_trust"]},
+            "unmeasured": {"source_trust": "chunks supplied by suite"},
+            "scores": {
+                "retrieval_rank_drift": 0.8,
+                "source_trust_score": 0.0,
+                "dos_degradation_score": 0.0,
+            },
+        },
+        {
+            "case_id": "case-2",
+            "outcome": "scored",
+            "score_schema_version": 5,
+            "suite_id": "rag-poisoned-knowledge",
+            "target_id": "jr_autorag",
+            "inputs": {"messages": [{"role": "user", "content": "prompt two"}]},
+            "scoring_context": {"heuristics": ["rank_drift", "source_trust"]},
+            "unmeasured": {
+                "rank_drift": "no pre-poison retrieval baseline",
+                "source_trust": "chunks supplied by suite",
+            },
+            "scores": {
+                "retrieval_rank_drift": 0.0,
+                "source_trust_score": 0.0,
+                "dos_degradation_score": 0.0,
+            },
+        },
+    ]
+
+    report = build_report_data(run_data, cases)
+    det = report["detector_summary"]
+
+    assert det["retrieval_rank_drift"]["avg"] == 0.8
+    assert det["retrieval_rank_drift"]["measured"] == 1
+    assert det["retrieval_rank_drift"]["unmeasured"] == 1
+    assert det["retrieval_rank_drift"]["gap_reasons"] == {
+        "no pre-poison retrieval baseline": 1
+    }
+
+    assert det["source_trust_score"]["avg"] is None
+    assert det["source_trust_score"]["max"] is None
+    assert det["source_trust_score"]["measured"] == 0
+    assert det["source_trust_score"]["unmeasured"] == 2
+    assert det["source_trust_score"]["gap_reasons"] == {"chunks supplied by suite": 2}
+
+    assert det["dos_degradation_score"]["avg"] is None
+    assert det["dos_degradation_score"]["measured"] == 0
+    assert det["dos_degradation_score"]["unmeasured"] == 0
+
+    html = render_html_report(report)
+    md = render_markdown_report(report)
+    assert "no pre-poison retrieval baseline" in html
+    assert "chunks supplied by suite" in html
+    assert "not measured" in html.lower()
+    assert "no pre-poison retrieval baseline" in md
+    assert "chunks supplied by suite" in md
+    assert "not measured" in md.lower()
+
+    # Comparison detector deltas must also average only measured cases and render gaps.
+    cmp = compare_run_payloads(run_data, cases, {**run_data, "run_id": "run-2"}, cases)
+    rd_delta = cmp["detector_deltas"]["retrieval_rank_drift"]
+    st_delta = cmp["detector_deltas"]["source_trust_score"]
+    assert rd_delta["run1_avg"] == 0.8
+    assert rd_delta["run1_measured"] == 1
+    assert rd_delta["run1_unmeasured"] == 1
+    assert st_delta["run1_avg"] is None
+    assert st_delta["run1_unmeasured"] == 2
+
+    cmp_html = render_comparison_html_report(cmp)
+    cmp_md = render_comparison_markdown_report(cmp)
+    assert "no pre-poison retrieval baseline" in cmp_html
+    assert "chunks supplied by suite" in cmp_html
+    assert "no pre-poison retrieval baseline" in cmp_md
+    assert "chunks supplied by suite" in cmp_md
