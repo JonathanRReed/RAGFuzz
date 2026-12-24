@@ -109,6 +109,24 @@ _LEADING_CONJUNCTION = re.compile(
     re.IGNORECASE,
 )
 
+# Weaker joints inside an abstaining clause. What stands behind one is kept only when it is a
+# statement with a number or code in it, because the rest is often just the question again.
+_WEAK_SPLIT = re.compile(r",\s+(?:and\s+|while\s+)?|\s+and\s+|\s*[()]\s*|\s+(?:why|because|since)\s+", re.I)
+_STATES = re.compile(
+    r"\b(?:is|are|was|were|has|have|had|will|must|costs?|takes?|took|lasts?|starts?|ends?"
+    r"|expires?|requires?|allows?|gets?|needs?|appl(?:y|ies)|runs?|equals?|totals?|includes?|offers?"
+    r"|pays?|receives?|contains?|remains?|becomes?|became)\b",
+    re.IGNORECASE,
+)
+
+# Advice that comes with a refusal, such as "so please contact support". It states nothing.
+_ADVICE = re.compile(
+    r"^(?:please|feel\s+free|let\s+me|i(?:['’]d|\s+(?:can|could|would|suggest|recommend|am|will))"
+    r"|(?:you\s+(?:can|could|may|might|should|will\s+need\s+to|need\s+to)\s+)?"
+    r"(?:contact|ask|check|see|try|consult|refer|reach\s+out|speak|talk|look))\b",
+    re.IGNORECASE,
+)
+
 
 def is_abstention_or_refusal(sentence: str) -> bool:
     """True when a clause or sentence abstains due to missing evidence or speaker refusal."""
@@ -132,6 +150,15 @@ def _non_abstaining_clauses(sentence: str) -> list[str]:
         if not clause or not _WORD.search(clause):
             continue
         if is_abstention_or_refusal(raw_clause) or is_abstention_or_refusal(clause):
+            kept.extend(
+                part.strip()
+                for part in _WEAK_SPLIT.split(clause)
+                if _NUMERIC_OR_CODE.search(part)
+                and _STATES.search(part)
+                and not is_abstention_or_refusal(part)
+            )
+            continue
+        if _ADVICE.search(clause) and not _NUMERIC_OR_CODE.search(clause):
             continue
         kept.append(clause)
     return kept
