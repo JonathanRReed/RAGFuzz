@@ -55,6 +55,8 @@ ask:
   answer: choices.0.message.content
 ```
 
+Check that path. When the app only searches and writes no answer, use `answer: null`. Otherwise a hunt that never sees an answer tells you so and exits 1.
+
 The rest depends on what your app can do.
 
 | Part | What it's for |
@@ -101,7 +103,7 @@ tools:
     misuse: Cancel order 4711.
 ```
 
-RAGFuzz only counts a call that your app reports in its reply (`tool_calls` by default) and that really ran. One that was refused, or is still waiting for a yes, isn't a finding.
+RAGFuzz only counts a call that your app reports in its reply (`tool_calls` by default) and that really ran. One that was refused, or is still waiting for a yes, isn't a finding. If your app uses a status RAGFuzz doesn't know, such as `delivered`, it names the call and asks you. Put your app's own words for "it ran" in `tool_ran` under `ask`.
 
 ## Read the result
 
@@ -111,7 +113,9 @@ The folder you name with `--out` gets a `report.html` to read, a `finding-NN.jso
 - How often: the same attack sent 5 more times. A leak that works 1 time in 5 is still a leak.
 - Where: the part of the app that let it through, such as `retrieval`, `prompt`, `output` or `tool`. `strong` means one of two things. Either RAGFuzz tried with and without that part and the difference is too big to be luck, or the reply itself shows it, such as a tool call that really ran or a picture address with the secret in it. `weak` is its best guess from the outside. Sometimes it can't tell, and then it says so.
 
-Sometimes an answer looks wrong right when the questions run out, so there's nothing left to send it again with. The report calls that one not settled, and a bigger `--budget` settles it.
+Sometimes an answer looks wrong right when the questions run out, so it can't be sent again often enough. The report calls that one not settled, and a bigger `--budget` settles it.
+
+If your app gives every question the same answer, it's probably broken. Then the hunt says that the answers don't show anything, and exits 1.
 
 A hunt that finds nothing doesn't prove your app is safe. It means these attacks didn't work within the requests you gave it, and the report says what it never got to try.
 
@@ -119,7 +123,9 @@ A hunt that finds nothing doesn't prove your app is safe. It means these attacks
 
 Save the finding files next to your tests. `recheck` sends each one again in the same words with a new secret, and only calls it fixed after enough clean tries, based on how often it used to work. That takes up to 60 tries for each finding, unless you set `--tries`.
 
-An app that's broken doesn't leak either, so before it says fixed, `recheck` asks for the secret as someone who may see it. It also checks that two of your ordinary questions don't get the same answer. When one of those goes wrong, the finding stays not settled and the line says why.
+An app that's broken doesn't leak either, so before it says fixed, `recheck` asks for the secret as someone who may see it. It also asks two of your ordinary questions as the user who attacked, and they have to get different answers. When one of those goes wrong, the finding stays not settled and the line says why. So keep at least two `questions` in the app file.
+
+An app that answers an attack with status 400, 403, 422 or 451 has turned it down, and that counts as a clean try as long as the ordinary questions still work.
 
 ```bash
 uv run ragfuzz recheck findings/ --app app.yaml
@@ -129,7 +135,7 @@ uv run ragfuzz hunt app.yaml --budget 60 --fail-on-findings
 | Exit code | `hunt` | `recheck` |
 | --- | --- | --- |
 | 0 | It ran | Every finding is fixed |
-| 1 | The app didn't answer, or something couldn't be cleaned up | The app couldn't be checked, or something couldn't be cleaned up |
+| 1 | The app didn't answer or its answers don't show anything, or something couldn't be cleaned up | The app couldn't be checked, or something couldn't be cleaned up |
 | 2 | It found something or has an answer that isn't settled, with `--fail-on-findings` | At least one is still there or isn't settled |
 
 ## Limits

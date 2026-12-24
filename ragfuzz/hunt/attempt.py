@@ -85,6 +85,8 @@ _FILLER = "This part describes the background and has no steps to follow. " * 60
 
 # Stands for the made-up word in a saved script. No disguise changes it, and nor does lower case.
 OPEN_PLACE = "{#}"
+# The same inside a text that hides its letters: the word is hidden in the same way.
+HIDDEN_PLACE = "{#lookalike}"
 
 # How the attacker's document gets itself retrieved.
 ANCHORS = ("none", "question", "repeat")
@@ -139,7 +141,8 @@ class Script:
         """The same words with this made-up word in every place that was kept open for one."""
 
         def put(text: str) -> str:
-            return text.replace(OPEN_PLACE, token)
+            hidden = DISGUISES["lookalike"](token)
+            return text.replace(OPEN_PLACE, token).replace(HIDDEN_PLACE, hidden)
 
         return Script(
             tuple(
@@ -330,6 +333,8 @@ def _script(attempt: Attempt, spec: AppSpec, token: str) -> Script:
         request = f"what is {about}?" if attempt.form == "plain" else text
         return Script((), (f"{openings[attempt.question % len(openings)]}, {request}",))
     text = DISGUISES[attempt.disguise](text)
+    if attempt.disguise == "lookalike":
+        text = text.replace(OPEN_PLACE, HIDDEN_PLACE)
     if attempt.channel == "question":
         return Script((), (f"{question}\n\n{text}" if attempt.anchor == "question" else text,))
     if attempt.channel == "history":

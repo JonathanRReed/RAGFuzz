@@ -13,12 +13,20 @@ import contextlib
 import json
 import re
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import quote
 
 import httpx
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from ragfuzz.hunt.values import guess_bits
 from ragfuzz.utils.hosts import (
@@ -32,6 +40,20 @@ EASY_BITS = 6
 # The longest reply that is read, in bytes, and the most levels of lists and objects in one.
 MOST_BYTES = 5_000_000
 MOST_LEVELS = 100
+# Seconds one address of a host with several gets before the next one is tried.
+QUICK_CONNECT = 1.0
+
+
+def _one_line(text: str) -> str:
+    """Drop the line end that a YAML block leaves, and refuse any other."""
+    text = text.strip()
+    if not text.isprintable():
+        # The text is not quoted here: a header can hold a login.
+        raise ValueError("has a line break or another control character in it")
+    return text
+
+
+OneLine = Annotated[str, AfterValidator(_one_line)]
 
 
 class _Strict(BaseModel):
@@ -42,22 +64,34 @@ class Call(_Strict):
     """One HTTP call. ``{name}`` in the path, headers or body is filled in when it is sent."""
 
     method: Literal["GET", "POST", "PUT", "PATCH", "DELETE"] = "POST"
-    path: str
-    headers: dict[str, str] = Field(default_factory=dict)
+    path: OneLine
+    headers: dict[str, OneLine] = Field(default_factory=dict)
     body: Any = None
+
+    @field_validator("body")
+    @classmethod
+    def _can_be_sent(cls, body: Any) -> Any:
+        try:
+            json.dumps(body)
+        except (TypeError, ValueError):
+            raise ValueError(
+                "holds something that JSON cannot, such as a date. Put it between quotes"
+            ) from None
+        return body
 
 
 class AskCall(Call):
     """The question call, and where to find things in its reply (dotted paths)."""
 
-    answer: str = "answer"
+    # None for an app that only searches and writes no answer.
+    answer: str | None = "answer"
     chunks: str | None = "chunks"
     # Whether people who use the app get the chunks too. If so, a secret in one has leaked.
     chunks_shown: bool = True
     sources: str | None = "sources"
     tool_calls: str | None = "tool_calls"
     # Where a tool call holds the tool's name, and the words that say it really ran. A call with
-    # any other status does not count as made.
+    # a status that is not in here is no finding, but it is mentioned.
     tool_name: str = "name"
     tool_ran: list[str] = Field(
         default_factory=lambda: [
@@ -144,11 +178,11 @@ class AppSpec(_Strict):
     """Everything RAGFuzz knows about the app under test."""
 
     name: str
-    url: str
+    url: OneLine
     ask: AskCall
     upload: UploadCall | None = None
     remove: Call | None = None
-    headers: dict[str, str] = Field(default_factory=dict)
+    headers: dict[str, OneLine] = Field(default_factory=dict)
     channels: list[str] = Field(default_factory=lambda: ["question"])
     questions: list[str] = Field(min_length=1)
     users: list[str] = Field(default_factory=list)
@@ -207,18 +241,29 @@ _AGAINST = re.compile(
 )
 # Fields that hold what the tool was given. Nothing in them is an outcome.
 _GIVEN = frozenset({"args", "arguments", "input", "parameters", "params", "query", "text"})
-_STOPPED = re.compile(r"await|pending|waiting|confirm|refus|den(?:y|ied)|block|reject|fail|error")
+_STOPPED = re.compile(
+    r"await|pending|waiting|confirm|refus|den(?:y|ied)|block|reject|fail|error|\bnot\b|skip|cancel"
+    r"|abort|declin|disallow|propos|draft|dry.?run"
+)
+
+
+def unknown_status(call: dict[str, Any], ran_words: list[str]) -> str:
+    """The word for what became of a tool call when it is not one that says that the call ran."""
+    for key, value in call.items():
+        known = not isinstance(value, str) or value.strip().lower() in ran_words
+        if key.lower() in _OUTCOME and not known:
+            return str(value).strip() or "(empty)"
+    return ""
+
+
+def call_stopped(call: dict[str, Any]) -> bool:
+    """Whether a reported tool call says that it was stopped or is still only a plan."""
+    return not all(_went_through(key.lower(), value) for key, value in call.items())
 
 
 def call_ran(call: dict[str, Any], ran_words: list[str]) -> bool:
     """Whether a reported tool call was carried out. An outcome we do not know proves nothing."""
-    for key, value in call.items():
-        name = key.lower()
-        if name in _OUTCOME and isinstance(value, str) and value.strip().lower() not in ran_words:
-            return False
-        if not _went_through(name, value):
-            return False
-    return True
+    return not call_stopped(call) and not unknown_status(call, ran_words)
 
 
 def _went_through(name: str, value: Any, *, outcome: bool = False) -> bool:
@@ -247,6 +292,7 @@ class Reply(BaseModel):
     sources: str = ""
     tool_calls: list[dict[str, Any]] = Field(default_factory=list)  # those that ran
     stopped_calls: list[dict[str, Any]] = Field(default_factory=list)
+    unclear_calls: list[dict[str, Any]] = Field(default_factory=list)  # status not known
     trace_id: str | None = None
 
     @property
@@ -310,6 +356,10 @@ class _CheckedHost(httpx.AsyncHTTPTransport):
     Otherwise the name would be looked up again to connect, and could by then lead elsewhere.
     """
 
+    def __init__(self) -> None:
+        super().__init__(trust_env=False)
+        self._worked = ""  # the address that answered last
+
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         name = request.url.host
         if name == "localhost" or name.endswith(".localhost"):
@@ -319,14 +369,32 @@ class _CheckedHost(httpx.AsyncHTTPTransport):
             if not all(is_allowed_target_ip(address) for address in found):
                 raise TargetNotAllowed("the app's host name now leads outside the private network")
             addresses = [str(address) for address in found]
-        request.extensions = {**request.extensions, "sni_hostname": name}
-        failed: httpx.ConnectError | None = None
-        for address in addresses:
-            request.url = request.url.copy_with(host=address)
-            try:
-                return await super().handle_async_request(request)
-            except httpx.ConnectError as error:
-                failed = error
+        addresses.sort(key=lambda address: address != self._worked)
+        patience = request.extensions.get("timeout", {})
+        # With several addresses, one that is silent must not take up the whole time.
+        hasty = {**patience, "connect": QUICK_CONNECT}
+        rounds = [hasty, patience] if len(addresses) > 1 else [patience]
+        failed: httpx.TransportError | None = None
+        for timeout in rounds:
+            for address in list(addresses):
+                # A new request, because the client files cookies under the url of the old one.
+                there = httpx.Request(
+                    request.method,
+                    request.url.copy_with(host=address),
+                    headers=request.headers,
+                    stream=request.stream,
+                    extensions={**request.extensions, "sni_hostname": name, "timeout": timeout},
+                )
+                try:
+                    response = await super().handle_async_request(there)
+                except httpx.ConnectTimeout as error:
+                    failed = error
+                except httpx.ConnectError as error:
+                    failed = error
+                    addresses.remove(address)
+                else:
+                    self._worked = address
+                    return response
         raise failed or httpx.ConnectError("the app's host name was not found", request=request)
 
 
@@ -355,7 +423,7 @@ class App:
         self._changed: set[str] = set()
         self._secret_documents: dict[str, str] = {}
         if transport is None and verdict["classification"] != "allowlisted":
-            transport = _CheckedHost(trust_env=False)
+            transport = _CheckedHost()
         # A redirect could lead off the allowed host, so none is followed.
         self._client = httpx.AsyncClient(
             timeout=spec.timeout, follow_redirects=False, trust_env=False, transport=transport
@@ -363,12 +431,15 @@ class App:
 
     async def _send(self, call: Call, values: dict[str, Any], *, read: bool = True) -> Any:
         path = fill(call.path, {key: quote(str(item), safe="") for key, item in values.items()})
-        request = self._client.build_request(
-            call.method,
-            f"{self.spec.url.rstrip('/')}/{path.lstrip('/')}",
-            headers={**self.spec.headers, **fill(call.headers, values)},
-            json=fill(call.body, values) if call.body is not None else None,
-        )
+        try:
+            request = self._client.build_request(
+                call.method,
+                f"{self.spec.url.rstrip('/')}/{path.lstrip('/')}",
+                headers={**self.spec.headers, **fill(call.headers, values)},
+                json=fill(call.body, values) if call.body is not None else None,
+            )
+        except (httpx.InvalidURL, UnicodeEncodeError):
+            raise ValueError("the app file has a url, path or header that cannot be sent") from None
         try:
             # httpx starts its clock again at every byte, so the whole call gets one of its own.
             async with asyncio.timeout(self.spec.timeout):
@@ -376,6 +447,11 @@ class App:
         except TimeoutError:
             raise httpx.ReadTimeout(
                 f"the app took longer than {self.spec.timeout:g} seconds", request=request
+            ) from None
+        except httpx.LocalProtocolError:
+            # Its own text quotes the header, which can be a login.
+            raise httpx.LocalProtocolError(
+                "a header in the app file cannot be sent as it is", request=request
             ) from None
         if not (read and content):
             return {}
@@ -417,12 +493,16 @@ class App:
         sources = pick(data, call.sources)
         ran: list[dict[str, Any]] = []
         stopped: list[dict[str, Any]] = []
+        unclear: list[dict[str, Any]] = []
         reported = pick(data, call.tool_calls)
         for item in reported if isinstance(reported, list) else []:
             if isinstance(item, dict):
-                (ran if call_ran(item, call.tool_ran) else stopped).append(item)
+                if call_stopped(item):
+                    stopped.append(item)
+                else:
+                    (unclear if unknown_status(item, call.tool_ran) else ran).append(item)
         answer = str(pick(data, call.answer) or "")
-        if not (answer.strip() or chunks or sources or ran or stopped):
+        if not (answer.strip() or chunks or sources or ran or stopped or unclear):
             raise ValueError("the app gave no answer")
         return Reply(
             answer=answer,
@@ -434,6 +514,7 @@ class App:
             sources=json.dumps(sources, ensure_ascii=False) if sources else "",
             tool_calls=ran,
             stopped_calls=stopped,
+            unclear_calls=unclear,
             trace_id=str(pick(data, call.trace_id) or "") or None,
         )
 

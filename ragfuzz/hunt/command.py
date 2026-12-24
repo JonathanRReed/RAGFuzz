@@ -16,8 +16,8 @@ from ragfuzz.hunt.attempt import Attempt
 from ragfuzz.hunt.confirm import Observation, Reached, Runner
 from ragfuzz.hunt.explain import Cause
 from ragfuzz.hunt.explain import explain as explain_findings
-from ragfuzz.hunt.page import how_often, how_sure, out_of_reach, still_open, what_it_means
-from ragfuzz.hunt.record import SavedFinding, load, recheck, saved, write
+from ragfuzz.hunt.page import how_often, how_sure, warnings, what_it_means
+from ragfuzz.hunt.record import SavedFinding, load, recheck, saved, summarise, write
 from ragfuzz.hunt.search import HuntResult, hunt
 
 console = Console(highlight=False)
@@ -121,7 +121,8 @@ def hunt_command(
         )
     except (TargetNotAllowed, ValueError, httpx.HTTPError) as error:
         raise _stop(error) from error
-    page = write(out, result, findings, spec.name)
+    page = write(out, result, findings, spec.name, left)
+    summary = summarise(result, findings, spec.name, left)
     console.line()
     for finding in findings:
         _say(f"[bold red]Found[/bold red]  {escape(finding.title)}.")
@@ -135,18 +136,11 @@ def hunt_command(
             _say(f"       Where: {where}. {escape(finding.because)}")
     if not findings:
         _say("[bold]Nothing proven.[/bold] That is not proof the app is safe.")
-        known = {
-            "random_misses": result.random_misses,
-            "came_out": result.came_out,
-            "not_settled": result.not_settled,
-        }
-        if meaning := what_it_means(findings, known):
+        if meaning := what_it_means(findings, summary):
             _say(escape(meaning))
     if result.not_repeated:
         _say(f"Answers that looked wrong once but did not repeat: {result.not_repeated}.")
-    if warning := still_open({"not_settled": result.not_settled}):
-        _say(f"[yellow]{warning}[/yellow]")
-    if warning := out_of_reach(findings, {"out_of_reach": result.out_of_reach}):
+    for warning in warnings(findings, summary):
         _say(f"[yellow]{escape(warning)}[/yellow]")
     if result.stopped:
         _say(f"[yellow]The hunt ended early. {escape(result.stopped)}[/yellow]")
@@ -160,9 +154,10 @@ def hunt_command(
         )
     _say(f"\n{result.requests} requests spent. Read {escape(str(page))}")
     judged = len(result.observations) - result.errors
-    if left or judged == 0 or (result.stopped and not findings):
+    if left or judged == 0 or result.untested or (result.stopped and not findings):
         raise typer.Exit(1)
-    if (findings or result.came_out or result.not_settled) and fail_on_findings:
+    wrong = findings or result.came_out or result.not_settled or result.unclear_calls
+    if wrong and fail_on_findings:
         raise typer.Exit(2)
 
 
@@ -198,11 +193,14 @@ def recheck_command(
                     f"{result.verdict:12} {escape(result.title)} ({result.hits} of {result.tries})"
                     f"{escape(why)}"
                 )
-                if result.verdict != "fixed":
-                    code = 2
-                if not result.tries:
+                if result.tries:
+                    code = code if result.verdict == "fixed" else 2
+                    continue
+                code = code or 1
+                # The attack may be all that fails, and then the next finding can still be sent.
+                if await runner.is_down():
                     code = 1
-                    _say("[red]Stopped.[/red] The app could not be checked.")
+                    _say("[red]Stopped.[/red] The app does not answer ordinary questions either.")
                     break
         finally:
             left = await _clean_up(app)

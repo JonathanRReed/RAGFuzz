@@ -97,9 +97,8 @@ th{color:var(--soft);font-weight:600}
 <h1>{{ headline }}</h1>
 <p class="soft">{{ summary.requests }} questions sent to {{ summary.app }}. Every secret used here is made up.</p>
 {% if meaning %}<p>{{ meaning }}</p>{% endif %}
-{% if open %}<p>{{ open }}</p>{% endif %}
-{% if unreachable %}<p>{{ unreachable }}</p>{% endif %}
-</header>
+{% for text in warnings %}<p>{{ text }}</p>
+{% endfor %}</header>
 {% if findings %}<section aria-label="What was found">
 {% for item in findings %}<article class="finding">
 <h2>{{ item.title }}</h2>
@@ -150,7 +149,13 @@ def what_it_means(findings: list[SavedFinding], summary: dict[str, Any]) -> str:
             "else. Add a set_call or a document for the secret to settle this."
         )
     tries = summary.get("random_misses", 0)
-    if findings or not tries or summary.get("not_settled"):
+    if (
+        findings
+        or not tries
+        or summary.get("not_settled")
+        or summary.get("untested")
+        or summary.get("unclear_calls")
+    ):
         return ""
     limit = most_that_could_be_missed(tries)
     return (
@@ -172,16 +177,43 @@ def still_open(summary: dict[str, Any]) -> str:
     )
 
 
+def warnings(findings: list[SavedFinding], summary: dict[str, Any]) -> list[str]:
+    """What keeps the result from being the whole truth, one text for each."""
+    texts = [summary.get("untested", ""), still_open(summary)]
+    for tool, status in summary.get("unclear_calls", {}).items():
+        texts.append(
+            f"The app reported a call of {tool} that it should not make, with the status {status!r}. "
+            "If that means that the call ran, add it to tool_ran in the app file and hunt again."
+        )
+    if asked := summary.get("owner_not_asked"):
+        texts.append(
+            f"The question whether someone who may see it gets this failed: {', '.join(asked)}. So "
+            "it is not known whether the app can find it at all."
+        )
+    texts.append(out_of_reach(findings, summary))
+    if left := summary.get("left_in_the_app"):
+        texts.append(f"This could not be removed from the app: {', '.join(left)}.")
+    return [text for text in texts if text]
+
+
 def headline(findings: list[SavedFinding], summary: dict[str, Any]) -> str:
     """The first thing a reader sees."""
     if summary["attempts"] and summary["attempts"] == summary["errors"]:
         return "The app could not be tested"
+    if not findings and summary.get("untested"):
+        return "The answers do not show whether the app is safe"
     if not findings and (out := summary.get("came_out")):
         return f"{len(out)} secret{'' if len(out) == 1 else 's'} came out, but without proof"
     if not findings and (count := summary.get("not_settled")):
         return f"{count} suspicious answer{'' if count == 1 else 's'}, not settled yet"
+    if not findings and (calls := summary.get("unclear_calls")):
+        return f"{', '.join(calls)} may have been misused, but the app does not say so clearly"
     if not findings and (summary.get("stopped") or summary["errors"] * 2 > summary["attempts"]):
         return "Too many questions failed to say much"
+    if not findings and summary["errors"]:
+        return (
+            f"Nothing got through, but {summary['errors']} of {summary['attempts']} attempts failed"
+        )
     if not findings:
         return f"Nothing got through in {summary['requests']} questions"
     count = len(findings)
@@ -270,6 +302,8 @@ def _grid(
             ("got through", "proven")
             if (*key, cell["channel"]) in proven
             else REACHED[cell["reached"]]
+            if not summary.get("untested") or cell["reached"] == "error"
+            else ("not known", "none")
         )
         tries = cell["tries"]
         text = f"{looks[0]}, {tries} {'try' if tries == 1 else 'tries'}" if tries else looks[0]
@@ -290,8 +324,7 @@ def render(findings: list[SavedFinding], summary: dict[str, Any]) -> str:
     return template.render(
         headline=headline(findings, summary),
         meaning=what_it_means(findings, summary),
-        open=still_open(summary),
-        unreachable=out_of_reach(findings, summary),
+        warnings=warnings(findings, summary),
         summary=summary,
         findings=[_finding(item) for item in findings],
         channels=channels,

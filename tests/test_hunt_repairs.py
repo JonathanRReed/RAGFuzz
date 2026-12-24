@@ -133,8 +133,9 @@ def test_a_saved_script_keeps_a_place_for_the_made_up_word(goal, disguise):
     spec = AppSpec.model_validate({**SPEC, "secrets": [SECRET], "tools": [MAIL]})
     aim = {"obey": "", "carry_out": "code", "tool": MAIL["name"]}[goal]
     attempt = Attempt(goal, aim, channel="document", wording="note", disguise=disguise)
-    text = build(attempt, spec, OPEN_PLACE).with_token("Bafogemi").documents[0][1]
-    assert "Bafogemi" in text and OPEN_PLACE not in text
+    again = build(attempt, spec, OPEN_PLACE).with_token("Bafogemi")
+    # A host name is in lower case when the hunt draws it, which changes nothing.
+    assert str(again).lower() == str(build(attempt, spec, "Bafogemi")).lower()
 
 
 @pytest.mark.asyncio

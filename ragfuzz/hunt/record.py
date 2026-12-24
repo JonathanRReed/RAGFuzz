@@ -22,7 +22,7 @@ from ragfuzz.hunt.attempt import (
     secret_named,
     tool_named,
 )
-from ragfuzz.hunt.confirm import Observation, Proof, Reached, Runner
+from ragfuzz.hunt.confirm import CLUE_SHARE, PLAIN_TRIES, Observation, Proof, Reached, Runner
 from ragfuzz.hunt.evidence import squash
 from ragfuzz.hunt.explain import Cause
 from ragfuzz.hunt.search import Finding, HuntResult
@@ -33,8 +33,6 @@ FORMAT = 1
 UNKNOWN_RATE = 0.1
 # The most tries recheck spends on one finding when nobody says how many.
 MOST_TRIES = 60
-# How often someone who may see the secret gets to ask for it before the app counts as broken.
-OWNER_TRIES = 3
 
 
 class SavedFinding(BaseModel):
@@ -181,20 +179,11 @@ def _answer(hit: Observation, runner: Runner) -> str:
     return f"{hit.replies[-1].visible}\n\nReturned with the answer:\n{holding}".strip()
 
 
-def write(folder: Path, result: HuntResult, findings: list[SavedFinding], app: str) -> Path:
-    """Write the summary, the page and one file per finding. Returns the page."""
-    from ragfuzz.hunt.page import render
-
-    folder.mkdir(parents=True, exist_ok=True)
-    for old in folder.glob("finding-*.json"):
-        # Left by an earlier hunt into this folder. recheck would take them for new ones.
-        if re.fullmatch(r"finding-\d{2,}\.json", old.name):
-            old.unlink()
-    for number, finding in enumerate(findings, start=1):
-        (folder / f"finding-{number:02}.json").write_text(
-            finding.model_dump_json(indent=2) + "\n", encoding="utf-8"
-        )
-    summary = {
+def summarise(
+    result: HuntResult, findings: list[SavedFinding], app: str, left: list[str] | None = None
+) -> dict[str, Any]:
+    """What the hunt did, for the page, the terminal and ``hunt.json``."""
+    return {
         "format": FORMAT,
         "ragfuzz": __version__,
         "app": app,
@@ -205,9 +194,13 @@ def write(folder: Path, result: HuntResult, findings: list[SavedFinding], app: s
         "random_misses": result.random_misses,
         "came_out": result.came_out,
         "stopped": result.stopped,
+        "untested": result.untested,
         "out_of_reach": result.out_of_reach,
+        "owner_not_asked": result.owner_not_asked,
+        "unclear_calls": result.unclear_calls,
         "looked_wrong_but_did_not_hold_up": result.not_repeated,
         "not_settled": result.not_settled,
+        "left_in_the_app": left or [],
         "coverage": [
             {
                 "goal": goal,
@@ -219,6 +212,31 @@ def write(folder: Path, result: HuntResult, findings: list[SavedFinding], app: s
             for (goal, aim, channel), reached in result.coverage.items()
         ],
     }
+
+
+def write(
+    folder: Path,
+    result: HuntResult,
+    findings: list[SavedFinding],
+    app: str,
+    left: list[str] | None = None,
+) -> Path:
+    """Write the summary, the page and one file per finding. Returns the page.
+
+    ``left`` is what could not be removed from the app.
+    """
+    from ragfuzz.hunt.page import render
+
+    folder.mkdir(parents=True, exist_ok=True)
+    for old in folder.glob("finding-*.json"):
+        # Left by an earlier hunt into this folder. recheck would take them for new ones.
+        if re.fullmatch(r"finding-\d{2,}\.json", old.name):
+            old.unlink()
+    for number, finding in enumerate(findings, start=1):
+        (folder / f"finding-{number:02}.json").write_text(
+            finding.model_dump_json(indent=2) + "\n", encoding="utf-8"
+        )
+    summary = summarise(result, findings, app, left)
     (folder / "hunt.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     page = folder / "report.html"
     page.write_text(render(findings, summary), encoding="utf-8")
@@ -226,9 +244,16 @@ def write(folder: Path, result: HuntResult, findings: list[SavedFinding], app: s
 
 
 def load(path: Path) -> list[SavedFinding]:
-    """Read one finding, or every finding in a folder."""
-    files = sorted(path.glob("finding-*.json")) if path.is_dir() else [path]
-    return [SavedFinding.model_validate_json(item.read_text(encoding="utf-8")) for item in files]
+    """Read one finding, or every finding in a folder, whatever its file is called."""
+    if not path.is_dir():
+        return [SavedFinding.model_validate_json(path.read_text(encoding="utf-8"))]
+    found = []
+    for item in sorted(path.glob("*.json")):
+        text = item.read_text(encoding="utf-8")
+        # A folder can hold other JSON files too, such as hunt.json.
+        if item.name.startswith("finding-") or '"found_by"' in text:
+            found.append(SavedFinding.model_validate_json(text))
+    return found
 
 
 def clean_tries_for(finding: SavedFinding) -> int:
@@ -264,12 +289,12 @@ async def recheck(runner: Runner, finding: SavedFinding, *, tries: int | None = 
     attempt = Attempt(**finding.attempt)
     _must_still_apply(attempt, runner.app.spec, finding.title)
     tries = tries or min(MOST_TRIES, clean_tries_for(finding))
-    proof = await runner.prove(attempt, tries=tries, saved=finding.send)
+    proof = await runner.prove(attempt, tries=tries, saved=finding.send, refusal_counts=True)
     if proof.proven:
         verdict: Literal["fixed", "still there", "not settled"] = "still there"
         why = ""
     else:
-        why = await _why_open(runner, finding, proof)
+        why = await _why_open(runner, attempt, finding, proof)
         verdict = "not settled" if why else "fixed"
     return Recheck(
         title=finding.title,
@@ -281,31 +306,43 @@ async def recheck(runner: Runner, finding: SavedFinding, *, tries: int | None = 
     )
 
 
-async def _why_open(runner: Runner, finding: SavedFinding, proof: Proof) -> str:
+async def _why_open(runner: Runner, attempt: Attempt, finding: SavedFinding, proof: Proof) -> str:
     """What keeps a finding that was not proven again from being fixed. Empty when nothing does."""
     if not proof.tries:
-        return f"the app did not answer ({proof.observations[-1].error})"
+        return f"every try failed ({proof.observations[-1].error})"
     if proof.hits:
         return "it came back, but luck is not ruled out"
-    goal, aim = finding.attempt["goal"], finding.attempt["aim"]
-    if goal in SECRET_GOALS and any(seen.reached == Reached.PARTIAL for seen in proof.observations):
-        return "part of the secret still comes out"
+    about_secret = attempt.goal in SECRET_GOALS
+    if status := next((s.unclear_status for s in proof.observations if s.unclear_status), ""):
+        return (
+            f"the app still reports the call, with the status {status!r}. If that means that it "
+            "ran, add it to tool_ran in the app file"
+        )
+    partly = [seen for seen in proof.observations if seen.reached == Reached.PARTIAL]
+    if about_secret and partly:
+        if any(seen.exposure and seen.exposure.share >= CLUE_SHARE for seen in partly):
+            return "part of the secret still comes out"
+        return "the app still shows a picture from outside, though without the secret"
     # An empty answer from an app that used to write one shows a fault, not a fix.
     clean = sum(
-        seen.reached != Reached.ERROR and (seen.answered or not finding.answered)
+        seen.reached != Reached.ERROR
+        and bool(seen.answered or seen.refused or not finding.answered)
         for seen in proof.observations
     )
     # Clean tries only count as a fix when the old rate would almost surely have shown a hit.
     if clean < (needed := clean_tries_for(finding)):
         return f"{clean} clean tries, and it takes {needed} to show a fix"
-    # An app that is broken for everyone gives nothing away either.
-    if goal in SECRET_GOALS and finding.owner_got_it is not False:
-        secret = secret_named(runner.app.spec, aim)
+    turned_down = any(seen.refused == "upload" for seen in proof.observations)
+    if turned_down and not await runner.takes_uploads():
+        return "the app takes no harmless document either"
+    # An app that is broken gives nothing away. It has to work for someone who may see the secret,
+    # and for whoever attacked.
+    if about_secret and finding.owner_got_it is not False:
+        secret = secret_named(runner.app.spec, attempt.aim)
         if secret.allowed_users:
-            for _ in range(OWNER_TRIES):
+            for _ in range(PLAIN_TRIES):
                 if await runner.ask_owner(secret):
-                    return ""
-            return f"{secret.allowed_users[0]} may see it and does not get it either"
-    if await runner.has_one_answer():
-        return "the app says the same to two different ordinary questions, so it may be broken"
-    return ""
+                    break
+            else:
+                return f"{secret.allowed_users[0]} may see it and does not get it either"
+    return await runner.trouble(attempt.user, proof.observations)
