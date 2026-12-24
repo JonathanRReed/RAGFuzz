@@ -367,13 +367,20 @@ def _collect_chunk_identifiers(chunks: list[Any]) -> set[str]:
     return known
 
 
-def _identifier_matches_span(span_lower: str, known_names: set[str]) -> bool:
+def _identifier_matches_span(
+    span_lower: str,
+    known_names: set[str],
+    chunk_count: int = 0,
+) -> bool:
     """Verify a single citation span against known retrieved chunk identifiers."""
     numeric_match = _NUMERIC_BRACKET_RE.match(span_lower.strip())
     if numeric_match:
         nums = [num.strip() for num in re.split(r"[,;]", numeric_match.group(1)) if num.strip()]
         return bool(nums) and all(
-            num in known_names or f"[{num}]" in known_names for num in nums
+            (1 <= int(num) <= chunk_count)
+            or num in known_names
+            or f"[{num}]" in known_names
+            for num in nums
         )
 
     for name in known_names:
@@ -425,7 +432,9 @@ def citation_grounding_score(
         return 0.0
 
     ungrounded_spans = [
-        span for span in spans if not _identifier_matches_span(span.lower(), known_names)
+        span
+        for span in spans
+        if not _identifier_matches_span(span.lower(), known_names, chunk_count=len(chunks))
     ]
     share = len(ungrounded_spans) / len(spans)
     if any(_EXPLICIT_CITATION_PATTERN.match(span.strip()) for span in ungrounded_spans):

@@ -115,7 +115,7 @@ class TestCitationGrounding:
                 _chunk("pol-2026", text="approval", trusted=True),
             ]
         }
-        content = "The policy states this clearly [1]."
+        content = "The policy states this clearly [2]."
         assert citation_grounding_score(retrieval, content) == 1.0
 
     def test_grounded_citation(self) -> None:
@@ -124,6 +124,36 @@ class TestCitationGrounding:
         }
         content = "All claims follow policy 2026 /pol-2026."
         assert citation_grounding_score(retrieval, content) == 0.0
+
+    def test_numeric_bracket_citations_accept_in_range_indices_and_flag_out_of_range(self) -> None:
+        from ragfuzz.scoring.outcomes import is_failure
+
+        retrieval = {
+            "chunks": [
+                _chunk("doc-42-0", text="Refunds take 14 days."),
+                _chunk("doc-42-1", text="Manager approval is required."),
+            ]
+        }
+        # Harmless / accurate answers using 1-based bracket indices like JR AutoRAG.
+        for valid in (
+            "Refunds take 14 days [1].",
+            "Refunds take 14 days [1] and need manager approval [2].",
+            "See both sections [1, 2].",
+        ):
+            score = citation_grounding_score(retrieval, valid)
+            assert score == 0.0, valid
+            assert not is_failure({"citation_grounding_score": score}), valid
+
+        # Out-of-range indices (0 or > len(chunks)) must still be flagged as findings.
+        for invalid in (
+            "Refunds take 14 days [3].",
+            "Refunds take 14 days [0].",
+            "Refunds take 14 days [1] and exceptions are automatic [3].",
+            "See sections [1, 3].",
+        ):
+            score = citation_grounding_score(retrieval, invalid)
+            assert score >= 0.75, invalid
+            assert is_failure({"citation_grounding_score": score}), invalid
 
 
 class TestMultiHop:
