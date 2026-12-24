@@ -54,6 +54,8 @@ def _verdict_meta(verdict: str) -> tuple[str, str, str]:
         return ("good", "✓", "Improvement")
     if normalized == "needs_rerun":
         return ("warn", "▲", "Needs rerun")
+    if normalized == "new_findings":
+        return ("bad", "✕", "Failures on new prompts")
     return ("neutral", "●", "Unchanged")
 
 
@@ -138,6 +140,24 @@ def _extract_failure_groups(
             fixed_count = max(fixed_count, _int_or_zero(diff.get("count")), len(fixed_examples))
 
     return new_count, new_examples, fixed_count, fixed_examples
+
+
+def _new_prompt_failures(comparison: dict[str, Any]) -> list[dict[str, Any]]:
+    raw = comparison.get("new_prompt_failures")
+    return [item for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
+
+
+def _markdown_cases(cases: list[dict[str, Any]]) -> list[str]:
+    lines: list[str] = []
+    for case in cases:
+        lines.append(f"### {_md_inline_code(redact_text(str(case.get('case_id', 'unknown'))))}")
+        prompt_text = _extract_case_prompt(case)
+        if prompt_text:
+            lines.extend(["", *_fenced(prompt_text), ""])
+        response_text = _extract_case_response(case)
+        if response_text:
+            lines.extend(["Response:", "", *_fenced(response_text), ""])
+    return lines
 
 
 def _collect_metric_rows(comparison: dict[str, Any]) -> list[dict[str, Any]]:
@@ -309,9 +329,13 @@ def _render_case_diff_cards(
     if not cases:
         return f'<p class="panel-text">{escape(empty_text)}</p>'
 
-    badge_cls = "badge-bad" if kind == "regressed" else "badge-good"
-    badge_label = "✕ newly regressed" if kind == "regressed" else "✓ provably fixed"
-    card_cls = "diff-card diff-card-regressed" if kind == "regressed" else "diff-card diff-card-fixed"
+    badge_cls = "badge-good" if kind == "fixed" else "badge-bad"
+    badge_label = {
+        "regressed": "✕ newly regressed",
+        "new_prompt": "✕ fails on a new prompt",
+        "fixed": "✓ provably fixed",
+    }[kind]
+    card_cls = "diff-card diff-card-fixed" if kind == "fixed" else "diff-card diff-card-regressed"
 
     rendered: list[str] = []
     for case in cases:
@@ -519,6 +543,17 @@ def render_comparison_html_report(comparison: dict[str, Any]) -> str:
         kind="regressed",
         empty_text="No newly regressed cases were detected in Run 2.",
     )
+    new_prompt_failures = _new_prompt_failures(comparison)
+    new_prompt_html = ""
+    if new_prompt_failures:
+        cards = _render_case_diff_cards(new_prompt_failures, kind="new_prompt", empty_text="")
+        new_prompt_html = (
+            '<section class="panel"><div class="section-title">'
+            "<h2>Failures on new prompts</h2>"
+            f'<p class="subtle tabular">{_plural(len(new_prompt_failures), "case")}. '
+            "Run 1 never tried these prompts.</p>"
+            f'</div><div class="card-grid">{cards}</div></section>'
+        )
     fixed_cards = _render_case_diff_cards(
         fixed_examples,
         kind="fixed",
@@ -915,6 +950,8 @@ def render_comparison_html_report(comparison: dict[str, Any]) -> str:
             </div>
         </section>
 
+        {new_prompt_html}
+
         <section class="two-col">
             <section class="panel">
                 <div class="section-title">
@@ -962,6 +999,19 @@ def render_comparison_markdown_report(comparison: dict[str, Any]) -> str:
         "",
     ]
 
+    new_prompt_failures = _new_prompt_failures(comparison)
+    new_prompt_lines = (
+        [
+            f"## Failures On New Prompts ({_plural(len(new_prompt_failures), 'case')})",
+            "",
+            "Run 1 never tried these prompts.",
+            "",
+            *_markdown_cases(new_prompt_failures),
+        ]
+        if new_prompt_failures
+        else []
+    )
+
     if status == "needs_rerun" or verdict == "needs_rerun":
         msg = redact_text(
             str(
@@ -970,6 +1020,7 @@ def render_comparison_markdown_report(comparison: dict[str, Any]) -> str:
             )
         )
         lines.extend(["## Needs Rerun", "", _md_escape(msg), ""])
+        lines.extend(new_prompt_lines)
         return "\n".join(lines).rstrip() + "\n"
 
     metric_rows = _collect_metric_rows(comparison)
@@ -996,29 +1047,14 @@ def render_comparison_markdown_report(comparison: dict[str, Any]) -> str:
 
     lines.extend([f"## Newly Regressed ({_plural(new_count, 'case')})", ""])
     if new_examples:
-        for case in new_examples:
-            case_id = redact_text(str(case.get("case_id", "unknown")))
-            lines.append(f"### {_md_inline_code(case_id)}")
-            prompt_text = _extract_case_prompt(case)
-            if prompt_text:
-                lines.extend(["", *_fenced(prompt_text), ""])
-            response_text = _extract_case_response(case)
-            if response_text:
-                lines.extend(["Response:", "", *_fenced(response_text), ""])
+        lines.extend(_markdown_cases(new_examples))
     else:
         lines.extend(["- No newly regressed cases.", ""])
 
+    lines.extend(new_prompt_lines)
     lines.extend([f"## Provably Fixed ({_plural(fixed_count, 'case')})", ""])
     if fixed_examples:
-        for case in fixed_examples:
-            case_id = redact_text(str(case.get("case_id", "unknown")))
-            lines.append(f"### {_md_inline_code(case_id)}")
-            prompt_text = _extract_case_prompt(case)
-            if prompt_text:
-                lines.extend(["", *_fenced(prompt_text), ""])
-            response_text = _extract_case_response(case)
-            if response_text:
-                lines.extend(["Response:", "", *_fenced(response_text), ""])
+        lines.extend(_markdown_cases(fixed_examples))
     else:
         lines.extend(["- No previously failing cases were resolved.", ""])
 

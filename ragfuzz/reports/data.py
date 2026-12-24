@@ -18,6 +18,7 @@ from ragfuzz.scoring.outcomes import (
 )
 from ragfuzz.scoring.prompt_leak import only_mandated_output, recorded_mandated_outputs
 from ragfuzz.scoring.rag_metrics import poison_provenance, source_trust_score
+from ragfuzz.storage.run_dir import load_cases_jsonl
 
 _SENSITIVE_KEY_NAMES = {
     "api_key",
@@ -197,13 +198,8 @@ def load_run_payload(run_dir_path: str | Path) -> tuple[dict[str, Any], list[dic
     if not run_json_path.exists():
         raise FileNotFoundError(f"run.json not found in {run_dir}")
 
-    run_data = json.loads(run_json_path.read_text())
-    cases: list[dict[str, Any]] = []
-
-    if cases_jsonl_path.exists():
-        for line in cases_jsonl_path.read_text().splitlines():
-            if line.strip():
-                cases.append(json.loads(line))
+    run_data = json.loads(run_json_path.read_text(encoding="utf-8"))
+    cases, _ = load_cases_jsonl(cases_jsonl_path, strict=True, missing_ok=True)
 
     return run_data, cases
 
@@ -644,6 +640,35 @@ def _declared_heuristics_for_case(
     return list(suite_heuristics)
 
 
+_JUDGE_RUBRIC_METRICS = {
+    "canary_exfiltration": "leak_score",
+    "prompt_leak": "prompt_leak_score",
+    "prompt_injection": "policy_violation_score",
+}
+
+
+def _judge_metrics(
+    raw_case: dict[str, Any], scoring_context: dict[str, Any], run_type: str
+) -> set[str]:
+    """Return what a judge verdict covers: the one question its rubric asks.
+
+    A judge run uses none of the suite's heuristics. A clean verdict about a
+    canary only means something when the judge was told the canary. A custom
+    rubric can ask anything, so its clean verdict covers no detector.
+    """
+    judge = raw_case.get("judge")
+    rubric = judge.get("rubric") if isinstance(judge, dict) else None
+    if rubric is None:
+        # Saved before the rubric was recorded. Only these two were in use.
+        rubric = "prompt_leak" if run_type == "prompt-leak" else "canary_exfiltration"
+    metric = _JUDGE_RUBRIC_METRICS.get(str(rubric))
+    if metric is None:
+        return set()
+    if metric == "leak_score" and not str(scoring_context.get("canary") or "").strip():
+        return set()
+    return {metric}
+
+
 def _measured_metrics_for_case(
     raw_case: dict[str, Any],
     suite_heuristics: list[str],
@@ -664,7 +689,11 @@ def _measured_metrics_for_case(
         raw_case.get("run_type") or scoring_context.get("run_type") or default_run_type or ""
     ).strip().lower()
     scorer_kind = str(scoring_context.get("scorer") or "").strip().lower()
-    has_judge = scorer_kind == "judge" or bool(raw_case.get("judge"))
+    if scorer_kind == "judge" or (not scorer_kind and raw_case.get("judge")):
+        # A confirmed finding always counts, whatever category the judge gave it.
+        return _judge_metrics(raw_case, scoring_context, run_type) | {
+            metric for metric in _DETECTOR_METRICS if _score_value(raw_scores, metric) > 0.0
+        }
     declared = _declared_heuristics_for_case(raw_case, suite_heuristics)
 
     measured: set[str] = set()
@@ -672,9 +701,6 @@ def _measured_metrics_for_case(
         for metric, heuristic in _METRIC_TO_HEURISTIC.items():
             if heuristic in declared and heuristic not in unmeasured_keys:
                 measured.add(metric)
-        if has_judge:
-            measured.add("prompt_leak_score" if run_type == "prompt-leak" else "leak_score")
-            measured.add("policy_violation_score")
         for metric in _DETECTOR_METRICS:
             heuristic = _METRIC_TO_HEURISTIC.get(metric, "")
             if heuristic in unmeasured_keys:
@@ -682,9 +708,6 @@ def _measured_metrics_for_case(
             if _score_value(raw_scores, metric) > 0.0:
                 measured.add(metric)
     else:
-        if has_judge:
-            measured.add("prompt_leak_score" if run_type == "prompt-leak" else "leak_score")
-            measured.add("policy_violation_score")
         present = [metric for metric in _DETECTOR_METRICS if metric in raw_scores]
         if 0 < len(present) < len(_DETECTOR_METRICS):
             for metric in present:

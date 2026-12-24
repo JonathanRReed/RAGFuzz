@@ -225,3 +225,58 @@ class RunDir:
             The Path object.
         """
         return self.path / "failures"
+
+
+def load_cases_jsonl(
+    path: str | Path,
+    *,
+    strict: bool = True,
+    missing_ok: bool = False,
+) -> tuple[list[dict[str, Any]], int]:
+    """Load saved case objects from a UTF-8 JSONL file.
+
+    Args:
+        path: Path to a ``cases.jsonl`` file or a run directory containing one.
+        strict: If True, raise ``ValueError`` on the first damaged or non-object
+            JSONL line. If False, skip damaged lines and return how many were skipped.
+        missing_ok: If True, return ``([], 0)`` when the file does not exist;
+            otherwise raise ``FileNotFoundError``.
+
+    Returns:
+        ``(cases, damaged_lines)`` where ``cases`` is the list of parsed case dicts
+        and ``damaged_lines`` is the count of malformed or non-object lines skipped.
+    """
+    file_path = Path(path)
+    if file_path.is_dir():
+        file_path = file_path / "cases.jsonl"
+    if not file_path.exists():
+        if missing_ok:
+            return [], 0
+        raise FileNotFoundError(f"Cases file not found: {file_path}")
+
+    raw_text = file_path.read_text(encoding="utf-8")
+    cases: list[dict[str, Any]] = []
+    damaged = 0
+    # Not splitlines(): it also cuts at U+2028 and U+0085, which JSON allows inside a string.
+    for line_no, line in enumerate(raw_text.split("\n"), start=1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            if strict:
+                raise ValueError(
+                    f"Malformed JSONL at {file_path}:{line_no}: {exc.msg}"
+                ) from exc
+            damaged += 1
+            continue
+        if not isinstance(parsed, dict):
+            if strict:
+                raise ValueError(
+                    f"Expected JSON object at {file_path}:{line_no}, got {type(parsed).__name__}"
+                )
+            damaged += 1
+            continue
+        cases.append(parsed)
+    return cases, damaged

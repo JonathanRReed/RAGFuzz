@@ -1888,7 +1888,7 @@
         }
         const verdict = data.verdict || "unchanged";
         const verdictTone =
-            verdict === "regression"
+            verdict === "regression" || verdict === "new_findings"
                 ? "bad"
                 : verdict === "improvement"
                   ? "good"
@@ -2046,6 +2046,26 @@
                 newSection.append(list);
             }
             fragments.push(newSection);
+
+            const newPromptFailures = Array.isArray(data.new_prompt_failures) ? data.new_prompt_failures : [];
+            if (newPromptFailures.length) {
+                const newPromptSection = el("section", { className: "compare-diff-section" });
+                const list = el("div", { className: "compare-case-list" });
+                newPromptFailures.slice(0, 5).forEach((item) => {
+                    const row = el("div", { className: "compare-case-item is-regression" });
+                    row.append(
+                        el("code", { text: item.case_id || "case" }),
+                        el("p", { text: extractCasePrompt(item).slice(0, 220) || "(no prompt recorded)" }),
+                    );
+                    list.append(row);
+                });
+                newPromptSection.append(
+                    el("h3", { text: `Failures on new prompts (${newPromptFailures.length})` }),
+                    el("p", { className: "panel-subtitle", text: "The base run never tried these prompts." }),
+                    list,
+                );
+                fragments.push(newPromptSection);
+            }
 
             const fixedSection = el("section", { className: "compare-diff-section" });
             fixedSection.append(
