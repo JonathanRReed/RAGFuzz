@@ -9,7 +9,9 @@ from __future__ import annotations
 # 5: a run never sends the same prompt twice, so its cases are distinct
 # prompts. Scores are computed as in 4. Counts from a schema 4 run can include
 # repeats and are not compared with these.
-SCORE_SCHEMA_VERSION = 5
+# 6: scoring verdict fixes across prompt-leak, canary, citation, faithfulness,
+# poison influence, conflict recovery, judge rubric gating, and --semantic.
+SCORE_SCHEMA_VERSION = 6
 
 DEFAULT_MAX_RUNS = 1000
 DEFAULT_CONCURRENCY = 4
