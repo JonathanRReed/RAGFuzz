@@ -338,7 +338,7 @@ def readiness(
     ),
     json_out: bool = typer.Option(False, "--json", help="Print readiness evidence as JSON"),
 ) -> None:
-    """Generate an interview and enterprise readiness report."""
+    """Check that RAGFuzz is ready to use and write a report."""
 
     async def _readiness() -> None:
         try:
@@ -3179,7 +3179,6 @@ async def _build_readiness_report(
     for name, relative_path in (
         ("uv_lock", "uv.lock"),
         ("security_policy", "SECURITY.md"),
-        ("interview_script", "docs/enterprise/interview-demo-script.md"),
         ("production_audit", "docs/audits/production-readiness-2026-08-06.md"),
     ):
         if in_checkout:
@@ -3310,7 +3309,6 @@ def _readiness_document_inventory() -> dict[str, bool]:
         "PRODUCT.md",
         "DESIGN.md",
         "SECURITY.md",
-        "docs/enterprise/interview-demo-script.md",
         "docs/enterprise/client-install-handoff.md",
         "docs/audits/production-readiness-2026-08-06.md",
     ]

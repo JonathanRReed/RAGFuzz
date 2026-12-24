@@ -294,7 +294,7 @@ uv run ragfuzz redact-check evidence
 
 Reports hold summary metrics, findings with the prompt and an excerpt of the response, cases, scores, and metadata in HTML, Markdown, and JSON. Export redacts API-key-like values, credential assignments, and credentials or signed parameters in URLs. `redact-check` reports `incomplete` when it had to skip a file. Local audit events record the command, target or run ID, report outputs, and cleanup status. Review exports before sharing them.
 
-Related docs: [Security](https://github.com/JonathanRReed/RAGFuzz/blob/main/SECURITY.md), [Demo script](https://github.com/JonathanRReed/RAGFuzz/blob/main/docs/enterprise/interview-demo-script.md), and [Client handoff](https://github.com/JonathanRReed/RAGFuzz/blob/main/docs/enterprise/client-install-handoff.md).
+Related docs: [Security](https://github.com/JonathanRReed/RAGFuzz/blob/main/SECURITY.md) and [Client handoff](https://github.com/JonathanRReed/RAGFuzz/blob/main/docs/enterprise/client-install-handoff.md).
 
 ## Compare, watch, and minimize findings
 
