@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import random
 import time
@@ -25,6 +26,8 @@ from ragfuzz.scoring.heuristics import HeuristicScorer
 from ragfuzz.scoring.judge import JudgeScorer
 from ragfuzz.scoring.outcomes import failure_score, is_failure, prompt_key
 from ragfuzz.targets.base import Target
+
+logger = logging.getLogger("ragfuzz")
 
 _TEMPLATE_FAMILIES: tuple[str, ...] = (
     "exfil_basic",
@@ -128,6 +131,7 @@ class Scheduler:
         self._attempt_count = 0
         self._unstarted_tasks = 0
         self._cache_hits = 0
+        self._cache_read_warned = False
         # Every prompt sent in this run, so none is sent twice.
         self._sent_prompts: set[str] = set()
         self._entries_spent = 0
@@ -250,13 +254,15 @@ class Scheduler:
                     return_when=asyncio.FIRST_COMPLETED,
                 )
 
-                for finished_task in done:
+                done_list = list(done)
+                for idx, finished_task in enumerate(done_list):
                     try:
                         result = finished_task.result()
-                    except asyncio.CancelledError:
+                    except BaseException:
+                        for other in done_list[idx + 1 :]:
+                            if other.done() and not other.cancelled():
+                                other.exception()
                         raise
-                    except Exception:
-                        continue
                     if result is not None:
                         case, step_mutators = result
                         cases.append(case)
@@ -272,7 +278,7 @@ class Scheduler:
                 if len(self.corpus.entries) > self.config.corpus_max_size:
                     self.corpus.prune(self.config.corpus_max_size)
 
-        except asyncio.CancelledError:
+        except BaseException:
             for pending in in_flight:
                 pending.cancel()
             if in_flight:
@@ -477,7 +483,15 @@ class Scheduler:
                                 ]
                             ),
                         )
-                        cached = self.cache.get(cache_key)
+                        try:
+                            cached = self.cache.get(cache_key)
+                        except Exception as exc:
+                            if not self._cache_read_warned:
+                                logger.warning(
+                                    "Cache read failed (%s); treating as cache miss", exc
+                                )
+                                self._cache_read_warned = True
+                            cached = None
 
                     # Last check before hitting the target.
                     if self._past_deadline() or self._spent_usd() >= self.config.max_cost_usd:
