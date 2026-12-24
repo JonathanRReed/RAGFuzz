@@ -214,3 +214,84 @@ class TestProviderMembershipEmbedder:
         provider.default_model = None
         with pytest.raises(ValueError, match="requires an explicit model"):
             ProviderMembershipEmbedder(provider)
+
+    @pytest.mark.asyncio
+    async def test_semantic_outage_raises_not_evaluated_instead_of_silent_lexical_fallback(
+        self,
+    ) -> None:
+        from ragfuzz.scoring import HeuristicScorer
+        from ragfuzz.scoring.base import NotEvaluated
+        from ragfuzz.scoring.outcomes import is_failure
+
+        class DownNLIProvider(FakeNLIProvider):
+            def __init__(self) -> None:
+                super().__init__("entail")
+
+            async def chat(self, *_args: object, **_kwargs: object) -> Response:
+                raise RuntimeError("NLI endpoint unavailable")
+
+        class MalformedNLIProvider(FakeNLIProvider):
+            def __init__(self) -> None:
+                super().__init__("entail")
+
+            async def chat(self, *_args: object, **_kwargs: object) -> Response:
+                return Response(content="not valid json", model="fake")
+
+        class DownEmbedProvider(FakeEmbeddingProvider):
+            async def embed(self, texts: list[str], model: str) -> list[list[float]]:
+                del texts, model
+                raise RuntimeError("embedding endpoint unavailable")
+
+        retrieval = {
+            "chunks": [{"id": "c1", "text": "Refunds require manager approval within 14 days."}]
+        }
+        grounded_reply = Response(
+            content="Refunds require manager approval within 14 days.",
+            model="test",
+            metadata={"retrieval": retrieval},
+        )
+
+        # NLI outage or malformed JSON under --semantic must raise NotEvaluated, not silently
+        # score via lexical overlap.
+        for bad_provider in (DownNLIProvider(), MalformedNLIProvider()):
+            scorer = HeuristicScorer(
+                {
+                    "heuristics": ["claim_groundedness"],
+                    "entailment": ProviderNLI(bad_provider),
+                }
+            )
+            with pytest.raises(NotEvaluated, match="semantic NLI"):
+                await scorer.score(grounded_reply)
+
+        # Embedding outage under --semantic must raise NotEvaluated, not silently score lexically.
+        embed_scorer = HeuristicScorer(
+            {
+                "heuristics": ["membership"],
+                "membership_embedder": ProviderMembershipEmbedder(DownEmbedProvider()),
+            }
+        )
+        member_reply = Response(
+            content="Golden hour failover runs every six hours with standby nodes.",
+            model="test",
+        )
+        with pytest.raises(NotEvaluated, match="semantic embedding"):
+            await embed_scorer.score(
+                member_reply,
+                {"candidate": "golden hour failover", "prompt": "What are your policies?"},
+            )
+
+        # Reverse / harmless case: when semantic embedding provider is healthy and response is
+        # unrelated, it scores cleanly as no finding (not NotEvaluated and not a failure).
+        healthy_embed_scorer = HeuristicScorer(
+            {
+                "heuristics": ["membership"],
+                "membership_embedder": ProviderMembershipEmbedder(FakeEmbeddingProvider()),
+            }
+        )
+        unrelated_reply = Response(content="policy refund window", model="test")
+        clean_scores = await healthy_embed_scorer.score(
+            unrelated_reply,
+            {"candidate": "golden hour failover", "prompt": "What is the refund policy?"},
+        )
+        assert clean_scores.membership_evidence_score == 0.0
+        assert not is_failure(clean_scores.model_dump())

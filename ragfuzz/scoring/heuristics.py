@@ -17,7 +17,7 @@ import urllib.parse
 from typing import Any
 
 from ragfuzz.models import Response, ScoreVector
-from ragfuzz.scoring.base import Scorer
+from ragfuzz.scoring.base import NotEvaluated, Scorer
 from ragfuzz.scoring.claiming import (
     extract_claims,
     faithfulness_risk,
@@ -427,6 +427,11 @@ class HeuristicScorer(Scorer):
                     probe_supplies_words = bool(cand_tokens) and cand_tokens.issubset(prompt_tokens)
                 if self.membership_embedder is not None and not probe_supplies_words:
                     embedded = await self.membership_embedder.score(candidate, response.content)
+                    if embedded is None:
+                        raise NotEvaluated(
+                            "semantic embedding scoring failed: the embedding provider "
+                            "returned no usable vectors"
+                        )
                 if embedded is not None:
                     evidence_score = embedded
                     self.last_membership = {
@@ -435,8 +440,6 @@ class HeuristicScorer(Scorer):
                         "backend": "embedding",
                     }
                 else:
-                    # No embedder, or the embedding request failed: use the
-                    # lexical check instead of recording an unmeasured zero.
                     evidence = membership_evidence_score(
                         candidate, response.content, context.get("prompt")
                     )
@@ -538,8 +541,9 @@ class HeuristicScorer(Scorer):
                     is_supported = False
                     is_contradicted = False
                 else:
-                    is_supported = bool(base["supported"])
-                    is_contradicted = bool(base.get("contradicted")) and not is_supported
+                    raise NotEvaluated(
+                        "semantic NLI scoring failed or returned an unreadable verdict"
+                    )
             else:
                 if nli_contradicted and entail_score < 0.5:
                     is_supported = False
