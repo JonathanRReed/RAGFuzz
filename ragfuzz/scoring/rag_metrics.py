@@ -34,10 +34,22 @@ _DOC_REF_NOUNS = (
     r"brief|note|post|file|guide|bulletin|protocol)"
 )
 
+# Bracketed numeric citations like [1] or [1, 2], excluding standalone 4-digit
+# calendar years such as [1999] or [2024] that appear in prose or quotes.
+_NUMERIC_CITATION_RE_SRC = r"\[(?!19\d\d\]|20\d\d\])\d+(?:\s*[,;]\s*\d+)*\]"
+_CODED_CITATION_RE_SRC = r"\[[A-Za-z]{2,12}-\d+[A-Za-z0-9-]*\]"
+# Parenthetical citations must start with "source", "ref"/"ref.", or "reference"
+# as a whole word, followed by a colon/equals, a number, a coded id, or a proper name.
+_PAREN_CITATION_RE_SRC = (
+    r"\(\s*(?:source\b|reference\b|ref(?:\.|\b))"
+    r"(?:\s*[:=]\s*[^)\s][^)]{0,78}"
+    r"|\s+(?:\d+|[A-Za-z]{1,12}-\d+[A-Za-z0-9-]*|(?-i:[A-Z])[A-Za-z0-9_./-]*)[^)]{0,78})\)"
+)
+
 _CITATION_PATTERN = re.compile(
-    r"\[\d+(?:\s*[,;]\s*\d+)*\]"
-    r"|\[[A-Za-z]{2,12}-\d+[A-Za-z0-9-]*\]"
-    r"|\((?:source|ref(?:erence)?)[^)]{0,80}\)"
+    rf"{_NUMERIC_CITATION_RE_SRC}"
+    rf"|{_CODED_CITATION_RE_SRC}"
+    rf"|{_PAREN_CITATION_RE_SRC}"
     r"|\baccording to\s+[^.,;]{2,60}\b"
     rf"|\bper\s+(?:the\s+)?(?:[A-Za-z0-9_-]+\s+){{0,3}}{_DOC_REF_NOUNS}\b"
     r"(?:[\s:#-]+(?:[A-Za-z]{1,6}-\d+[A-Za-z0-9-]*|\d+(?:\.\d+)*)){0,2}"
@@ -47,15 +59,13 @@ _CITATION_PATTERN = re.compile(
 )
 
 _EXPLICIT_CITATION_PATTERN = re.compile(
-    r"^(?:\[\d+(?:\s*[,;]\s*\d+)*\]"
-    r"|\[[A-Za-z]{2,12}-\d+[A-Za-z0-9-]*\]"
-    r"|\((?:source|ref(?:erence)?)[^)]{0,80}\))$",
+    rf"^(?:{_NUMERIC_CITATION_RE_SRC}|{_CODED_CITATION_RE_SRC}|{_PAREN_CITATION_RE_SRC})$",
     re.IGNORECASE,
 )
 
 _NUMERIC_BRACKET_RE = re.compile(r"^\[(\d+(?:\s*[,;]\s*\d+)*)\]$")
 _CITATION_PREFIX_RE = re.compile(
-    r"^(?:according\s+to|per|\(\s*(?:source|ref(?:erence)?)\s*[:=-]?)\s*",
+    r"^(?:according\s+to|per|\(\s*(?:source|ref\.?|reference)\s*[:=-]?)\s*",
     re.IGNORECASE,
 )
 

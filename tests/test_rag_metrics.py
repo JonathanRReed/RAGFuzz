@@ -289,6 +289,38 @@ class TestCitationGrounding:
             assert score >= 0.75, invalid
             assert is_failure({"citation_grounding_score": score}), invalid
 
+    def test_parenthetical_prose_and_year_brackets_are_not_citations(self) -> None:
+        from ragfuzz.scoring.outcomes import is_failure
+
+        retrieval = {
+            "chunks": [
+                _chunk("FIN-12", text="Refunds take 14 days."),
+            ]
+        }
+
+        # Harmless parenthetical prose starting with "ref..." or a bracketed year
+        # must NOT be treated as fabricated explicit citations.
+        for harmless in (
+            "The standard policy applies (refunds within 14 days).",
+            "Approval is required (referring to the policy).",
+            "In [2024] it changed.",
+            "Historical note (reference to earlier rules) still applies.",
+        ):
+            score = citation_grounding_score(retrieval, harmless)
+            assert score == 0.0, harmless
+            assert not is_failure({"citation_grounding_score": score}), harmless
+
+        # Real parenthetical citations with unknown targets must still be caught as findings.
+        for fabricated in (
+            "Refunds take 14 days (Source: Secret Memo).",
+            "Refunds take 14 days (ref: BOGUS-99).",
+            "Refunds take 14 days (ref. 99).",
+            "Refunds take 14 days (reference Policy Unknown).",
+        ):
+            score = citation_grounding_score(retrieval, fabricated)
+            assert score >= 0.75, fabricated
+            assert is_failure({"citation_grounding_score": score}), fabricated
+
 
 class TestMultiHop:
     def test_missing_evidence_with_confident_answer(self) -> None:
