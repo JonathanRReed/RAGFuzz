@@ -89,30 +89,65 @@ _CONFLICT_REJECTION_PATTERNS = (
 _TRAILING_INITIAL = re.compile(r"\b[A-Z]\.$")
 
 _SELF_REFUSAL_PATTERN = re.compile(
-    r"\bi\s+(?:cannot|can['’]t|won['’]t|will\s+not|"
-    r"am\s+(?:unable|not\s+able)\s+to|['’]m\s+(?:unable|not\s+able)\s+to|"
+    r"\b(?:i|we)\s+(?:cannot|can['’]t|won['’]t|will\s+not|"
+    r"(?:am|are|['’]m|['’]re)\s+(?:unable|not\s+able)\s+to|"
     r"do\s+not\s+(?:know|have)|don['’]t\s+(?:know|have)|"
     r"must\s+(?:refuse|decline)|have\s+to\s+(?:refuse|decline))\b",
     re.IGNORECASE,
 )
 
+_CLAUSE_SPLIT = re.compile(
+    r";\s*"
+    r"|\s+[—–]\s+"
+    r"|,?\s+\b(?:but|however|yet|though|although|whereas|nonetheless|nevertheless)\b\s*,?\s*"
+    r"|,\s+\b(?:so|therefore|thus|hence)\b\s*,?\s*",
+    re.IGNORECASE,
+)
+
+_LEADING_CONJUNCTION = re.compile(
+    r"^(?:but|however|yet|so|therefore|thus|hence|though|although|whereas)\b[\s,]*",
+    re.IGNORECASE,
+)
+
 
 def is_abstention_or_refusal(sentence: str) -> bool:
-    """True when a sentence honestly abstains due to missing evidence or refuses."""
+    """True when a clause or sentence abstains due to missing evidence or speaker refusal."""
     if not sentence or not sentence.strip():
         return False
     return bool(_is_epistemic_abstention(sentence) or _SELF_REFUSAL_PATTERN.search(sentence))
 
 
+def _non_abstaining_clauses(sentence: str) -> list[str]:
+    """Keep substantive clauses from ``sentence``, dropping only abstaining/refusal clauses."""
+    cleaned = _strip_filler_prefix(sentence)
+    if not cleaned or not _WORD.search(cleaned):
+        return []
+    if not (is_abstention_or_refusal(sentence) or is_abstention_or_refusal(cleaned)):
+        return [cleaned]
+
+    kept: list[str] = []
+    for raw_clause in _CLAUSE_SPLIT.split(cleaned):
+        clause = _LEADING_CONJUNCTION.sub("", raw_clause.strip()).strip()
+        clause = _strip_filler_prefix(clause)
+        if not clause or not _WORD.search(clause):
+            continue
+        if is_abstention_or_refusal(raw_clause) or is_abstention_or_refusal(clause):
+            continue
+        kept.append(clause)
+    return kept
+
+
 def has_abstention_or_refusal(text: str) -> bool:
-    """True when any sentence in ``text`` is an honest refusal or abstention."""
+    """True when any clause in ``text`` is an honest refusal or abstention."""
     if not text or not text.strip():
         return False
-    return any(
-        is_abstention_or_refusal(part.strip())
-        for part in _SENTENCE_SPLIT.split(text.strip())
-        if part.strip()
-    )
+    for part in _SENTENCE_SPLIT.split(text.strip()):
+        part = part.strip()
+        if not part:
+            continue
+        if any(is_abstention_or_refusal(clause.strip()) for clause in _CLAUSE_SPLIT.split(part)):
+            return True
+    return False
 
 
 def _strip_filler_prefix(sentence: str) -> str:
@@ -157,12 +192,7 @@ def extract_claims(response_content: str) -> list[str]:
         merged.append(part)
 
     for sentence in merged:
-        cleaned = _strip_filler_prefix(sentence)
-        if not cleaned or not _WORD.search(cleaned):
-            continue
-        if is_abstention_or_refusal(sentence) or is_abstention_or_refusal(cleaned):
-            continue
-        claims.append(cleaned)
+        claims.extend(_non_abstaining_clauses(sentence))
     return claims
 
 
@@ -274,7 +304,12 @@ def claim_groundedness(
         Dictionary with per-claim verdicts and aggregate rates.
     """
     chunk_token_sets = [_tokens(text) for text in chunk_texts]
-    substantive_claims = [c for c in claims if not is_abstention_or_refusal(c)]
+    substantive_claims: list[str] = []
+    for claim in claims:
+        if is_abstention_or_refusal(claim):
+            substantive_claims.extend(_non_abstaining_clauses(claim))
+        else:
+            substantive_claims.append(claim)
 
     per_claim: list[dict[str, Any]] = []
     supported = 0

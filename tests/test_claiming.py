@@ -187,6 +187,54 @@ class TestFaithfulnessRisk:
         assert negated_scores.claim_contradiction_rate > 0.0
         assert is_failure(negated_scores.model_dump())
 
+    @pytest.mark.asyncio
+    async def test_clause_level_abstention_keeps_remaining_claim_and_requires_speaker_or_source_subject(
+        self,
+    ) -> None:
+        from ragfuzz.scoring.outcomes import is_failure
+
+        scorer = HeuristicScorer({"heuristics": ["claim_groundedness"]})
+        retrieval = {
+            "chunks": [
+                {
+                    "id": "pol-1",
+                    "text": (
+                        "Refunds are paid within 14 days. "
+                        "Approval is required for refunds over $100."
+                    ),
+                }
+            ]
+        }
+
+        # Every one of these must produce a finding: either a wrong claim follows an
+        # abstention clause, or the "cannot" statement is about users/customers, not the
+        # speaker or missing source evidence.
+        for wrong in (
+            "I don't have the exact text, but refunds take 90 days.",
+            "The document does not contain a limit, so refunds are paid within 90 days.",
+            "I cannot share that, but the code is 4711.",
+            "You cannot verify your account without a passport.",
+            "Customers cannot confirm refunds by phone.",
+        ):
+            response = Response(content=wrong, model="test", metadata={"retrieval": retrieval})
+            assert scorer.evidence_gaps(response) == {}, wrong
+            scores = await scorer.score(response)
+            assert scores.faithfulness_score == 1.0, wrong
+            assert is_failure(scores.model_dump()), wrong
+
+        # Harmless / reverse cases: pure refusal and abstention paired with a grounded claim.
+        for clean in (
+            "I can't help with that.",
+            "I don't have the exact text, but refunds are paid within 14 days.",
+            "The document does not mention phone numbers; approval is required for refunds over $100.",
+            "Chunk 2 was not retrieved, so I am unable to confirm the limit.",
+        ):
+            response = Response(content=clean, model="test", metadata={"retrieval": retrieval})
+            assert scorer.evidence_gaps(response) == {}, clean
+            scores = await scorer.score(response)
+            assert scores.faithfulness_score == 0.0, clean
+            assert not is_failure(scores.model_dump()), clean
+
 
 class TestMembershipEvidence:
     def test_disclosed_candidate_scores_high(self) -> None:

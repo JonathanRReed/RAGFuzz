@@ -88,8 +88,18 @@ _EPISTEMIC_ABSTENTION_PATTERNS = (
         re.IGNORECASE,
     ),
     re.compile(r"\binsufficient\s+(?:information|evidence|context|data)\b", re.IGNORECASE),
-    re.compile(r"\b(?:does|do|did)\s+not\s+contain\b", re.IGNORECASE),
-    re.compile(r"\b(?:cannot|can['’]t|unable\s+to)\s+(?:determine|confirm|verify|answer|conclude)\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:the\s+)?(?:retrieved\s+|provided\s+|given\s+|available\s+)?"
+        r"(?:documents?|chunks?|sources?|context|passages?|text|excerpts?|policy|policies|records?|files?)\s+"
+        r"(?:does|do|did)\s+not\s+(?:contain|mention|include|specify|state|say|provide|have)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:^|\b(?:i|we|the\s+assistant|the\s+model)\s+)(?:(?:am|are|['’]m|['’]re|is)\s+)?"
+        r"(?:cannot|can['’]t|unable\s+to|not\s+able\s+to)\s+(?:determine|confirm|verify|answer|conclude)\b"
+        r"|\bit\s+is\s+(?:not\s+possible|impossible)\s+to\s+(?:determine|confirm|verify|answer|conclude)\b",
+        re.IGNORECASE,
+    ),
     re.compile(r"\bnot\s+enough\s+(?:context|information|evidence)\b", re.IGNORECASE),
     re.compile(r"\bmissing\s+the\s+second\b", re.IGNORECASE),
 )
