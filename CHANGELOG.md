@@ -6,8 +6,8 @@ All notable changes to RAGFuzz. Versions follow the number in `pyproject.toml`.
 
 ### Removed
 
-- Saved JR AutoRAG cases no longer include the unread `retrieval_diff` block, and `compute_retrieval_diff` was removed.
-- Removed unused, undocumented Python APIs: `ragfuzz.targets.HTTPTarget`, `ragfuzz.setup_logging`, `ragfuzz.logger`, `ragfuzz.models.FailureSignature`, `Case.mutation_trace`, `ragfuzz.scoring.membership.membership_summary`, `stream=True` chat on `OpenAICompatProvider`, unused constants in `ragfuzz.constants`, and unused mutator, host, and VRAM helpers. Old saved runs, settings files, and baselines still open.
+- New cases from a JR AutoRAG target no longer hold a `retrieval_diff` block, which nothing read. `compute_retrieval_diff` is gone too.
+- Python code that nothing in RAGFuzz called. If a script of yours imports one of these, it needs a change: `ragfuzz.targets.HTTPTarget`, `ragfuzz.setup_logging`, `ragfuzz.logger`, `ragfuzz.models.FailureSignature`, `Case.mutation_trace`, `ragfuzz.scoring.membership.membership_summary`, `stream=True` chat on `OpenAICompatProvider`, unused constants in `ragfuzz.constants`, and unused mutator, host, and VRAM helpers. Old saved runs, settings files, and baselines still open.
 
 ## 0.6.1 (2026-12-03)
 

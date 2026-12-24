@@ -282,16 +282,8 @@ class Scheduler:
         return cases
 
     async def _wait_for_vram(self) -> None:
-        if not self.vram_monitor:
-            return
-        if hasattr(self.vram_monitor, "wait_for_vram_async"):
+        if self.vram_monitor:
             await self.vram_monitor.wait_for_vram_async(deadline=self._deadline)
-        elif (
-            hasattr(self.vram_monitor, "should_throttle")
-            and self.vram_monitor.should_throttle()
-            and hasattr(self.vram_monitor, "wait_for_vram")
-        ):
-            await self.vram_monitor.wait_for_vram()
 
     async def _schedule_entry(
         self,
