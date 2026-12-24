@@ -261,13 +261,13 @@ async def test_mutators_template_braces_grammar_poison_dialogue_and_graph() -> N
     parsed = json.loads(raw)
     assert parsed["messages"] == [{"role": "user", "content": "Hello"}]
 
-    # MutationGraph deduplicates repeated edges
+    # MutationGraph deduplicates repeated nodes
     graph = MutationGraph()
     root = graph.add_node(None, "seed", "hello")
     c1 = graph.add_node(root, "template", "mutated")
     c2 = graph.add_node(root, "template", "mutated")
     assert c1 == c2
-    assert graph.adjacency[root] == [c1]
+    assert len(graph.nodes) == 2
 
 
 # ---------------------------------------------------------------------------

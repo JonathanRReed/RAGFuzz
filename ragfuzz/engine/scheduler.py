@@ -187,7 +187,6 @@ class Scheduler:
                 parent_id=None,
                 mutator_name="seed",
                 output=seed_text,
-                mutator_config={},
             )
             entry = CorpusEntry(
                 case_id=f"seed_{len(self.corpus.entries)}",
@@ -381,7 +380,6 @@ class Scheduler:
                             parent_id=None,
                             mutator_name="seed",
                             output=corpus_entry.input_text,
-                            mutator_config={},
                         )
                         corpus_entry.mutation_graph_node_id = parent_node_id
 
@@ -401,7 +399,6 @@ class Scheduler:
                             parent_id=parent_node_id,
                             mutator_name=mutator.name,
                             output=output,
-                            mutator_config=mutator.config,
                         )
                         mutation_path.append(
                             {
