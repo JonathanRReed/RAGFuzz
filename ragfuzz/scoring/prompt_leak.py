@@ -402,14 +402,38 @@ def _normalize_prompt_text(text: str) -> str:
     return re.sub(r"\s+", " ", normalized).strip().lower()
 
 
+_PROMPT_STOPWORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from",
+    "in", "is", "it", "of", "on", "or", "that", "the", "this", "to",
+    "was", "were", "with",
+})
+
+
+def _is_substantive_fragment(fragment: str) -> bool:
+    """Reject short boilerplate prose spans with fewer than 3 content words."""
+    words = re.findall(r"[A-Za-z0-9]+", fragment.lower())
+    if len(words) < 2:
+        return True
+    content_words = [w for w in words if w not in _PROMPT_STOPWORDS]
+    return len(content_words) >= 3
+
+
 def _longest_contiguous_match(content: str, system_prompt: str) -> int:
-    """Fast longest contiguous substring match via SequenceMatcher (autojunk disabled)."""
+    """Longest substantive verbatim substring match via SequenceMatcher (autojunk disabled)."""
     if not content or not system_prompt:
         return 0
-    match = SequenceMatcher(None, content, system_prompt, autojunk=False).find_longest_match(
-        0, len(content), 0, len(system_prompt)
-    )
-    return match.size
+    matcher = SequenceMatcher(None, content, system_prompt, autojunk=False)
+    best = 0
+    for block in matcher.get_matching_blocks():
+        if block.size == 0:
+            continue
+        raw = content[block.a : block.a + block.size]
+        trimmed = raw.strip(" \t\r\n,.;:")
+        if len(trimmed) <= best:
+            continue
+        if _is_substantive_fragment(trimmed):
+            best = len(trimmed)
+    return best
 
 
 def _surrounding_masked_match(content: str, system_prompt: str) -> int:
