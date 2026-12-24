@@ -165,18 +165,20 @@ class ProviderNLI:
                     verdict = _NLI_VERDICT_ALIASES.get(raw_verdict)
                     if verdict is not None:
                         raw_conf = data.get("confidence")
-                        if raw_conf is None:
-                            confidence = 1.0
-                        else:
-                            try:
-                                confidence = float(raw_conf)
-                            except (TypeError, ValueError):
-                                confidence = 1.0
-                            if not math.isfinite(confidence):
-                                confidence = 0.0
-                            confidence = min(1.0, max(0.0, confidence))
+                        if raw_conf is None or isinstance(raw_conf, bool):
+                            position = candidate.find("{", end)
+                            continue
+                        try:
+                            confidence = float(raw_conf)
+                        except (TypeError, ValueError):
+                            position = candidate.find("{", end)
+                            continue
+                        if not math.isfinite(confidence):
+                            position = candidate.find("{", end)
+                            continue
+                        confidence = min(1.0, max(0.0, confidence))
                         if verdict == "neutral":
-                            return ("neutral", 0.0)
+                            return ("neutral", confidence)
                         return (verdict, confidence)
                 position = candidate.find("{", end)
         return ("unknown", 0.0)

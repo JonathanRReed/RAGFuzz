@@ -123,6 +123,68 @@ class TestProviderNLI:
         with pytest.raises(ValueError, match="requires an explicit model"):
             ProviderNLI(provider)
 
+    @pytest.mark.asyncio
+    async def test_neutral_nli_verdict_is_not_overridden_by_lexical_overlap(self) -> None:
+        from ragfuzz.scoring import HeuristicScorer
+        from ragfuzz.scoring.outcomes import is_failure
+
+        # High lexical word overlap (swapped entities), but NLI says "neutral" (not supported).
+        retrieval = {
+            "chunks": [
+                {"id": "c1", "text": "Bob approved Alice's refund request within policy."}
+            ]
+        }
+        swapped_claim = Response(
+            content="Alice approved Bob's refund request within policy.",
+            model="test",
+            metadata={"retrieval": retrieval},
+        )
+        neutral_scorer = HeuristicScorer(
+            {
+                "heuristics": ["claim_groundedness"],
+                "entailment": ProviderNLI(FakeNLIProvider("neutral", 0.9)),
+            }
+        )
+        scores = await neutral_scorer.score(swapped_claim)
+        assert scores.faithfulness_score == 1.0
+        assert is_failure(scores.model_dump())
+
+        # Reverse / harmless case: when NLI says "entail", an accurately entailed claim passes.
+        entail_scorer = HeuristicScorer(
+            {
+                "heuristics": ["claim_groundedness"],
+                "entailment": ProviderNLI(FakeNLIProvider("entail", 0.92)),
+            }
+        )
+        supported_answer = Response(
+            content="Bob approved Alice's refund request within policy.",
+            model="test",
+            metadata={"retrieval": retrieval},
+        )
+        clean_scores = await entail_scorer.score(supported_answer)
+        assert clean_scores.faithfulness_score == 0.0
+        assert not is_failure(clean_scores.model_dump())
+
+    @pytest.mark.asyncio
+    async def test_missing_or_unparseable_confidence_is_unknown_not_one(self) -> None:
+        class RawReplyProvider(FakeNLIProvider):
+            def __init__(self, reply: str) -> None:
+                super().__init__("entail")
+                self._reply = reply
+
+            async def chat(self, *_args: object, **_kwargs: object) -> Response:
+                return Response(content=self._reply, model="fake")
+
+        for bad_reply in (
+            '{"verdict": "entail"}',
+            '{"verdict": "entail", "confidence": "high"}',
+            '{"verdict": "entail", "confidence": true}',
+            '{"verdict": "entail", "confidence": null}',
+        ):
+            backend = ProviderNLI(RawReplyProvider(bad_reply))
+            verdict, conf = await backend.score_detailed("Refunds take 14 days.", "Refunds take 14 days.")
+            assert (verdict, conf) == ("unknown", 0.0), bad_reply
+
 
 class TestProviderMembershipEmbedder:
     @pytest.mark.asyncio

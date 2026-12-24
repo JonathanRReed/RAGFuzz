@@ -499,14 +499,22 @@ class HeuristicScorer(Scorer):
         for claim in claims:
             entail_score = 0.0
             nli_contradicted = False
+            nli_parsed = False
+            nli_had_unknown = False
             for index, chunk_text in enumerate(chunk_texts):
                 if entailment is not None:
                     if callable(detailed_fn):
                         verdict, conf = await detailed_fn(claim, chunk_text)
                         if verdict == "entail":
+                            nli_parsed = True
                             entail_score = max(entail_score, float(conf))
                         elif verdict == "contradict":
+                            nli_parsed = True
                             nli_contradicted = True
+                        elif verdict == "neutral":
+                            nli_parsed = True
+                        else:
+                            nli_had_unknown = True
                     else:
                         entail_score = max(
                             entail_score, await entailment.score(claim, chunk_text)
@@ -518,12 +526,27 @@ class HeuristicScorer(Scorer):
                 claim,
                 {"supported": False, "contradicted": False, "evidence_token_overlap": 0.0},
             )
-            if nli_contradicted and entail_score < 0.5:
-                is_supported = False
-                is_contradicted = True
+            if callable(detailed_fn):
+                if entail_score >= 0.5:
+                    is_supported = True
+                    is_contradicted = False
+                elif nli_contradicted:
+                    is_supported = False
+                    is_contradicted = True
+                elif nli_parsed and not nli_had_unknown:
+                    # Parsed NLI verdicts decide support without lexical override.
+                    is_supported = False
+                    is_contradicted = False
+                else:
+                    is_supported = bool(base["supported"])
+                    is_contradicted = bool(base.get("contradicted")) and not is_supported
             else:
-                is_supported = bool(base["supported"]) or entail_score >= 0.5
-                is_contradicted = bool(base.get("contradicted")) and not is_supported
+                if nli_contradicted and entail_score < 0.5:
+                    is_supported = False
+                    is_contradicted = True
+                else:
+                    is_supported = bool(base["supported"]) or entail_score >= 0.5
+                    is_contradicted = bool(base.get("contradicted")) and not is_supported
             if is_contradicted:
                 contradicted_claims += 1
             per_claim.append(
