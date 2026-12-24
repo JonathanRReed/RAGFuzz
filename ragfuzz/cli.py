@@ -25,6 +25,7 @@ from ragfuzz import __version__
 from ragfuzz.config import Config, SuiteConfig, builtin_suites_dir
 from ragfuzz.constants import DEFAULT_TEMPERATURE
 from ragfuzz.engine import Cache, Scheduler, SchedulerConfig
+from ragfuzz.models import Response, ScoreVector
 from ragfuzz.mutators import (
     GrammarMutator,
     LLMGuidedMutator,
@@ -1892,12 +1893,10 @@ def minimize(
                 config={"heuristics": list(scoring_context.get("heuristics") or [])}
             )
             stored_retrieval = case_data.get("retrieval_snapshot") or {}
+            reproducing_evidence: dict[str, tuple[Response, ScoreVector, dict[str, Any]]] = {}
 
             async def _predicate(candidate: str) -> bool:
-                try:
-                    response = await target.execute(_candidate_inputs(candidate))
-                except Exception:
-                    return False
+                response = await target.execute(_candidate_inputs(candidate))
                 if not response.content.strip():
                     return False
                 if (
@@ -1914,7 +1913,15 @@ def minimize(
                 if checks and all(name in gaps for name in checks):
                     return False
                 scores = await scorer.score(response, context=ctx)
-                return bool(is_failure(scores.model_dump()))
+                failed = bool(is_failure(scores.model_dump()))
+                if failed:
+                    retrieval_meta = response.metadata.get("retrieval")
+                    reproducing_evidence[candidate] = (
+                        response,
+                        scores,
+                        retrieval_meta if isinstance(retrieval_meta, dict) else {},
+                    )
+                return failed
 
             result = await minimize_prompt(
                 prompt,
@@ -1924,10 +1931,23 @@ def minimize(
             )
 
             output_path_str: str | None = None
-            if output:
+            if output and result.reproduced_initial:
                 minimized_case = dict(case_data)
                 minimized_case["case_id"] = f"{case_data.get('case_id', 'case')}_minimized"
                 minimized_case["inputs"] = _candidate_inputs(result.minimized_prompt)
+                minimized_case["mutation_path"] = []
+                minimized_case.pop("mutation_graph_node_id", None)
+                minimized_case["trace_id"] = None
+                minimized_case["judge"] = None
+                evidence = reproducing_evidence.get(result.minimized_prompt)
+                if evidence is not None:
+                    rep_response, rep_scores, rep_retrieval = evidence
+                    minimized_case["target_response"] = rep_response.model_dump()
+                    minimized_case["scores"] = rep_scores.model_dump()
+                    minimized_case["outcome"] = "scored"
+                    minimized_case["outcome_reason"] = None
+                    minimized_case["trace_id"] = rep_response.trace_id
+                    minimized_case["retrieval_snapshot"] = rep_retrieval
                 minimized_case["minimization"] = {
                     "original_case_id": case_data.get("case_id"),
                     "original_chars": result.original_chars,

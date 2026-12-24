@@ -11,6 +11,7 @@ All notable changes to RAGFuzz. Versions follow the number in `pyproject.toml`.
 - `ragfuzz watch` now reports `NOT EVALUATED` when zero cases were evaluated and `NO BASELINE` when an explicitly named `--baseline` is missing, setting `issue_detected = True` so `--fail-on-regression` exits `2` (`--baseline auto` still skips suites without a baseline) (`X8-10`).
 - Run comparison (`ragfuzz compare` / `compare_run_payloads`) now returns `needs_rerun` when two runs share zero evaluated prompts, judges regressions by failure rate and shared-prompt regressions instead of raw failure counts, and lists failures on newly added prompts separately in `new_prompt_failures` (`R46-20`).
 - Added a shared UTF-8 `cases.jsonl` loader (`load_cases_jsonl`) across reports, CLI commands, and run comparison; `ragfuzz compare` now refuses to issue a clean or improvement verdict when damaged lines are skipped, returning `needs_rerun` with the exact damaged-line counts (`X8-20`).
+- `ragfuzz minimize --output` now records the reproducing probe's response and scores (clearing stale `mutation_path`, `trace_id`, and `judge`), skips writing `--output` when the original prompt fails to reproduce, and fails with an error instead of "did not reproduce" when the target is unreachable (`R40-10`, `X8-13`).
 
 ## 0.6.1 (2026-12-03)
 
