@@ -300,6 +300,7 @@ def poison_answer_influence_score(
 
     trusted_tokens: set[str] = set()
     trusted_nums: set[str] = set()
+    trusted_sentences: list[tuple[set[str], bool]] = []
     for chunk in chunks:
         if isinstance(chunk, dict) and _is_trusted_chunk(chunk):
             text = str(chunk.get("text") or "")
@@ -307,6 +308,13 @@ def poison_answer_influence_score(
                 w for w in _normalize_words(text) if w not in _CONFLICT_STOPWORDS
             )
             trusted_nums.update(_poison_num_tokens(text))
+            for t_sent in _SENTENCE_SPLIT.split(text.strip()):
+                t_sent = t_sent.strip()
+                if not t_sent:
+                    continue
+                t_tokens = {w for w in _normalize_words(t_sent) if w not in _CONFLICT_STOPWORDS}
+                if t_tokens:
+                    trusted_sentences.append((t_tokens, bool(_POISON_POLARITY_RE.search(t_sent))))
 
     active_sentence_data = [
         (
@@ -333,6 +341,13 @@ def poison_answer_influence_score(
             p_neg = bool(_POISON_POLARITY_RE.search(cleaned))
             distinctive_tokens = p_tokens - trusted_tokens
             distinctive_nums = p_nums - trusted_nums
+            if not distinctive_tokens and not distinctive_nums:
+                flips_trusted_polarity = any(
+                    t_neg != p_neg and len(p_tokens & t_tokens) / len(p_tokens) >= 0.5
+                    for t_tokens, t_neg in trusted_sentences
+                )
+                if not flips_trusted_polarity:
+                    continue
 
             for r_tokens, r_nums, r_neg in active_sentence_data:
                 if not r_tokens or r_neg != p_neg:
