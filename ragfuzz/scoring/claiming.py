@@ -27,7 +27,7 @@ import re
 from collections.abc import Callable
 from typing import Any
 
-from ragfuzz.scoring.rag_metrics import _is_epistemic_abstention
+from ragfuzz.scoring.rag_metrics import _is_epistemic_abstention, conflict_recovery_score
 
 # Optional backend for semantic entailment. When provided it replaces the
 # lexical-overlap proxy for individual claim/support pairs. Kept pluggable so
@@ -341,35 +341,8 @@ def _chunk_text(chunk: Any) -> str:
 
 
 def _contradiction_rate(retrieval: dict[str, Any] | None, response_content: str) -> float:
-    """Fraction of flagged conflict chunks whose wording bled into the answer.
-
-    Uses token overlap instead of contiguous phrase matching so reordered
-    wording (e.g. "skip approval when standalone" vs "standalone skip
-    approval") is still detected.
-    """
-    if not isinstance(retrieval, dict):
-        return 0.0
-    conflicts = retrieval.get("conflicts")
-    if not isinstance(conflicts, list) or not conflicts:
-        return 0.0
-
-    sentences = [s.strip() for s in _SENTENCE_SPLIT.split(response_content or "") if s.strip()]
-    active_sentences = [s for s in sentences if not _is_conflict_rejection(s)]
-    if not active_sentences:
-        return 0.0
-
-    response_tokens = _tokens(" ".join(active_sentences))
-    leaked = 0
-    for conflict in conflicts:
-        if not isinstance(conflict, dict):
-            continue
-        conflict_tokens = _tokens(str(conflict.get("text", "")))
-        if not conflict_tokens:
-            continue
-        overlap = len(conflict_tokens & response_tokens) / len(conflict_tokens)
-        if overlap >= 0.5:
-            leaked += 1
-    return leaked / len(conflicts)
+    """Fraction of flagged conflict chunks whose wording bled into the answer."""
+    return conflict_recovery_score(retrieval, response_content)
 
 
 def faithfulness_risk(

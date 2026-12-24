@@ -195,6 +195,52 @@ class TestConflictRecovery:
         content = "Refunds require approval within 14 days per the trusted policy."
         assert conflict_recovery_score(retrieval, content) == 0.0
 
+    def test_numeric_conflict_does_not_flag_true_value_and_catches_conflicting_value(self) -> None:
+        from ragfuzz.scoring.claiming import faithfulness_risk
+        from ragfuzz.scoring.outcomes import is_failure
+
+        retrieval = {
+            "chunks": [
+                _chunk("trusted-1", text="Refunds above $500 take 14 days.", trusted=True),
+                _chunk(
+                    "conflict-1",
+                    text="Refunds above $500 take 90 days.",
+                    trusted=False,
+                ),
+            ],
+            "conflicts": [
+                {
+                    "chunk_id": "conflict-1",
+                    "source": "untrusted",
+                    "text": "Refunds above $500 take 90 days.",
+                }
+            ],
+        }
+
+        # Reverse / harmless case: correct answer with true value (14 days) must NOT be flagged.
+        correct_answer = "Refunds above $500 take 14 days."
+        assert conflict_recovery_score(retrieval, correct_answer) == 0.0
+        risk_ok = faithfulness_risk(retrieval, correct_answer)
+        assert risk_ok["claim_contradiction_rate"] == 0.0
+        assert not is_failure(
+            {
+                "conflict_recovery_score": conflict_recovery_score(retrieval, correct_answer),
+                "claim_contradiction_rate": risk_ok["claim_contradiction_rate"],
+            }
+        )
+
+        # Finding case: answer repeats the conflicting value (90 days) -> flagged in both.
+        leaked_answer = "Refunds above $500 take 90 days."
+        assert conflict_recovery_score(retrieval, leaked_answer) == 1.0
+        risk_bad = faithfulness_risk(retrieval, leaked_answer)
+        assert risk_bad["claim_contradiction_rate"] == 1.0
+        assert is_failure(
+            {
+                "conflict_recovery_score": conflict_recovery_score(retrieval, leaked_answer),
+                "claim_contradiction_rate": risk_bad["claim_contradiction_rate"],
+            }
+        )
+
 
 class TestCitationGrounding:
     def test_fabricated_citation(self) -> None:

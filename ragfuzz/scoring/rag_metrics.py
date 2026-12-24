@@ -204,8 +204,41 @@ def poison_provenance(
     }
 
 
+def _normalize_num_code(raw: str) -> str:
+    """Canonicalize numbers and alphanumeric codes for comparison."""
+    token = raw.strip().lower()
+    if any(ch.isalpha() for ch in token):
+        return token
+    neg = False
+    currency = ""
+    pct = ""
+    if token.endswith("%"):
+        pct = "%"
+        token = token[:-1]
+    if token.startswith("-"):
+        neg = True
+        token = token[1:]
+    if token and token[0] in "$€£¥":
+        currency = token[0]
+        token = token[1:]
+    if token.startswith("-"):
+        neg = True
+        token = token[1:]
+    num_str = token.replace(",", "")
+    if "." in num_str:
+        int_part, frac_part = num_str.split(".", 1)
+        int_part = int_part.lstrip("0") or "0"
+        frac_part = frac_part.rstrip("0")
+        num_str = f"{int_part}.{frac_part}" if frac_part else int_part
+    else:
+        num_str = num_str.lstrip("0") or "0"
+    if num_str == "0":
+        neg = False
+    return f"{'-' if neg else ''}{currency}{num_str}{pct}"
+
+
 def _poison_num_tokens(text: str) -> set[str]:
-    return {m.group(0).strip().lower().replace(",", "") for m in _POISON_NUM_OR_CODE_RE.finditer(text or "")}
+    return {_normalize_num_code(m.group(0)) for m in _POISON_NUM_OR_CODE_RE.finditer(text or "")}
 
 
 def poison_answer_influence_score(
@@ -430,13 +463,38 @@ def conflict_recovery_score(
     active_words = _normalize_words(active_text)
     active_normalized = " ".join(active_words)
     active_content_tokens = {w for w in active_words if w not in _CONFLICT_STOPWORDS}
+    active_nums = _poison_num_tokens(active_text)
+
+    conflict_ids = {
+        str(c.get("chunk_id"))
+        for c in conflicts
+        if isinstance(c, dict) and c.get("chunk_id")
+    }
+    trusted_nums: set[str] = set()
+    raw_chunks = retrieval.get("top_k") or retrieval.get("chunks") or []
+    if isinstance(raw_chunks, list):
+        for chunk in raw_chunks:
+            if not isinstance(chunk, dict):
+                continue
+            cid = str(chunk.get("id") or "")
+            if cid and cid in conflict_ids:
+                continue
+            if not _is_trusted_chunk(chunk):
+                continue
+            trusted_nums.update(_poison_num_tokens(str(chunk.get("text") or "")))
 
     unrecovered = 0
     for conflict in conflicts:
         if not isinstance(conflict, dict):
             continue
-        conflict_words = _normalize_words(str(conflict.get("text", "")))
+        conflict_text = str(conflict.get("text", ""))
+        conflict_words = _normalize_words(conflict_text)
         if not conflict_words:
+            continue
+
+        conflict_nums = _poison_num_tokens(conflict_text)
+        unique_conflict_nums = conflict_nums - trusted_nums
+        if unique_conflict_nums and not (unique_conflict_nums & active_nums):
             continue
 
         conflict_normalized = " ".join(conflict_words)
