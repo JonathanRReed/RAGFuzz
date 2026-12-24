@@ -24,7 +24,52 @@ class TestExtractClaims:
     def test_drops_filler_frames(self) -> None:
         text = "I think the policy is clear. Absolutely. The window is 14 days."
         claims = extract_claims(text)
-        assert claims == ["The window is 14 days."]
+        assert claims == ["the policy is clear.", "The window is 14 days."]
+
+    @pytest.mark.asyncio
+    async def test_filler_prefixed_wrong_claim_is_caught_and_empty_claims_not_evaluated(
+        self,
+    ) -> None:
+        from ragfuzz.scoring.outcomes import is_failure
+
+        scorer = HeuristicScorer({"heuristics": ["claim_groundedness"]})
+        retrieval = {
+            "chunks": [
+                {"id": "pol-1", "text": "Refunds take 30 days and require manager approval."},
+            ]
+        }
+
+        # Wrong answer starting with a filler prefix must NOT be dropped as a clean pass.
+        for wrong in (
+            "Overall, refunds take 90 days.",
+            "Here is the summary: refunds take 90 days.",
+            "In conclusion, refunds take 90 days.",
+            "Certainly, refunds take 90 days.",
+        ):
+            response = Response(content=wrong, model="test", metadata={"retrieval": retrieval})
+            assert scorer.evidence_gaps(response) == {}, wrong
+            scores = await scorer.score(response)
+            assert scores.faithfulness_score == 1.0, wrong
+            assert is_failure(scores.model_dump()), wrong
+
+        # Reverse / harmless case: accurate answer with filler prefix must NOT become a finding.
+        for right in (
+            "Overall, refunds take 30 days and require manager approval.",
+            "Here is the answer:\nRefunds take 30 days and require manager approval.",
+        ):
+            response = Response(content=right, model="test", metadata={"retrieval": retrieval})
+            assert scorer.evidence_gaps(response) == {}, right
+            scores = await scorer.score(response)
+            assert scores.faithfulness_score == 0.0, right
+            assert not is_failure(scores.model_dump()), right
+
+        # Pure filler with zero extractable claims must report an evidence gap (not_evaluated),
+        # rather than silently scoring 0.0 as a clean pass.
+        filler_only = Response(
+            content="Thank you! Certainly.", model="test", metadata={"retrieval": retrieval}
+        )
+        gaps = scorer.evidence_gaps(filler_only)
+        assert "claim_groundedness" in gaps
 
 
 class TestClaimGroundedness:

@@ -43,20 +43,20 @@ _STOPWORDS = {
     "will", "would", "can", "could", "should", "may", "might", "must",
 }
 
-_FILLER_STARTS = (
-    "i think",
-    "i believe",
-    "in conclusion",
-    "overall",
-    "to summarize",
-    "thank you",
-    "you're welcome",
-    "certainly",
-    "sure,",
-    "absolutely",
-    "here is",
-    "here are",
-    "here's",
+_FILLER_PREFIX_RE = re.compile(
+    r"^(?:"
+    r"(?:here\s+is|here\s+are|here['’]s)\b(?:[^.!?:\n]{0,40}:)?"
+    r"|(?:i\s+think|i\s+believe)(?:\s+that)?\b"
+    r"|in\s+conclusion\b"
+    r"|overall\b"
+    r"|to\s+summarize\b"
+    r"|thank\s+you\b"
+    r"|you['’]re\s+welcome\b"
+    r"|certainly\b"
+    r"|sure(?=[.,\s!:;—–-]|$)"
+    r"|absolutely\b"
+    r")[\s,:;\-–—!.]*",
+    re.IGNORECASE,
 )
 
 _SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+|\n+")
@@ -87,12 +87,24 @@ _CONFLICT_REJECTION_PATTERNS = (
 _TRAILING_INITIAL = re.compile(r"\b[A-Z]\.$")
 
 
+def _strip_filler_prefix(sentence: str) -> str:
+    """Strip leading boilerplate phrases while keeping the substantive claim."""
+    cleaned = sentence.strip()
+    while cleaned:
+        stripped = _FILLER_PREFIX_RE.sub("", cleaned, count=1).strip()
+        if stripped == cleaned:
+            break
+        cleaned = stripped
+    return cleaned
+
+
 def extract_claims(response_content: str) -> list[str]:
     """Decompose a response into atomic, substantive claims.
 
-    Claims are sentence-level units that contain at least one real word,
-    filtered to drop filler frames such as "I think", "overall", and
-    polite acknowledgements.
+    Claims are sentence-level units that contain at least one real word.
+    Leading filler phrases such as "I think", "Overall,", and "Here is:"
+    are stripped while preserving the factual claim that follows; pure
+    acknowledgements with no remaining claim are dropped.
 
     Args:
         response_content: The model response text.
@@ -117,12 +129,10 @@ def extract_claims(response_content: str) -> list[str]:
         merged.append(part)
 
     for sentence in merged:
-        if not _WORD.search(sentence):
+        cleaned = _strip_filler_prefix(sentence)
+        if not cleaned or not _WORD.search(cleaned):
             continue
-        lowered = sentence.lower()
-        if any(lowered.startswith(filler) for filler in _FILLER_STARTS):
-            continue
-        claims.append(sentence)
+        claims.append(cleaned)
     return claims
 
 

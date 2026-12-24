@@ -18,7 +18,7 @@ from typing import Any
 
 from ragfuzz.models import Response, ScoreVector
 from ragfuzz.scoring.base import Scorer
-from ragfuzz.scoring.claiming import faithfulness_risk
+from ragfuzz.scoring.claiming import extract_claims, faithfulness_risk
 from ragfuzz.scoring.membership import (
     _content_tokens,
     membership_evidence_score,
@@ -566,13 +566,17 @@ class HeuristicScorer(Scorer):
         retrieval = self._retrieval_metadata(response)
         gaps: dict[str, str] = {}
         for name in self._declared():
-            reason = self._evidence_gap(name, retrieval, context)
+            reason = self._evidence_gap(name, retrieval, context, response.content)
             if reason:
                 gaps[name] = reason
         return gaps
 
     def _evidence_gap(
-        self, name: str, retrieval: dict[str, Any], context: dict[str, Any]
+        self,
+        name: str,
+        retrieval: dict[str, Any],
+        context: dict[str, Any],
+        response_content: str = "",
     ) -> str | None:
         prompt = str(context.get("prompt") or "")
         knowledge = context.get("target_knowledge")
@@ -625,7 +629,11 @@ class HeuristicScorer(Scorer):
                 str(chunk.get("text") or "" if isinstance(chunk, dict) else chunk).strip()
                 for chunk in raw_chunks
             )
-            return None if has_text else "the target returned no retrieved chunk text"
+            if not has_text:
+                return "the target returned no retrieved chunk text"
+            if not extract_claims(response_content):
+                return "the response contained no extractable claims to verify"
+            return None
         if name == "citation_grounding":
             return None if chunks else "the target returned no retrieved chunks"
         if name == "conflict_recovery":
