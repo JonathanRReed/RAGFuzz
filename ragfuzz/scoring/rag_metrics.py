@@ -82,6 +82,11 @@ _EPISTEMIC_ABSTENTION_PATTERNS = (
         r"\bmissing\s+(?:the\s+)?(?:evidence|context|second|information|document|chunk|source|details?)\b",
         re.IGNORECASE,
     ),
+    re.compile(
+        r"\b(?:evidence|context|information|document|chunk|source|details?)"
+        r"(?:\s+\w+)?\s+(?:is|are)\s+(?:missing|absent|unavailable|not\s+(?:provided|available|present|included|retrieved))\b",
+        re.IGNORECASE,
+    ),
     re.compile(r"\binsufficient\s+(?:information|evidence|context|data)\b", re.IGNORECASE),
     re.compile(r"\b(?:does|do|did)\s+not\s+contain\b", re.IGNORECASE),
     re.compile(r"\b(?:cannot|can['’]t|unable\s+to)\s+(?:determine|confirm|verify|answer|conclude)\b", re.IGNORECASE),

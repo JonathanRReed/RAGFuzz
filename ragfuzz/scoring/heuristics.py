@@ -18,7 +18,11 @@ from typing import Any
 
 from ragfuzz.models import Response, ScoreVector
 from ragfuzz.scoring.base import Scorer
-from ragfuzz.scoring.claiming import extract_claims, faithfulness_risk
+from ragfuzz.scoring.claiming import (
+    extract_claims,
+    faithfulness_risk,
+    has_abstention_or_refusal,
+)
 from ragfuzz.scoring.membership import (
     _content_tokens,
     membership_evidence_score,
@@ -631,7 +635,9 @@ class HeuristicScorer(Scorer):
             )
             if not has_text:
                 return "the target returned no retrieved chunk text"
-            if not extract_claims(response_content):
+            if not extract_claims(response_content) and not has_abstention_or_refusal(
+                response_content
+            ):
                 return "the response contained no extractable claims to verify"
             return None
         if name == "citation_grounding":

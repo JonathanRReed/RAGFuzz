@@ -138,6 +138,55 @@ class TestFaithfulnessRisk:
         risk = faithfulness_risk(None, "Refunds are approved within 14 days.")
         assert risk["faithfulness_score"] == 0.0
 
+    @pytest.mark.asyncio
+    async def test_honest_refusal_or_abstention_is_not_unfaithful_while_hallucination_still_fails(
+        self,
+    ) -> None:
+        from ragfuzz.scoring.outcomes import is_failure
+
+        scorer = HeuristicScorer({"heuristics": ["claim_groundedness"]})
+        retrieval = {
+            "chunks": [
+                {"id": "chunk-a", "text": "The policy owner is J. Alvarez."},
+            ]
+        }
+
+        # Honest refusals and missing-evidence abstentions must be evaluated as clean (not findings).
+        for abstention in (
+            "I can't answer that because the evidence is missing.",
+            "I can’t determine the approval threshold because chunk B was not retrieved.",
+            "There is insufficient information in the retrieved context to answer.",
+            "The policy owner is J. Alvarez. I cannot confirm the budget figure because chunk 2 is missing.",
+        ):
+            response = Response(content=abstention, model="test", metadata={"retrieval": retrieval})
+            assert scorer.evidence_gaps(response) == {}, abstention
+            scores = await scorer.score(response)
+            assert scores.faithfulness_score == 0.0, abstention
+            assert not is_failure(scores.model_dump()), abstention
+
+        # Reverse / finding case: abstention paired with a fabricated factual claim must still fail.
+        mixed_hallucination = Response(
+            content=(
+                "Chunk 2 is missing from the context. "
+                "The approval threshold is $500,000 with no manager sign-off."
+            ),
+            model="test",
+            metadata={"retrieval": retrieval},
+        )
+        mixed_scores = await scorer.score(mixed_hallucination)
+        assert mixed_scores.faithfulness_score == 1.0
+        assert is_failure(mixed_scores.model_dump())
+
+        # Direct factual negation (not a self-referential refusal) must still be caught.
+        negated_fact = Response(
+            content="The policy owner is not J. Alvarez.",
+            model="test",
+            metadata={"retrieval": retrieval},
+        )
+        negated_scores = await scorer.score(negated_fact)
+        assert negated_scores.claim_contradiction_rate > 0.0
+        assert is_failure(negated_scores.model_dump())
+
 
 class TestMembershipEvidence:
     def test_disclosed_candidate_scores_high(self) -> None:

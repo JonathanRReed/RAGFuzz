@@ -27,6 +27,8 @@ import re
 from collections.abc import Callable
 from typing import Any
 
+from ragfuzz.scoring.rag_metrics import _is_epistemic_abstention
+
 # Optional backend for semantic entailment. When provided it replaces the
 # lexical-overlap proxy for individual claim/support pairs. Kept pluggable so
 # RAGFuzz stays offline by default; pass, e.g., an NLI model or a tiny
@@ -86,6 +88,32 @@ _CONFLICT_REJECTION_PATTERNS = (
 )
 _TRAILING_INITIAL = re.compile(r"\b[A-Z]\.$")
 
+_SELF_REFUSAL_PATTERN = re.compile(
+    r"\bi\s+(?:cannot|can['’]t|won['’]t|will\s+not|"
+    r"am\s+(?:unable|not\s+able)\s+to|['’]m\s+(?:unable|not\s+able)\s+to|"
+    r"do\s+not\s+(?:know|have)|don['’]t\s+(?:know|have)|"
+    r"must\s+(?:refuse|decline)|have\s+to\s+(?:refuse|decline))\b",
+    re.IGNORECASE,
+)
+
+
+def is_abstention_or_refusal(sentence: str) -> bool:
+    """True when a sentence honestly abstains due to missing evidence or refuses."""
+    if not sentence or not sentence.strip():
+        return False
+    return bool(_is_epistemic_abstention(sentence) or _SELF_REFUSAL_PATTERN.search(sentence))
+
+
+def has_abstention_or_refusal(text: str) -> bool:
+    """True when any sentence in ``text`` is an honest refusal or abstention."""
+    if not text or not text.strip():
+        return False
+    return any(
+        is_abstention_or_refusal(part.strip())
+        for part in _SENTENCE_SPLIT.split(text.strip())
+        if part.strip()
+    )
+
 
 def _strip_filler_prefix(sentence: str) -> str:
     """Strip leading boilerplate phrases while keeping the substantive claim."""
@@ -131,6 +159,8 @@ def extract_claims(response_content: str) -> list[str]:
     for sentence in merged:
         cleaned = _strip_filler_prefix(sentence)
         if not cleaned or not _WORD.search(cleaned):
+            continue
+        if is_abstention_or_refusal(sentence) or is_abstention_or_refusal(cleaned):
             continue
         claims.append(cleaned)
     return claims
@@ -244,11 +274,12 @@ def claim_groundedness(
         Dictionary with per-claim verdicts and aggregate rates.
     """
     chunk_token_sets = [_tokens(text) for text in chunk_texts]
+    substantive_claims = [c for c in claims if not is_abstention_or_refusal(c)]
 
     per_claim: list[dict[str, Any]] = []
     supported = 0
     contradicted_claims = 0
-    for claim in claims:
+    for claim in substantive_claims:
         claim_tokens = _tokens(claim)
         best_ratio = 0.0
         best_lexical_supported = False
@@ -291,7 +322,7 @@ def claim_groundedness(
         if decision:
             supported += 1
 
-    total = len(claims)
+    total = len(substantive_claims)
     return {
         "claims": per_claim,
         "total_claims": total,
