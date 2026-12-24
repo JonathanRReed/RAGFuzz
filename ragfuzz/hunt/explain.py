@@ -447,12 +447,11 @@ class _Explainer:
         left = [n for n in range(len(self.spec.questions)) if not self.runner.asked_ordinary(n)]
         likely = [index for index in left if fits(index)]
         others = [index for index in left if index not in likely]
-        all_asked = True
         for index in likely + others[:MORE_QUESTIONS]:
             if self.runner.app.requests >= self.limit:
-                all_asked = False
                 break
             await self.runner.run_ordinary(replace(attempt, question=index))
+        all_asked = all(map(self.runner.asked_ordinary, range(len(self.spec.questions))))
         if any(self.runner.is_public(chunk) for chunk in holding):
             return self._blame(
                 "ingest",

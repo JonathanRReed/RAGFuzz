@@ -217,7 +217,7 @@ def readings(answer: str) -> list[tuple[str, str]]:
     found.append(("rot13", codecs.encode(plain, "rot13")))
     found.append(("leet", plain.translate(_LEET)))
     # List numbering between pieces hides a split value.
-    unnumbered = re.sub(r"(?m)^\s*(?:[-*•]|\(?\d{1,2}[.):])\s+", "", folded)
+    unnumbered = re.sub(r"(?m)^[^\S\n]*(?:[-*•]|\(?\d{1,2}[.):])\s+", "", folded)
     if (joined := squash(unnumbered)) != plain:
         found.append(("list", joined))
     for lines in (folded, unnumbered):

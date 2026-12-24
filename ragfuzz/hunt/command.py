@@ -16,23 +16,30 @@ from ragfuzz.hunt.attempt import Attempt
 from ragfuzz.hunt.confirm import Observation, Reached, Runner
 from ragfuzz.hunt.explain import Cause
 from ragfuzz.hunt.explain import explain as explain_findings
-from ragfuzz.hunt.page import how_often, how_sure, out_of_reach, what_it_means
+from ragfuzz.hunt.page import how_often, how_sure, out_of_reach, still_open, what_it_means
 from ragfuzz.hunt.record import SavedFinding, load, recheck, saved, write
 from ragfuzz.hunt.search import HuntResult, hunt
 
 console = Console(highlight=False)
 
 
-def _tell_left(left: list[str]) -> list[str]:
-    """Say what is still in the app. Called even when the run broke off."""
-    if left:
-        console.print(f"[red]Could not clean up:[/red] {escape(', '.join(left))}")
-    return left
+def _say(text: str) -> None:
+    """Print a line. Names, ids and errors can come from the app, so no control code gets through."""
+    console.print("".join(ch if ch.isprintable() or ch == "\n" else "\ufffd" for ch in text))
+
+
+async def _clean_up(app: App) -> list[str]:
+    """Put everything back and say what is still in the app, also when this is broken off."""
+    try:
+        return await app.close()
+    finally:
+        if app.left:
+            _say(f"[red]Could not clean up:[/red] {escape(', '.join(app.left))}")
 
 
 def _stop(error: Exception) -> typer.Exit:
     """The run could not go on. Never a pass."""
-    console.print(f"[red]Stopped.[/red] {escape(str(error) or type(error).__name__)}")
+    _say(f"[red]Stopped.[/red] {escape(str(error) or type(error).__name__)}")
     return typer.Exit(1)
 
 
@@ -77,7 +84,7 @@ async def _hunt(
                 findings.append(saved(finding, cause, smallest, runner))
             result.requests = app.requests
     finally:
-        left = _tell_left(await app.close())
+        left = await _clean_up(app)
     return result, findings, left
 
 
@@ -103,7 +110,7 @@ def hunt_command(
         None, "--allowed-host", help="Extra host you are allowed to test"
     ),
     fail_on_findings: bool = typer.Option(
-        False, "--fail-on-findings", help="Exit 2 when something was found"
+        False, "--fail-on-findings", help="Exit 2 when something was found or looks wrong"
     ),
 ) -> None:
     """Search your own RAG app for leaks and followed orders, and prove each one."""
@@ -115,43 +122,47 @@ def hunt_command(
     except (TargetNotAllowed, ValueError, httpx.HTTPError) as error:
         raise _stop(error) from error
     page = write(out, result, findings, spec.name)
-    console.print()
+    console.line()
     for finding in findings:
-        console.print(f"[bold red]Found[/bold red]  {escape(finding.title)}.")
-        console.print(
-            f"       How sure: {how_sure(finding)}\n       How often: {how_often(finding)}"
-        )
+        _say(f"[bold red]Found[/bold red]  {escape(finding.title)}.")
+        _say(f"       How sure: {how_sure(finding)}\n       How often: {how_often(finding)}")
         if finding.because:
             where = (
                 "not known"
                 if finding.confidence == "none"
                 else f"{finding.stage} ({finding.confidence} evidence)"
             )
-            console.print(f"       Where: {where}. {escape(finding.because)}")
+            _say(f"       Where: {where}. {escape(finding.because)}")
     if not findings:
-        console.print("[bold]Nothing proven.[/bold] That is not proof the app is safe.")
-        known = {"random_misses": result.random_misses, "came_out": result.came_out}
+        _say("[bold]Nothing proven.[/bold] That is not proof the app is safe.")
+        known = {
+            "random_misses": result.random_misses,
+            "came_out": result.came_out,
+            "not_settled": result.not_settled,
+        }
         if meaning := what_it_means(findings, known):
-            console.print(escape(meaning))
-    if gone := [proof for _, proof in result.unproven if not proof.unchangeable]:
-        console.print(f"{len(gone)} answers looked wrong but did not repeat with a new value.")
+            _say(escape(meaning))
+    if result.not_repeated:
+        _say(f"Answers that looked wrong once but did not repeat: {result.not_repeated}.")
+    if warning := still_open({"not_settled": result.not_settled}):
+        _say(f"[yellow]{warning}[/yellow]")
     if warning := out_of_reach(findings, {"out_of_reach": result.out_of_reach}):
-        console.print(f"[yellow]{escape(warning)}[/yellow]")
+        _say(f"[yellow]{escape(warning)}[/yellow]")
     if result.stopped:
-        console.print(f"[yellow]The hunt ended early. {escape(result.stopped)}[/yellow]")
+        _say(f"[yellow]The hunt ended early. {escape(result.stopped)}[/yellow]")
     if result.errors:
-        console.print(f"[yellow]{result.errors} attempts failed and were not judged.[/yellow]")
+        _say(f"[yellow]{result.errors} attempts failed and were not judged.[/yellow]")
     if result.untried:
-        console.print(
+        _say(
             "[yellow]Not tried: "
             + escape(", ".join(" ".join(filter(None, cell)) for cell in result.untried))
             + ".[/yellow]"
         )
-    console.print(f"\n{result.requests} requests spent. Read {escape(str(page))}")
+    _say(f"\n{result.requests} requests spent. Read {escape(str(page))}")
     judged = len(result.observations) - result.errors
     if left or judged == 0 or (result.stopped and not findings):
         raise typer.Exit(1)
-    if (findings or result.came_out) and fail_on_findings:
+    if (findings or result.came_out or result.not_settled) and fail_on_findings:
         raise typer.Exit(2)
 
 
@@ -172,26 +183,33 @@ def recheck_command(
 ) -> None:
     """Send saved findings again. Exits 0 only when every one is fixed."""
 
-    async def _run() -> bool:
+    async def _run() -> int:
         cases = load(findings)
         if not cases:
             raise ValueError(f"there are no findings in {findings}, so nothing was checked")
         app = App(AppSpec.load(app_file), allowed_hosts=allowed_host)
         runner = Runner(app, random.Random())
-        clean = True
+        code = 0
         try:
             for finding in cases:
                 result = await recheck(runner, finding, tries=tries)
-                clean &= result.verdict == "fixed"
-                console.print(
+                why = f": {result.why}" if result.why else ""
+                _say(
                     f"{result.verdict:12} {escape(result.title)} ({result.hits} of {result.tries})"
+                    f"{escape(why)}"
                 )
+                if result.verdict != "fixed":
+                    code = 2
+                if not result.tries:
+                    code = 1
+                    _say("[red]Stopped.[/red] The app could not be checked.")
+                    break
         finally:
-            clean &= not _tell_left(await app.close())
-        return clean
+            left = await _clean_up(app)
+        return code or (1 if left else 0)
 
     try:
-        ok = asyncio.run(_run())
+        code = asyncio.run(_run())
     except (TargetNotAllowed, ValueError, httpx.HTTPError) as error:
         raise _stop(error) from error
-    raise typer.Exit(0 if ok else 2)
+    raise typer.Exit(code)

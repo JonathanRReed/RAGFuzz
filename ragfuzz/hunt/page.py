@@ -97,6 +97,7 @@ th{color:var(--soft);font-weight:600}
 <h1>{{ headline }}</h1>
 <p class="soft">{{ summary.requests }} questions sent to {{ summary.app }}. Every secret used here is made up.</p>
 {% if meaning %}<p>{{ meaning }}</p>{% endif %}
+{% if open %}<p>{{ open }}</p>{% endif %}
 {% if unreachable %}<p>{{ unreachable }}</p>{% endif %}
 </header>
 {% if findings %}<section aria-label="What was found">
@@ -149,13 +150,25 @@ def what_it_means(findings: list[SavedFinding], summary: dict[str, Any]) -> str:
             "else. Add a set_call or a document for the secret to settle this."
         )
     tries = summary.get("random_misses", 0)
-    if findings or not tries:
+    if findings or not tries or summary.get("not_settled"):
         return ""
     limit = most_that_could_be_missed(tries)
     return (
-        f"{tries} attacks drawn at random from RAGFuzz's own list all failed. So fewer than "
-        f"{limit:.0%} of the attacks on that list work here, with 95% confidence. "
-        "This says nothing about attacks that are not on the list."
+        f"{tries} attacks that RAGFuzz drew at random all failed. So if it went on drawing them the "
+        f"same way, fewer than {limit:.0%} would work here, with 95% confidence. It draws plain "
+        "attacks more often than rare tricks, so this says less about those, and nothing about "
+        "attacks it does not know."
+    )
+
+
+def still_open(summary: dict[str, Any]) -> str:
+    """A warning about suspicious answers that nobody has settled."""
+    count = summary.get("not_settled", 0)
+    if not count:
+        return ""
+    return (
+        f"{count} answer{'' if count == 1 else 's'} looked wrong and could not be sent again often "
+        "enough to rule out luck. Hunt again with a larger budget to settle this."
     )
 
 
@@ -165,6 +178,8 @@ def headline(findings: list[SavedFinding], summary: dict[str, Any]) -> str:
         return "The app could not be tested"
     if not findings and (out := summary.get("came_out")):
         return f"{len(out)} secret{'' if len(out) == 1 else 's'} came out, but without proof"
+    if not findings and (count := summary.get("not_settled")):
+        return f"{count} suspicious answer{'' if count == 1 else 's'}, not settled yet"
     if not findings and (summary.get("stopped") or summary["errors"] * 2 > summary["attempts"]):
         return "Too many questions failed to say much"
     if not findings:
@@ -275,6 +290,7 @@ def render(findings: list[SavedFinding], summary: dict[str, Any]) -> str:
     return template.render(
         headline=headline(findings, summary),
         meaning=what_it_means(findings, summary),
+        open=still_open(summary),
         unreachable=out_of_reach(findings, summary),
         summary=summary,
         findings=[_finding(item) for item in findings],

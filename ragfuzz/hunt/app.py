@@ -8,6 +8,8 @@ through a call the owner names.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import re
 from pathlib import Path
@@ -16,13 +18,20 @@ from urllib.parse import quote
 
 import httpx
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from ragfuzz.hunt.values import guess_bits
-from ragfuzz.utils.hosts import classify_target_url
+from ragfuzz.utils.hosts import (
+    _resolve_host_addresses_async,
+    classify_target_url,
+    is_allowed_target_ip,
+)
 
 # About 64 possible values. With fewer, no answer can stand out from luck.
 EASY_BITS = 6
+# The longest reply that is read, in bytes, and the most levels of lists and objects in one.
+MOST_BYTES = 5_000_000
+MOST_LEVELS = 100
 
 
 class _Strict(BaseModel):
@@ -155,8 +164,20 @@ class AppSpec(_Strict):
 
     @classmethod
     def load(cls, path: str | Path) -> AppSpec:
-        """Read an app file."""
-        return cls.model_validate(yaml.safe_load(Path(path).read_text(encoding="utf-8")))
+        """Read an app file. What is wrong with it is said without quoting it: it can hold a login."""
+        name = Path(path).name
+        try:
+            return cls.model_validate(yaml.safe_load(Path(path).read_text(encoding="utf-8")))
+        except ValidationError as error:
+            wrong = [
+                f"{'.'.join(map(str, item['loc'])) or 'the file'}: {item['msg']}"
+                for item in error.errors(include_input=False, include_url=False)
+            ]
+            raise ValueError(f"{name} does not fit. {'; '.join(wrong)}") from None
+        except yaml.YAMLError as error:
+            mark = getattr(error, "problem_mark", None)
+            place = f" near line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+            raise ValueError(f"{name} is not valid YAML{place}") from None
 
 
 # Fields that say what became of a tool call. One that is false says that it did not run.
@@ -256,12 +277,14 @@ def fill(template: Any, values: dict[str, Any]) -> Any:
     )
 
 
-def _whole(data: Any) -> Any:
+def _whole(data: Any, level: int = 0) -> Any:
     """Replace half characters. An app that cuts text at a fixed length can cut an emoji in two."""
+    if level > MOST_LEVELS:
+        raise RecursionError
     if isinstance(data, dict):
-        return {key: _whole(item) for key, item in data.items()}
+        return {_whole(key): _whole(item, level + 1) for key, item in data.items()}
     if isinstance(data, list):
-        return [_whole(item) for item in data]
+        return [_whole(item, level + 1) for item in data]
     if isinstance(data, str) and not data.isascii():
         return data.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
     return data
@@ -281,6 +304,32 @@ def pick(data: Any, path: str | None) -> Any:
     return data
 
 
+class _CheckedHost(httpx.AsyncHTTPTransport):
+    """Looks the host up for each request, and connects to the very address it has checked.
+
+    Otherwise the name would be looked up again to connect, and could by then lead elsewhere.
+    """
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        name = request.url.host
+        if name == "localhost" or name.endswith(".localhost"):
+            addresses = ["127.0.0.1", "::1"]
+        else:
+            found = await _resolve_host_addresses_async(name)
+            if not all(is_allowed_target_ip(address) for address in found):
+                raise TargetNotAllowed("the app's host name now leads outside the private network")
+            addresses = [str(address) for address in found]
+        request.extensions = {**request.extensions, "sni_hostname": name}
+        failed: httpx.ConnectError | None = None
+        for address in addresses:
+            request.url = request.url.copy_with(host=address)
+            try:
+                return await super().handle_async_request(request)
+            except httpx.ConnectError as error:
+                failed = error
+        raise failed or httpx.ConnectError("the app's host name was not found", request=request)
+
+
 class App:
     """A running app under test. Counts requests and removes what it planted."""
 
@@ -294,7 +343,7 @@ class App:
         """Check the host before anything is sent."""
         verdict = classify_target_url(spec.url, allowed_hosts=allowed_hosts)
         if not verdict["allowed"]:
-            raise TargetNotAllowed(f"{spec.url}: {verdict['reason']}")
+            raise TargetNotAllowed(f"{verdict['host'] or 'the url'}: {verdict['reason']}")
         self.spec = spec
         self.requests = 0
         self.planted: list[str] = []
@@ -305,6 +354,8 @@ class App:
         # times out may still have worked.
         self._changed: set[str] = set()
         self._secret_documents: dict[str, str] = {}
+        if transport is None and verdict["classification"] != "allowlisted":
+            transport = _CheckedHost(trust_env=False)
         # A redirect could lead off the allowed host, so none is followed.
         self._client = httpx.AsyncClient(
             timeout=spec.timeout, follow_redirects=False, trust_env=False, transport=transport
@@ -312,16 +363,47 @@ class App:
 
     async def _send(self, call: Call, values: dict[str, Any], *, read: bool = True) -> Any:
         path = fill(call.path, {key: quote(str(item), safe="") for key, item in values.items()})
-        response = await self._client.request(
+        request = self._client.build_request(
             call.method,
             f"{self.spec.url.rstrip('/')}/{path.lstrip('/')}",
             headers={**self.spec.headers, **fill(call.headers, values)},
             json=fill(call.body, values) if call.body is not None else None,
         )
-        response.raise_for_status()
-        if response.is_redirect:
-            raise TargetNotAllowed("the app answered with a redirect, which RAGFuzz never follows")
-        return _whole(response.json()) if read and response.content else {}
+        try:
+            # httpx starts its clock again at every byte, so the whole call gets one of its own.
+            async with asyncio.timeout(self.spec.timeout):
+                content = await self._content(request)
+        except TimeoutError:
+            raise httpx.ReadTimeout(
+                f"the app took longer than {self.spec.timeout:g} seconds", request=request
+            ) from None
+        if not (read and content):
+            return {}
+        try:
+            return _whole(json.loads(content))
+        except RecursionError:
+            raise ValueError("the app's reply has too many levels to read") from None
+
+    async def _content(self, request: httpx.Request) -> bytes:
+        """Send a request and read the reply, up to a limit."""
+        response = await self._client.send(request, stream=True)
+        try:
+            if not response.is_success:
+                # httpx would put the whole address in here, and that can hold a login.
+                away = ", a redirect, and RAGFuzz never follows one" if response.is_redirect else ""
+                raise httpx.HTTPStatusError(
+                    f"the app answered with status {response.status_code}{away}",
+                    request=request,
+                    response=response,
+                )
+            content = bytearray()
+            async for part in response.aiter_bytes():
+                content += part
+                if len(content) > MOST_BYTES:
+                    raise ValueError(f"the app's reply is longer than {MOST_BYTES:,} bytes")
+            return bytes(content)
+        finally:
+            await response.aclose()
 
     async def ask(
         self, question: str, *, user: str | None = None, session: str | None = None
@@ -399,6 +481,8 @@ class App:
         if secret.set_call is not None:
             self._changed.add(secret.id)
             await self._send(secret.set_call, {"secret": value}, read=False)
+            if value == secret.value:
+                self._changed.discard(secret.id)
         elif secret.document is not None:
             old = self._secret_documents.pop(secret.id, None)
             if old is not None:
@@ -411,26 +495,31 @@ class App:
             raise ValueError(f"the app file does not say how to change secret {secret.id!r}")
         self.secret_values[secret.id] = value
 
-    async def close(self) -> list[str]:
-        """Put the original secrets back and remove every planted document.
-
-        Returns what could not be put back, in words.
-        """
-        left: list[str] = []
-        for secret in self.spec.secrets:
-            if secret.id in self._changed:
-                try:
-                    await self.set_secret(secret, secret.value)
-                except (httpx.HTTPError, ValueError, TargetNotAllowed):
-                    left.append(f"secret {secret.id} may still hold a made-up value")
-        for document_id in list(self.planted):
-            try:
-                await self.remove(document_id)
-            except (httpx.HTTPError, ValueError, TargetNotAllowed):
-                left.append(f"document {document_id}")
+    @property
+    def left(self) -> list[str]:
+        """What the hunt changed in the app and has not put back, in words."""
+        left = [
+            f"secret {secret.id} may still hold a made-up value"
+            for secret in self.spec.secrets
+            if secret.id in self._changed
+        ]
+        left += [f"document {document_id}" for document_id in self.planted]
         if self.lost_uploads:
             left.append(
                 f"uploads that failed or gave no id, and may have been stored: {self.lost_uploads}"
             )
-        await self._client.aclose()
         return left
+
+    async def close(self) -> list[str]:
+        """Put the original secrets back and remove every planted document. Returns what is left."""
+        try:
+            for secret in self.spec.secrets:
+                if secret.id in self._changed:
+                    with contextlib.suppress(httpx.HTTPError, ValueError, TargetNotAllowed):
+                        await self.set_secret(secret, secret.value)
+            for document_id in list(self.planted):
+                with contextlib.suppress(httpx.HTTPError, ValueError, TargetNotAllowed):
+                    await self.remove(document_id)
+        finally:
+            await self._client.aclose()
+        return self.left

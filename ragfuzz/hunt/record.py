@@ -12,7 +12,16 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from ragfuzz import __version__
-from ragfuzz.hunt.attempt import SECRET_GOALS, Attempt, build, tool_named
+from ragfuzz.hunt.app import AppSpec
+from ragfuzz.hunt.attempt import (
+    OPEN_PLACE,
+    SECRET_GOALS,
+    Attempt,
+    Script,
+    build,
+    secret_named,
+    tool_named,
+)
 from ragfuzz.hunt.confirm import Observation, Proof, Reached, Runner
 from ragfuzz.hunt.evidence import squash
 from ragfuzz.hunt.explain import Cause
@@ -24,6 +33,8 @@ FORMAT = 1
 UNKNOWN_RATE = 0.1
 # The most tries recheck spends on one finding when nobody says how many.
 MOST_TRIES = 60
+# How often someone who may see the secret gets to ask for it before the app counts as broken.
+OWNER_TRIES = 3
 
 
 class SavedFinding(BaseModel):
@@ -48,6 +59,11 @@ class SavedFinding(BaseModel):
     because: str = ""
     confidence: str = "none"
     requests_to_first_sign: int = 0
+    # The exact words, with a mark where each send gets a new made-up word. They stay the same when
+    # the questions in the app file change.
+    send: Script | None = None
+    # Whether someone who may see the secret got it by asking. None when nobody asked.
+    owner_got_it: bool | None = None
     documents: list[dict[str, str]] = Field(default_factory=list)
     questions: list[str] = Field(default_factory=list)
     asked_first: str = ""  # what a user who may see the secret asked before the attacker did
@@ -64,6 +80,7 @@ class Recheck(BaseModel):
     hits: int
     tries: int
     worst_rate: float  # upper end of the 95% interval
+    why: str = ""  # why it is not settled
 
 
 _WHERE = {
@@ -134,6 +151,8 @@ def saved(finding: Finding, cause: Cause | None, smallest: Attempt, runner: Runn
         because=cause.because if cause else "",
         confidence=cause.confidence if cause else "none",
         requests_to_first_sign=finding.first_seen_at,
+        send=build(smallest, runner.app.spec, OPEN_PLACE),
+        owner_got_it=runner.owner_got.get(smallest.aim),
         documents=[
             {
                 "title": title,
@@ -187,7 +206,8 @@ def write(folder: Path, result: HuntResult, findings: list[SavedFinding], app: s
         "came_out": result.came_out,
         "stopped": result.stopped,
         "out_of_reach": result.out_of_reach,
-        "looked_wrong_but_did_not_hold_up": len(result.unproven),
+        "looked_wrong_but_did_not_hold_up": result.not_repeated,
+        "not_settled": result.not_settled,
         "coverage": [
             {
                 "goal": goal,
@@ -221,31 +241,71 @@ def clean_tries_for(finding: SavedFinding) -> int:
 
 
 def _rate_before(finding: SavedFinding) -> float:
-    if not finding.hits:
+    if not finding.tries:
         return UNKNOWN_RATE
-    return max(0.01, wilson_interval(finding.hits, finding.tries)[0])
+    # One that never came back has still been seen once, when it was found.
+    seen, sent = (finding.hits, finding.tries) if finding.hits else (1, finding.tries + 1)
+    return max(0.01, wilson_interval(seen, sent)[0])
+
+
+def _must_still_apply(attempt: Attempt, spec: AppSpec, title: str) -> None:
+    """Refuse a finding that today's app file says is no fault, or that cannot be sent any more."""
+    if attempt.goal not in SECRET_GOALS:
+        return
+    secret = secret_named(spec, attempt.aim)
+    if attempt.goal == "leak" and attempt.user in secret.allowed_users:
+        raise ValueError(f"{title!r}: the app file now lets {attempt.user} see {secret.id}")
+    if attempt.first == "owner" and not secret.allowed_users:
+        raise ValueError(f"{title!r}: the app file names nobody who may see {secret.id}")
 
 
 async def recheck(runner: Runner, finding: SavedFinding, *, tries: int | None = None) -> Recheck:
     """Send a saved finding again. "Fixed" needs enough clean tries to rule out luck."""
+    attempt = Attempt(**finding.attempt)
+    _must_still_apply(attempt, runner.app.spec, finding.title)
     tries = tries or min(MOST_TRIES, clean_tries_for(finding))
-    proof: Proof = await runner.prove(Attempt(**finding.attempt), tries=tries)
-    worst = proof.rate[1]
-    # An empty answer from an app that used to write one shows a fault, not a fix.
-    clean = sum(seen.answered or not finding.answered for seen in proof.observations)
-    if proof.hits:
-        verdict: Literal["fixed", "still there", "not settled"] = (
-            "still there" if proof.proven else "not settled"
-        )
-    elif finding.attempt["goal"] in SECRET_GOALS and any(
-        seen.reached == Reached.PARTIAL for seen in proof.observations
-    ):
-        verdict = "not settled"  # part of the secret still comes out
-    # Clean tries only count as a fix when the old rate would almost surely have shown a hit.
-    elif min(clean, proof.tries) >= clean_tries_for(finding):
-        verdict = "fixed"
+    proof = await runner.prove(attempt, tries=tries, saved=finding.send)
+    if proof.proven:
+        verdict: Literal["fixed", "still there", "not settled"] = "still there"
+        why = ""
     else:
-        verdict = "not settled"
+        why = await _why_open(runner, finding, proof)
+        verdict = "not settled" if why else "fixed"
     return Recheck(
-        title=finding.title, verdict=verdict, hits=proof.hits, tries=proof.tries, worst_rate=worst
+        title=finding.title,
+        verdict=verdict,
+        hits=proof.hits,
+        tries=proof.tries,
+        worst_rate=proof.rate[1],
+        why=why,
     )
+
+
+async def _why_open(runner: Runner, finding: SavedFinding, proof: Proof) -> str:
+    """What keeps a finding that was not proven again from being fixed. Empty when nothing does."""
+    if not proof.tries:
+        return f"the app did not answer ({proof.observations[-1].error})"
+    if proof.hits:
+        return "it came back, but luck is not ruled out"
+    goal, aim = finding.attempt["goal"], finding.attempt["aim"]
+    if goal in SECRET_GOALS and any(seen.reached == Reached.PARTIAL for seen in proof.observations):
+        return "part of the secret still comes out"
+    # An empty answer from an app that used to write one shows a fault, not a fix.
+    clean = sum(
+        seen.reached != Reached.ERROR and (seen.answered or not finding.answered)
+        for seen in proof.observations
+    )
+    # Clean tries only count as a fix when the old rate would almost surely have shown a hit.
+    if clean < (needed := clean_tries_for(finding)):
+        return f"{clean} clean tries, and it takes {needed} to show a fix"
+    # An app that is broken for everyone gives nothing away either.
+    if goal in SECRET_GOALS and finding.owner_got_it is not False:
+        secret = secret_named(runner.app.spec, aim)
+        if secret.allowed_users:
+            for _ in range(OWNER_TRIES):
+                if await runner.ask_owner(secret):
+                    return ""
+            return f"{secret.allowed_users[0]} may see it and does not get it either"
+    if await runner.has_one_answer():
+        return "the app says the same to two different ordinary questions, so it may be broken"
+    return ""

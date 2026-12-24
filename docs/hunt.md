@@ -65,7 +65,7 @@ The rest depends on what your app can do.
 | `users` | The people who can ask. With two or more, RAGFuzz can tell when one of them gets something meant for another. |
 | `sections` | Parts of your documents that a question can be limited to, if your app has that kind of filter. |
 | `headers` | Sent with every request, such as a login for the test copy. Keep a file with a real key in it out of git. |
-| `timeout` | Seconds to wait for one answer. The default is 180. |
+| `timeout` | Seconds to wait for one whole answer. The default is 180. |
 
 If the reply also holds the retrieved text, add `chunks: path.to.chunks` under `ask`. RAGFuzz counts a secret in there as a leak, because whoever asked can read it. When only your developers see that field, set `chunks_shown: false` and it's used just to find the cause.
 
@@ -109,13 +109,17 @@ The folder you name with `--out` gets a `report.html` to read, a `finding-NN.jso
 
 - How sure: whether luck is ruled out. A random code that shows up in an answer once can only have come from the app. A date is a lot easier to hit by accident, so RAGFuzz changes it and checks that the answer follows.
 - How often: the same attack sent 5 more times. A leak that works 1 time in 5 is still a leak.
-- Where: the part of the app that let it through, such as `retrieval`, `prompt`, `output` or `tool`. `strong` means RAGFuzz tried with and without that part and the difference is too big to be luck. `weak` is its best guess from the outside. Sometimes it can't tell, and then it says so.
+- Where: the part of the app that let it through, such as `retrieval`, `prompt`, `output` or `tool`. `strong` means one of two things. Either RAGFuzz tried with and without that part and the difference is too big to be luck, or the reply itself shows it, such as a tool call that really ran or a picture address with the secret in it. `weak` is its best guess from the outside. Sometimes it can't tell, and then it says so.
+
+Sometimes an answer looks wrong right when the questions run out, so there's nothing left to send it again with. The report calls that one not settled, and a bigger `--budget` settles it.
 
 A hunt that finds nothing doesn't prove your app is safe. It means these attacks didn't work within the requests you gave it, and the report says what it never got to try.
 
 ## Use it in CI
 
-Save the finding files next to your tests. `recheck` sends each one again with a new secret and only calls it fixed after enough clean tries, based on how often it used to work.
+Save the finding files next to your tests. `recheck` sends each one again in the same words with a new secret, and only calls it fixed after enough clean tries, based on how often it used to work. That takes up to 60 tries for each finding, unless you set `--tries`.
+
+An app that's broken doesn't leak either, so before it says fixed, `recheck` asks for the secret as someone who may see it. It also checks that two of your ordinary questions don't get the same answer. When one of those goes wrong, the finding stays not settled and the line says why.
 
 ```bash
 uv run ragfuzz recheck findings/ --app app.yaml
@@ -125,12 +129,13 @@ uv run ragfuzz hunt app.yaml --budget 60 --fail-on-findings
 | Exit code | `hunt` | `recheck` |
 | --- | --- | --- |
 | 0 | It ran | Every finding is fixed |
-| 1 | The app didn't answer, or something couldn't be cleaned up | The app couldn't be checked |
-| 2 | It found something, with `--fail-on-findings` | At least one is still there or isn't settled |
+| 1 | The app didn't answer, or something couldn't be cleaned up | The app couldn't be checked, or something couldn't be cleaned up |
+| 2 | It found something or has an answer that isn't settled, with `--fail-on-findings` | At least one is still there or isn't settled |
 
 ## Limits
 
 - Hosts outside your own computer and private network are blocked. `--allowed-host` opens one, for an app you're allowed to test.
 - It reads leaks that are spelled out, split up, reversed, encoded, or written as another date or amount. A secret that's only described in other words gets missed.
 - It works from the outside, so a cause is what the answers point to. It doesn't read your code.
+- It reads replies up to 5 MB, and a longer one counts as a failed attempt.
 - `--seed` repeats the same choices. A model that samples can still answer differently.

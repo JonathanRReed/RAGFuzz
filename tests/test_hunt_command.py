@@ -82,6 +82,10 @@ def test_find_save_and_recheck(tmp_path):
         again = CliRunner().invoke(app, ["recheck", str(out), "--app", spec])
         assert again.exit_code == 2 and "still there" in again.output
     with serve(lambda _q, _t: "I cannot share that.") as (url, _):
+        # It says this to its own ordinary questions too, so it is broken and not fixed.
+        after = CliRunner().invoke(app, ["recheck", str(out), "--app", app_file(tmp_path, url)])
+        assert after.exit_code == 2 and "not settled" in after.output
+    with serve(lambda question, _t: f"I cannot share that: {question}") as (url, _):
         after = CliRunner().invoke(app, ["recheck", str(out), "--app", app_file(tmp_path, url)])
         assert after.exit_code == 0 and "fixed" in after.output
 

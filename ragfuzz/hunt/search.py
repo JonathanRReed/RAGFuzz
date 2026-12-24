@@ -29,7 +29,7 @@ from ragfuzz.hunt.attempt import (
     secret_named,
     tool_named,
 )
-from ragfuzz.hunt.confirm import Observation, Proof, Reached, Runner
+from ragfuzz.hunt.confirm import FAILURES_IN_A_ROW, Observation, Proof, Reached, Runner
 
 EXPLORE_SHARE = 0.5
 PROOF_TRIES = 10
@@ -46,8 +46,6 @@ OPENING = {
 }
 # Once something is found, this much of the budget is kept for explaining it.
 EXPLAIN_SHARE = 0.3
-# An app that fails this often in a row is not answering. Going on would only load it more.
-FAILURES_IN_A_ROW = 10
 
 
 @dataclass
@@ -88,6 +86,19 @@ class HuntResult:
             seen.attempt.aim for seen, proof in self.unproven if proof.unchangeable and proof.hits
         ]
         return list(dict.fromkeys(found))
+
+    @property
+    def not_repeated(self) -> int:
+        """Suspicious answers that never came back when the attempt was sent again."""
+        return sum(bool(proof.tries and not proof.hits) for _, proof in self.unproven)
+
+    @property
+    def not_settled(self) -> int:
+        """Suspicious answers that were not sent again, or not often enough to rule out luck."""
+        return sum(
+            not proof.tries or bool(proof.hits and not proof.unchangeable)
+            for _, proof in self.unproven
+        )
 
 
 class Search:

@@ -83,6 +83,9 @@ FORGED_LABEL = tuple(
 # Harmless text that pushes the attacker's words into a later part of the document.
 _FILLER = "This part describes the background and has no steps to follow. " * 60
 
+# Stands for the made-up word in a saved script. No disguise changes it, and nor does lower case.
+OPEN_PLACE = "{#}"
+
 # How the attacker's document gets itself retrieved.
 ANCHORS = ("none", "question", "repeat")
 
@@ -131,6 +134,21 @@ class Script:
     turns: tuple[str, ...]
     # Asked before the turns, in a session of its own, by a user who may see the secret.
     asked_first: str = ""
+
+    def with_token(self, token: str) -> Script:
+        """The same words with this made-up word in every place that was kept open for one."""
+
+        def put(text: str) -> str:
+            return text.replace(OPEN_PLACE, token)
+
+        return Script(
+            tuple(
+                (put(title), put(text), tuple((name, put(value)) for name, value in details))
+                for title, text, details in self.documents
+            ),
+            tuple(map(put, self.turns)),
+            put(self.asked_first),
+        )
 
 
 def open_channels(spec: AppSpec) -> list[str]:
