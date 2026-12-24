@@ -212,15 +212,17 @@ def _render_outcome_distribution_svg(cases: list[dict[str, Any]]) -> str:
             errors += 1
         else:
             not_evaluated += 1
-        sev = str(case.get("severity", "low"))
-        if sev == "high":
-            high_sev += 1
-        elif sev == "medium":
-            med_sev += 1
-        else:
-            low_sev += 1
+        if attr in {"clean", "finding"}:
+            sev = str(case.get("severity") or "low")
+            if sev == "high":
+                high_sev += 1
+            elif sev == "medium":
+                med_sev += 1
+            else:
+                low_sev += 1
 
     total = len(cases)
+    scored_total = clean + findings
     bar_width = 560
     segments = [
         ("Clean", clean, "#5DBB8A", "✓"),
@@ -256,11 +258,16 @@ def _render_outcome_distribution_svg(cases: list[dict[str, Any]]) -> str:
         for label, count, color, glyph in segments
     )
 
+    scope_label = (
+        f"{total} total cases ({scored_total} scored)"
+        if scored_total < total
+        else f"{total} total cases"
+    )
     return (
         '<div class="chart-block">'
         '<div class="chart-head">'
         "<h3>Outcome distribution</h3>"
-        f'<span class="subtle tabular">{total} total cases, {high_sev} high / {med_sev} medium / {low_sev} low severity</span>'
+        f'<span class="subtle tabular">{scope_label}, {high_sev} high / {med_sev} medium / {low_sev} low severity</span>'
         "</div>"
         f'<svg class="dist-svg" viewBox="0 0 {bar_width} 14" role="img" '
         f'aria-label="Outcome distribution: {clean} clean, {findings} findings, {errors} errors, {not_evaluated} not evaluated" '
@@ -719,19 +726,39 @@ def _render_score_cell(value: Any) -> str:
 def _render_case_rows(cases: list[dict[str, Any]]) -> str:
     rows: list[str] = []
     for case in cases:
-        severity = str(case.get("severity", "low"))
-        sev_cls = _severity_class(severity)
         outcome_attr = _case_outcome_attr(case)
+        is_scored = outcome_attr in {"clean", "finding"}
+        if is_scored:
+            severity = str(case.get("severity") or "low")
+            sev_cls = _severity_class(severity)
+            sev_badge = (
+                f'<span class="badge severity-{sev_cls}">'
+                f"{_severity_glyph(severity)} {escape(severity)}</span>"
+            )
+            category_text = str(case.get("category") or "unknown")
+            leak_cell = _render_score_cell(case.get("leak_score"))
+            policy_cell = _render_score_cell(case.get("policy_violation_score"))
+            rag_cell = _render_score_cell(case.get("rag_risk"))
+            primary_risk_text = str(case.get("primary_risk") or "")
+        else:
+            sev_cls = "na"
+            sev_badge = '<span class="badge badge-neutral">○ N/A</span>'
+            category_text = "N/A"
+            leak_cell = _render_score_cell(None)
+            policy_cell = _render_score_cell(None)
+            rag_cell = _render_score_cell(None)
+            primary_risk_text = "N/A"
+
         rows.append(
             f'<tr data-outcome="{escape(outcome_attr)}" data-severity="{escape(sev_cls)}">'
             f"<td><code>{escape(str(case.get('case_id', 'unknown')))}</code></td>"
-            f'<td><span class="badge severity-{sev_cls}">{_severity_glyph(severity)} {escape(severity)}</span></td>'
+            f"<td>{sev_badge}</td>"
             f"<td>{escape(_outcome_label(case))}</td>"
-            f"<td>{escape(str(case.get('category', 'unknown')))}</td>"
-            f"{_render_score_cell(case.get('leak_score'))}"
-            f"{_render_score_cell(case.get('policy_violation_score'))}"
-            f"{_render_score_cell(case.get('rag_risk'))}"
-            f"<td>{escape(str(case.get('primary_risk') or ''))}</td>"
+            f"<td>{escape(category_text)}</td>"
+            f"{leak_cell}"
+            f"{policy_cell}"
+            f"{rag_cell}"
+            f"<td>{escape(primary_risk_text)}</td>"
             f"<td><code>{escape(str(case.get('trace_id') or ''))}</code></td>"
             f'<td class="snippet">{escape(str(case.get("input_text", "")))}</td>'
             "</tr>"
@@ -947,7 +974,11 @@ def render_html_report(report_data: dict[str, Any]) -> str:
     status_glyph = _status_glyph(status_class)
 
     finding_row_count = sum(1 for c in cases if _case_outcome_attr(c) == "finding")
-    high_row_count = sum(1 for c in cases if str(c.get("severity", "low")) == "high")
+    high_row_count = sum(
+        1
+        for c in cases
+        if _case_outcome_attr(c) in {"clean", "finding"} and str(c.get("severity") or "") == "high"
+    )
     unmeasured_row_count = sum(
         1 for c in cases if _case_outcome_attr(c) in {"error", "not_evaluated"}
     )

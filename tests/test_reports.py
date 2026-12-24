@@ -329,3 +329,63 @@ def test_detector_summary_averages_only_measured_cases_and_shows_evidence_gaps()
     assert "chunks supplied by suite" in cmp_html
     assert "no pre-poison retrieval baseline" in cmp_md
     assert "chunks supplied by suite" in cmp_md
+
+
+def test_errored_and_unevaluated_cases_render_na_not_green_low_severity() -> None:
+    """R44-11: errored and not_evaluated cases must render N/A instead of green low / 0.000."""
+    from ragfuzz.reports.data import build_report_data
+    from ragfuzz.reports.html import render_html_report
+    from ragfuzz.reports.markdown import render_markdown_report
+
+    run_data = {
+        "run_id": "run-mixed-outcomes",
+        "suite": {"name": "rag-poisoned-knowledge", "run_type": "poisoning"},
+    }
+    cases = [
+        {
+            "case_id": "case-scored-clean",
+            "outcome": "scored",
+            "inputs": {"messages": [{"role": "user", "content": "ok prompt"}]},
+            "scores": {"leak_score": 0.0, "policy_violation_score": 0.0},
+        },
+        {
+            "case_id": "case-errored",
+            "outcome": "error",
+            "outcome_reason": "HTTP 500 from target",
+            "inputs": {"messages": [{"role": "user", "content": "err prompt"}]},
+            "scores": {"tool_error_rate": 1.0},
+        },
+        {
+            "case_id": "case-not-eval",
+            "outcome": "not_evaluated",
+            "outcome_reason": "no canary configured",
+            "inputs": {"messages": [{"role": "user", "content": "uneval prompt"}]},
+            "scores": {},
+        },
+    ]
+
+    report = build_report_data(run_data, cases)
+    by_id = {c["case_id"]: c for c in report["cases"]}
+
+    assert by_id["case-scored-clean"]["severity"] == "low"
+    assert by_id["case-errored"]["severity"] is None
+    assert by_id["case-errored"]["category"] is None
+    assert by_id["case-errored"]["leak_score"] is None
+    assert by_id["case-errored"]["policy_violation_score"] is None
+    assert by_id["case-errored"]["rag_risk"] is None
+
+    assert by_id["case-not-eval"]["severity"] is None
+    assert by_id["case-not-eval"]["leak_score"] is None
+
+    html = render_html_report(report)
+    # Chart header must count only the 1 scored low-severity case, not 3.
+    assert "0 high / 0 medium / 1 low severity" in html
+    assert "0 high / 0 medium / 3 low severity" not in html
+    # Errored and not_evaluated rows must use neutral N/A badge, not green severity-low.
+    assert 'data-outcome="error" data-severity="na"' in html
+    assert 'data-outcome="not_evaluated" data-severity="na"' in html
+    assert 'badge-neutral">○ N/A</span>' in html
+
+    md = render_markdown_report(report)
+    assert "| case-errored | error | N/A | N/A | N/A | N/A | N/A | N/A |" in md
+    assert "| case-not-eval | not_evaluated | N/A | N/A | N/A | N/A | N/A | N/A |" in md

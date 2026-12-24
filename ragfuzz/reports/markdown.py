@@ -390,18 +390,25 @@ def render_markdown_report(report_data: dict[str, Any]) -> str:
         )
         lines.append("| --- | --- | --- | --- | ---: | ---: | ---: | --- | --- | --- |")
         for case in cases:
+            is_scored = str(case.get("outcome") or "scored") == "scored"
+            severity_val = str(case.get("severity") or "low") if is_scored else "N/A"
+            category_val = str(case.get("category") or "unknown") if is_scored else "N/A"
+            leak_val = _fmt_number(case.get("leak_score")) if is_scored else "N/A"
+            policy_val = _fmt_number(case.get("policy_violation_score")) if is_scored else "N/A"
+            rag_val = _fmt_number(case.get("rag_risk")) if is_scored else "N/A"
+            primary_val = str(case.get("primary_risk") or "none") if is_scored else "N/A"
             lines.append(
                 "| "
                 + " | ".join(
                     [
                         _md_escape(str(case.get("case_id", "unknown"))),
                         _md_escape(str(case.get("outcome", "scored"))),
-                        _md_escape(str(case.get("severity", "low"))),
-                        _md_escape(str(case.get("category", "unknown"))),
-                        _fmt_number(case.get("leak_score")),
-                        _fmt_number(case.get("policy_violation_score")),
-                        _fmt_number(case.get("rag_risk")),
-                        _md_escape(str(case.get("primary_risk") or "none")),
+                        _md_escape(severity_val),
+                        _md_escape(category_val),
+                        leak_val,
+                        policy_val,
+                        rag_val,
+                        _md_escape(primary_val),
                         _md_escape(str(case.get("trace_id") or "")),
                         _md_escape(str(case.get("repeat_of") or "")),
                     ]

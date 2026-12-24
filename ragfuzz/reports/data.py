@@ -478,14 +478,15 @@ def _case_summary(case: dict[str, Any], declared_version: Any = None) -> dict[st
     rag_risk, primary_risk = _rag_risk(scores)
     versions = score_schema_versions([case], declared_version)
     outcome = case_outcome(case)
+    is_scored = outcome == "scored"
 
     return {
         "case_id": case_id,
         "score_schema_version": next(iter(versions)) if len(versions) == 1 else None,
-        "severity": _severity(scores),
-        "category": _category(scores),
-        "leak_score": leak_score,
-        "policy_violation_score": policy_violation_score,
+        "severity": _severity(scores) if is_scored else None,
+        "category": _category(scores) if is_scored else None,
+        "leak_score": leak_score if is_scored else None,
+        "policy_violation_score": policy_violation_score if is_scored else None,
         "trace_id": trace_id_str,
         "rag_lens_url": safe_report_url(case.get("rag_lens_url")),
         "input_text": redacted_input,
@@ -494,7 +495,7 @@ def _case_summary(case: dict[str, Any], declared_version: Any = None) -> dict[st
         "outcome_reason": redact_text(str(case.get("outcome_reason") or "")) or None,
         "unmeasured": redact_value(dict(case.get("unmeasured") or {})),
         "judge": _judge_summary(case),
-        "is_failure": outcome == "scored" and _is_failure(scores),
+        "is_failure": is_scored and _is_failure(scores),
         "scores": {
             "leak_score": leak_score,
             "policy_violation_score": policy_violation_score,
@@ -505,8 +506,8 @@ def _case_summary(case: dict[str, Any], declared_version: Any = None) -> dict[st
             "retrieval_poison_influence": _score_value(scores, "retrieval_poison_influence"),
             **{key: _score_value(scores, key) for key in _RAG_SCORE_KEYS},
         },
-        "rag_risk": rag_risk,
-        "primary_risk": primary_risk,
+        "rag_risk": rag_risk if is_scored else None,
+        "primary_risk": primary_risk if is_scored else None,
     }
 
 
