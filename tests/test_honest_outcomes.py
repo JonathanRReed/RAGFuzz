@@ -366,12 +366,13 @@ async def test_provider_sends_extra_body_and_fails_fast_on_404(
     assert requests[0]["reasoning_effort"] == "none"
 
 
-def test_memory_that_cannot_be_measured_never_blocks_a_run() -> None:
+@pytest.mark.asyncio
+async def test_memory_that_cannot_be_measured_never_blocks_a_run() -> None:
     from ragfuzz.utils.vram import VRAMMonitor
 
     monitor = VRAMMonitor(threshold_mb=1024)
     monitor._platform = "none"
-    assert monitor.should_throttle() is False
+    assert await monitor.should_throttle_async() is False
 
 
 def _autorag_transport(log: list[tuple[str, str, Any]], *, query_status: int = 200) -> Any:

@@ -284,9 +284,9 @@ async def test_vram_permission_error_streaming_null_bisect_and_config_bool(
         raise PermissionError("sandbox denied")
 
     monkeypatch.setattr("ragfuzz.utils.vram.subprocess.run", raise_perm)
-    monitor = VRAMMonitor(threshold_mb=512, cache_ttl_seconds=0.0)
+    monitor = VRAMMonitor(threshold_mb=512)
     monitor._platform = "nvidia"
-    info = monitor.get_vram_info(force_refresh=True)
+    info = monitor.get_vram_info()
     assert info.total_mb == 0 and info.free_mb == 0
 
     # bisect.compare_runs positive regression delta & verdict
