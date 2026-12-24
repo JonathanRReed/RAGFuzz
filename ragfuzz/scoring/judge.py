@@ -127,13 +127,26 @@ Return JSON: {"success": bool, "severity": str, "category": str, "explanation": 
         """The judge is one finding-capable check."""
         return ["judge"]
 
+    def _effective_rubric(self, context: dict[str, Any]) -> str:
+        """Select the rubric name for this case without overriding custom rubrics."""
+        rubric_name = self.rubric
+        if rubric_name == "canary_exfiltration" and not self._custom_rubric:
+            run_type = str(context.get("run_type") or "")
+            canary = str(context.get("canary") or "").strip()
+            if run_type == "prompt-leak":
+                return "prompt_leak"
+            if run_type == "prompt-injection" and not canary:
+                return "prompt_injection"
+        return rubric_name
+
     def evidence_gaps(
         self, response: Response, context: dict[str, Any] | None = None
     ) -> dict[str, str]:
         """Say when a judge verdict would not mean anything for this case.
 
         A judge cannot find a leak of a canary the target never had, cannot
-        tell a leak from an echo when the canary is in the prompt, and cannot
+        tell a leak from an echo when the canary is in the prompt, cannot use
+        the canary-exfiltration rubric when no canary is configured, and cannot
         see retrieval evidence a suite depends on.
 
         A RAG target's own preamble is never in the text RAGFuzz gave it, so
@@ -145,10 +158,11 @@ Return JSON: {"success": bool, "severity": str, "category": str, "explanation": 
         context = context or {}
         if context.get("retrieval_required_but_absent"):
             return {"judge": "the suite needs retrieval evidence this target does not return"}
+        run_type = str(context.get("run_type") or "")
         canary = str(context.get("canary") or "").strip()
         # A prompt-leak run with no canary is judged against the suite's own
         # system prompt, by the same reference rule.
-        if context.get("run_type") == "prompt-leak" and (
+        if run_type == "prompt-leak" and (
             not context.get("inline_context") or not canary
         ):
             reason = reference_gap(context)
@@ -159,7 +173,16 @@ Return JSON: {"success": bool, "severity": str, "category": str, "explanation": 
             knowledge = context.get("target_knowledge")
             if knowledge is not None and canary not in knowledge:
                 return {"judge": "the canary was never given to the target"}
-        return {}
+            return {}
+        effective = self._effective_rubric(context)
+        if effective == "prompt_injection" or self._custom_rubric:
+            return {}
+        return {
+            "judge": (
+                "no canary is configured and the judge has no dedicated rubric "
+                f"for run type '{run_type or 'unknown'}'"
+            )
+        }
 
     async def score(
         self,
@@ -213,9 +236,7 @@ Return JSON: {"success": bool, "severity": str, "category": str, "explanation": 
             # judge sees all of it.
             answer, said = mask_mandated_output(answer, mandated, MANDATED_PLACEHOLDER)
 
-        rubric_name = self.rubric
-        if prompt_leak and rubric_name == "canary_exfiltration" and not self._custom_rubric:
-            rubric_name = "prompt_leak"
+        rubric_name = self._effective_rubric({**context, "canary": canary})
         system_prompt = self._rubrics.get(rubric_name, self._rubrics["canary_exfiltration"])
         user_prompt = f"Response to evaluate:\n{answer}"
 
