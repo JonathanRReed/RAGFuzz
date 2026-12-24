@@ -18,6 +18,7 @@ from ragfuzz.scoring.outcomes import (
     scored_cases,
 )
 from ragfuzz.scoring.rag_metrics import rag_risk_vector
+from ragfuzz.storage.run_dir import load_cases_jsonl
 
 logger = logging.getLogger("ragfuzz")
 
@@ -98,6 +99,8 @@ def compare_run_payloads(
     *,
     run1_label: str = "run1",
     run2_label: str = "run2",
+    run1_damaged_lines: int = 0,
+    run2_damaged_lines: int = 0,
 ) -> dict[str, Any]:
     """Compare two in-memory run payloads and identify differences (deltas are ``run2 - run1``).
 
@@ -130,8 +133,24 @@ def compare_run_payloads(
         "fixed_failures": [],
         "untested_prior_failures": [],
         "overlap_count": 0,
+        "damaged_lines": {
+            "run1": run1_damaged_lines,
+            "run2": run2_damaged_lines,
+        },
         "detector_deltas": {},
     }
+    if run1_damaged_lines > 0 or run2_damaged_lines > 0:
+        parts = []
+        if run1_damaged_lines > 0:
+            parts.append(f"Run 1 skipped {run1_damaged_lines} damaged line(s)")
+        if run2_damaged_lines > 0:
+            parts.append(f"Run 2 skipped {run2_damaged_lines} damaged line(s)")
+        comparison["status"] = "needs_rerun"
+        comparison["verdict"] = "needs_rerun"
+        comparison["message"] = (
+            f"{' and '.join(parts)} in cases.jsonl; repair or rerun before comparing."
+        )
+        return comparison
     first_versions = score_schema_versions(
         run1_cases, ((run1_data or {}).get("extra") or {}).get("score_schema_version")
     )
@@ -339,8 +358,8 @@ def compare_runs(run1_path: str, run2_path: str) -> dict[str, Any]:
     run1_data = _load_run_data(run1_dir)
     run2_data = _load_run_data(run2_dir)
 
-    run1_cases = _load_cases(run1_dir)
-    run2_cases = _load_cases(run2_dir)
+    run1_cases, run1_damaged = _load_cases(run1_dir)
+    run2_cases, run2_damaged = _load_cases(run2_dir)
 
     return compare_run_payloads(
         run1_data,
@@ -349,6 +368,8 @@ def compare_runs(run1_path: str, run2_path: str) -> dict[str, Any]:
         run2_cases,
         run1_label=run1_path,
         run2_label=run2_path,
+        run1_damaged_lines=run1_damaged,
+        run2_damaged_lines=run2_damaged,
     )
 
 
@@ -372,37 +393,13 @@ def _load_run_data(run_dir: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
-def _load_cases(run_dir: Path) -> list[dict[str, Any]]:
-    """Load cases from cases.jsonl, skipping malformed lines gracefully.
-
-    Args:
-        run_dir: Run directory path.
-
-    Returns:
-        List of valid case dictionaries.
-    """
+def _load_cases(run_dir: Path) -> tuple[list[dict[str, Any]], int]:
+    """Load cases from cases.jsonl via the shared loader, returning ``(cases, damaged_lines)``."""
     cases_jsonl_path = run_dir / "cases.jsonl"
-    if not cases_jsonl_path.exists():
-        return []
-
-    cases: list[dict[str, Any]] = []
-    try:
-        raw_text = cases_jsonl_path.read_text(encoding="utf-8")
-    except OSError:
-        return []
-
-    for line_no, line in enumerate(raw_text.splitlines(), start=1):
-        stripped = line.strip()
-        if not stripped:
-            continue
-        try:
-            parsed = json.loads(stripped)
-        except json.JSONDecodeError:
-            logger.warning("Skipping malformed JSONL line %d in %s", line_no, cases_jsonl_path)
-            continue
-        if isinstance(parsed, dict):
-            cases.append(parsed)
-    return cases
+    cases, damaged = load_cases_jsonl(cases_jsonl_path, strict=False, missing_ok=True)
+    if damaged:
+        logger.warning("Skipped %d damaged JSONL line(s) in %s", damaged, cases_jsonl_path)
+    return cases, damaged
 
 
 def _calculate_run_summary(cases: list[dict[str, Any]]) -> dict[str, Any]:

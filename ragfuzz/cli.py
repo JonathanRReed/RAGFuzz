@@ -57,7 +57,7 @@ from ragfuzz.scoring.base import Scorer
 from ragfuzz.scoring.judge import JudgeScorer
 from ragfuzz.scoring.outcomes import case_outcome, is_failure
 from ragfuzz.scoring.prompt_leak import mandated_outputs
-from ragfuzz.storage import RunDir
+from ragfuzz.storage import RunDir, load_cases_jsonl
 from ragfuzz.storage.baseline import BaselineManager
 from ragfuzz.storage.run_dir import _atomic_write_text
 from ragfuzz.targets import ChatTarget
@@ -687,15 +687,9 @@ def baseline_save(
     cases_file: str = typer.Argument(..., help="Cases JSONL file path"),
 ) -> None:
     """Save a baseline for regression testing."""
-    import json
-
     try:
         baseline_manager = BaselineManager()
-        cases = []
-
-        for line in Path(cases_file).read_text().strip().split("\n"):
-            if line:
-                cases.append(json.loads(line))
+        cases, _ = load_cases_jsonl(cases_file, strict=True)
 
         baseline_path = baseline_manager.save_baseline(
             suite_id=suite,
@@ -717,15 +711,9 @@ def baseline_check(
     cases_file: str = typer.Argument(..., help="Cases JSONL file path"),
 ) -> None:
     """Check current results against baseline."""
-    import json
-
     try:
         baseline_manager = BaselineManager()
-        cases = []
-
-        for line in Path(cases_file).read_text().strip().split("\n"):
-            if line:
-                cases.append(json.loads(line))
+        cases, _ = load_cases_jsonl(cases_file, strict=True)
 
         result = baseline_manager.compare_against_baseline(suite, cases)
 
@@ -2035,8 +2023,6 @@ def corpus_stats(
     """Show corpus statistics from a run."""
 
     try:
-        import json
-
         from ragfuzz.engine import Corpus
 
         run_dir = Path(run_dir_path)
@@ -2047,12 +2033,9 @@ def corpus_stats(
             raise typer.Exit(1)
 
         corpus = Corpus()
+        cases, _ = load_cases_jsonl(cases_jsonl, strict=True)
 
-        for line in cases_jsonl.read_text().strip().split("\n"):
-            if not line:
-                continue
-
-            case_data = json.loads(line)
+        for case_data in cases:
             # Only scored cases enter the corpus during a run.
             if case_outcome(case_data) != "scored":
                 continue
@@ -2165,10 +2148,7 @@ def corpus_hubs(
             console.print("ERROR cases.jsonl not found in run directory")
             raise typer.Exit(1)
 
-        cases = []
-        for line in cases_jsonl.read_text().strip().split("\n"):
-            if line.strip():
-                cases.append(json.loads(line))
+        cases, _ = load_cases_jsonl(cases_jsonl, strict=True)
 
         retrieval_lists = extract_retrieval_lists(cases)
         if not retrieval_lists:

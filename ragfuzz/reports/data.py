@@ -18,6 +18,7 @@ from ragfuzz.scoring.outcomes import (
 )
 from ragfuzz.scoring.prompt_leak import only_mandated_output, recorded_mandated_outputs
 from ragfuzz.scoring.rag_metrics import poison_provenance, source_trust_score
+from ragfuzz.storage.run_dir import load_cases_jsonl
 
 _SENSITIVE_KEY_NAMES = {
     "api_key",
@@ -173,13 +174,8 @@ def load_run_payload(run_dir_path: str | Path) -> tuple[dict[str, Any], list[dic
     if not run_json_path.exists():
         raise FileNotFoundError(f"run.json not found in {run_dir}")
 
-    run_data = json.loads(run_json_path.read_text())
-    cases: list[dict[str, Any]] = []
-
-    if cases_jsonl_path.exists():
-        for line in cases_jsonl_path.read_text().splitlines():
-            if line.strip():
-                cases.append(json.loads(line))
+    run_data = json.loads(run_json_path.read_text(encoding="utf-8"))
+    cases, _ = load_cases_jsonl(cases_jsonl_path, strict=True, missing_ok=True)
 
     return run_data, cases
 

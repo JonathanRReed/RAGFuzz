@@ -10,6 +10,7 @@ All notable changes to RAGFuzz. Versions follow the number in `pyproject.toml`.
 - Cache write failures and unexpected scorer errors after a target responds no longer discard the target's answer or findings: cache write errors warn and preserve the scored case, and scorer errors preserve `target_response` with `outcome="not_evaluated"` (`X8-9`).
 - `ragfuzz watch` now reports `NOT EVALUATED` when zero cases were evaluated and `NO BASELINE` when an explicitly named `--baseline` is missing, setting `issue_detected = True` so `--fail-on-regression` exits `2` (`--baseline auto` still skips suites without a baseline) (`X8-10`).
 - Run comparison (`ragfuzz compare` / `compare_run_payloads`) now returns `needs_rerun` when two runs share zero evaluated prompts, judges regressions by failure rate and shared-prompt regressions instead of raw failure counts, and lists failures on newly added prompts separately in `new_prompt_failures` (`R46-20`).
+- Added a shared UTF-8 `cases.jsonl` loader (`load_cases_jsonl`) across reports, CLI commands, and run comparison; `ragfuzz compare` now refuses to issue a clean or improvement verdict when damaged lines are skipped, returning `needs_rerun` with the exact damaged-line counts (`X8-20`).
 
 ## 0.6.1 (2026-12-03)
 
