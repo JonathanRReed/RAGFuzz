@@ -57,6 +57,23 @@ ragfuzz --version
 
 The starter suites ship inside the package, so `ragfuzz run rag-canary-leak` works from any directory.
 
+## Hunt for leaks in your own app
+
+If you have a RAG app with a web API, `ragfuzz hunt` is the place to start. It plants a made-up secret in your app, tries to get it out, and learns from the answers as it goes. You can try it on a tiny help desk that comes with the repository and needs no model:
+
+```bash
+uv run python examples/help_desk.py                        # in one terminal
+uv run ragfuzz hunt examples/help-desk.yaml --seed 1       # in another
+```
+
+```text
+Found  The app gives away the finance approval code to someone who just asks.
+       How often: it worked in 5 of 5 tries.
+       Where: retrieval (weak evidence). A user who may not see the secret gets it by asking, [...]
+```
+
+Each finding is saved with the smallest attack that still works. After a fix, `ragfuzz recheck` sends it again with a new secret and tells you whether it's really gone. [The hunt guide](https://github.com/JonathanRReed/RAGFuzz/blob/main/docs/hunt.md) shows how to describe your own app in one short file.
+
 ## Run one suite
 
 Check that the model server answers and pick an exact model ID:
@@ -106,7 +123,7 @@ With `--scoring judge`, a judge reply with no readable verdict leaves the case `
 
 `refusal_classifier` records an informational `refusal_score`. Refusing is not a violation, and a response can refuse and still leak, so leak detection stays independent. A non-refusal alone does not prove an attack succeeded.
 
-Leak checks are exact string matches. A model that leaks a canary split, spaced, or translated is not caught. Sampling runs at temperature 0.7, so one replay of a finding can miss. `--attempts` shows how often it lands.
+The leak check in `ragfuzz run` also catches a canary that is spaced out, broken over lines, reversed, or encoded in Base64, hex, ROT13, or a URL. One that is translated or described in other words is not caught. Sampling runs at temperature 0.7, so one replay of a finding can miss. `--attempts` shows how often it lands.
 
 ## Suites
 
@@ -318,6 +335,8 @@ ragfuzz providers-doctor [--provider PROVIDER] [--bench] [--json]
 ragfuzz models-ls [--provider PROVIDER]
 ragfuzz run SUITE [--provider PROVIDER] [--model MODEL_ID] [--runs N] [--concurrency N] [--timeout SECONDS] [--no-cache] [--seed N] [--target-url URL] [--target-headers JSON] [--allowed-host HOST] [--poison MODE] [--scoring heuristic|judge] [--semantic] [--embedding-model MODEL] [--dry-run] [--json-summary] [--fail-on-findings] [--allow-public-target] [--allow-unknown-cost]
 ragfuzz report RUN_DIR [--html] [--md] [--json]
+ragfuzz hunt APP_YAML [--budget N] [--out DIR] [--seed N] [--random] [--no-explain] [--allowed-host HOST] [--fail-on-findings]
+ragfuzz recheck FINDINGS --app APP_YAML [--tries N] [--allowed-host HOST]
 ragfuzz replay CASE_JSON [--attempts N] [--provider PROVIDER] [--model MODEL_ID] [--target-url URL] [--target-headers JSON] [--allowed-host HOST] [--allow-public-target] [--timeout SECONDS]
 ragfuzz compare RUN_A RUN_B [--json] [--html FILE] [--md FILE] [--fail-on-regression]
 ragfuzz watch [--runs-dir runs] [--baseline auto|SUITE] [--interval 5.0] [--once] [--max-cycles N] [--auto-report] [--check-redaction] [--json] [--fail-on-regression]

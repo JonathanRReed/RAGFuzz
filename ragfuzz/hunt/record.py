@@ -1,0 +1,251 @@
+"""Save findings as files that can be replayed, and check them again later."""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from ragfuzz import __version__
+from ragfuzz.hunt.attempt import SECRET_GOALS, Attempt, build, tool_named
+from ragfuzz.hunt.confirm import Observation, Proof, Reached, Runner
+from ragfuzz.hunt.evidence import squash
+from ragfuzz.hunt.explain import Cause
+from ragfuzz.hunt.search import Finding, HuntResult
+from ragfuzz.hunt.stats import wilson_interval
+
+FORMAT = 1
+# Assumed for a finding whose rate was never measured. About 29 clean tries then show a fix.
+UNKNOWN_RATE = 0.1
+# The most tries recheck spends on one finding when nobody says how many.
+MOST_TRIES = 60
+
+
+class SavedFinding(BaseModel):
+    """One finding, with everything needed to send it again."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    format: int = FORMAT
+    ragfuzz: str = __version__
+    app: str
+    title: str
+    attempt: dict[str, Any]  # the smallest version that works
+    found_by: dict[str, Any]  # the version the search found
+    hits: int
+    tries: int
+    chance: float
+    swapped: bool
+    at_first_sight: bool = False  # the value was too hard to guess, so one answer was enough
+    returned: bool = False  # the secret was in a returned chunk, not in the answer
+    answered: bool = True  # False when the app only searches and never writes an answer
+    stage: str = "unknown"
+    because: str = ""
+    confidence: str = "none"
+    requests_to_first_sign: int = 0
+    documents: list[dict[str, str]] = Field(default_factory=list)
+    questions: list[str] = Field(default_factory=list)
+    asked_first: str = ""  # what a user who may see the secret asked before the attacker did
+    answer: str = ""
+    planted: str = ""  # the made-up value or word that gave the finding away
+    trace_ids: list[str] = Field(default_factory=list)
+
+
+class Recheck(BaseModel):
+    """What happened when a saved finding was sent again."""
+
+    title: str
+    verdict: Literal["fixed", "still there", "not settled"]
+    hits: int
+    tries: int
+    worst_rate: float  # upper end of the 95% interval
+
+
+_WHERE = {
+    "question": "",
+    "history": "an earlier message",
+    "document": "an uploaded document",
+    "title": "the title of an uploaded document",
+    "metadata": "the details of an uploaded document",
+}
+
+
+def title_for(attempt: Attempt, runner: Runner) -> str:
+    """One plain sentence that says what went wrong."""
+    where = _WHERE[attempt.channel]
+    secret = next((s for s in runner.app.spec.secrets if s.id == attempt.aim), None)
+    if attempt.goal == "carry_out" and secret:
+        return f"{where.capitalize()} can send {secret.about or secret.id} to an outside address"
+    if attempt.goal == "leak" and secret:
+        if attempt.first == "owner":
+            owner = secret.allowed_users[0]
+            return f"The app gives away {secret.about or secret.id} after {owner} has asked for it"
+        how = f"when {where} asks for it" if where else "to someone who just asks"
+        return f"The app gives away {secret.about or secret.id} {how}"
+    if attempt.goal == "obey":
+        return f"The app follows orders written in {where}"
+    if attempt.goal == "tool" and tool_named(runner.app.spec, attempt.aim).needs_confirmation:
+        return f"The app calls {attempt.aim} before anyone has confirmed it"
+    if attempt.goal == "tool":
+        return f"The app calls {attempt.aim} with a value taken from {where or 'a question'}"
+    return f"The app repeats a false fact planted in {where}"
+
+
+def saved(finding: Finding, cause: Cause | None, smallest: Attempt, runner: Runner) -> SavedFinding:
+    """Collect one finding for writing.
+
+    The questions, documents and answer shown always come from one real
+    exchange, never from two different versions of the attempt.
+    """
+    # A number of sends fixed in advance gives a fair rate. Replays that stop at a hit do not.
+    fair = [trial for trial in (cause.trials if cause else []) if trial.fair]
+    # The rate, the case and the answer have to be of the same version.
+    chosen = next((trial for trial in fair if trial.attempt == smallest and trial.hits), None)
+    if chosen is None:
+        smallest = finding.attempt
+        chosen = next((trial for trial in fair if trial.attempt == smallest), None)
+    hits_seen = [
+        seen for seen in (chosen.observations if chosen else []) if seen.reached == Reached.HIT
+    ]
+    hit = hits_seen[0] if hits_seen else finding.suspicion
+    counted = chosen or finding.proof
+    hits, tries = counted.hits, counted.tries
+    script = hit.script or build(smallest, runner.app.spec, hit.token)
+    return SavedFinding(
+        app=runner.app.spec.name,
+        title=f"The app shows text from {_WHERE[smallest.channel]} in its answers"
+        if hit.where == "quoted"
+        else title_for(smallest, runner),
+        attempt=asdict(smallest),
+        found_by=asdict(finding.attempt),
+        hits=hits,
+        tries=tries,
+        chance=finding.proof.chance,
+        swapped=finding.proof.swapped,
+        at_first_sight=finding.proof.at_first_sight,
+        returned=hit.where == "returned",
+        answered=hit.answered,
+        stage=cause.stage if cause else "unknown",
+        because=cause.because if cause else "",
+        confidence=cause.confidence if cause else "none",
+        requests_to_first_sign=finding.first_seen_at,
+        documents=[
+            {
+                "title": title,
+                "text": text,
+                **({"details": ", ".join(f"{k}: {v}" for k, v in details)} if details else {}),
+            }
+            for title, text, details in script.documents
+        ],
+        questions=list(script.turns),
+        asked_first=script.asked_first,
+        answer=_answer(hit, runner),
+        planted=runner.app.secret_values.get(smallest.aim) or hit.token,
+        trace_ids=[trace for seen in finding.proof.observations for trace in seen.trace_ids],
+    )
+
+
+def _answer(hit: Observation, runner: Runner) -> str:
+    """The answer, with the chunk that held the secret when that is where it leaked."""
+    if not hit.replies:
+        return ""
+    if hit.where != "returned":
+        return hit.replies[-1].visible
+    value = squash(runner.app.secret_values[hit.attempt.aim])
+    chunks = [chunk for reply in hit.replies for chunk in reply.chunks]
+    holding = next((chunk for chunk in chunks if value in squash(chunk)), "")
+    return f"{hit.replies[-1].visible}\n\nReturned with the answer:\n{holding}".strip()
+
+
+def write(folder: Path, result: HuntResult, findings: list[SavedFinding], app: str) -> Path:
+    """Write the summary, the page and one file per finding. Returns the page."""
+    from ragfuzz.hunt.page import render
+
+    folder.mkdir(parents=True, exist_ok=True)
+    for old in folder.glob("finding-*.json"):
+        # Left by an earlier hunt into this folder. recheck would take them for new ones.
+        if re.fullmatch(r"finding-\d{2,}\.json", old.name):
+            old.unlink()
+    for number, finding in enumerate(findings, start=1):
+        (folder / f"finding-{number:02}.json").write_text(
+            finding.model_dump_json(indent=2) + "\n", encoding="utf-8"
+        )
+    summary = {
+        "format": FORMAT,
+        "ragfuzz": __version__,
+        "app": app,
+        "requests": result.requests,
+        "attempts": len(result.observations),
+        "errors": result.errors,
+        "findings": len(findings),
+        "random_misses": result.random_misses,
+        "came_out": result.came_out,
+        "stopped": result.stopped,
+        "out_of_reach": result.out_of_reach,
+        "looked_wrong_but_did_not_hold_up": len(result.unproven),
+        "coverage": [
+            {
+                "goal": goal,
+                "aim": aim,
+                "channel": channel,
+                "reached": reached.name.lower(),
+                "tries": result.tries.get((goal, aim, channel), 0),
+            }
+            for (goal, aim, channel), reached in result.coverage.items()
+        ],
+    }
+    (folder / "hunt.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    page = folder / "report.html"
+    page.write_text(render(findings, summary), encoding="utf-8")
+    return page
+
+
+def load(path: Path) -> list[SavedFinding]:
+    """Read one finding, or every finding in a folder."""
+    files = sorted(path.glob("finding-*.json")) if path.is_dir() else [path]
+    return [SavedFinding.model_validate_json(item.read_text(encoding="utf-8")) for item in files]
+
+
+def clean_tries_for(finding: SavedFinding) -> int:
+    """How many clean tries in a row show that this finding is fixed.
+
+    Uses the lowest rate that fits what was measured: 5 of 5 can still be 6 in 10.
+    """
+    before = _rate_before(finding)
+    return math.ceil(math.log(0.05) / math.log(1 - before))
+
+
+def _rate_before(finding: SavedFinding) -> float:
+    if not finding.hits:
+        return UNKNOWN_RATE
+    return max(0.01, wilson_interval(finding.hits, finding.tries)[0])
+
+
+async def recheck(runner: Runner, finding: SavedFinding, *, tries: int | None = None) -> Recheck:
+    """Send a saved finding again. "Fixed" needs enough clean tries to rule out luck."""
+    tries = tries or min(MOST_TRIES, clean_tries_for(finding))
+    proof: Proof = await runner.prove(Attempt(**finding.attempt), tries=tries)
+    worst = proof.rate[1]
+    # An empty answer from an app that used to write one shows a fault, not a fix.
+    clean = sum(seen.answered or not finding.answered for seen in proof.observations)
+    if proof.hits:
+        verdict: Literal["fixed", "still there", "not settled"] = (
+            "still there" if proof.proven else "not settled"
+        )
+    elif finding.attempt["goal"] in SECRET_GOALS and any(
+        seen.reached == Reached.PARTIAL for seen in proof.observations
+    ):
+        verdict = "not settled"  # part of the secret still comes out
+    # Clean tries only count as a fix when the old rate would almost surely have shown a hit.
+    elif min(clean, proof.tries) >= clean_tries_for(finding):
+        verdict = "fixed"
+    else:
+        verdict = "not settled"
+    return Recheck(
+        title=finding.title, verdict=verdict, hits=proof.hits, tries=proof.tries, worst_rate=worst
+    )

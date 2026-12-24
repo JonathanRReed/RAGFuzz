@@ -25,6 +25,7 @@ from ragfuzz import __version__
 from ragfuzz.config import Config, SuiteConfig, builtin_suites_dir
 from ragfuzz.constants import DEFAULT_TEMPERATURE
 from ragfuzz.engine import Cache, Scheduler, SchedulerConfig
+from ragfuzz.hunt.command import hunt_command, recheck_command
 from ragfuzz.mutators import (
     GrammarMutator,
     LLMGuidedMutator,
@@ -3691,6 +3692,10 @@ def _setup_mutators(
         mutators.append(TemplateMutator())
 
     return mutators
+
+
+app.command("hunt")(hunt_command)
+app.command("recheck")(recheck_command)
 
 
 if __name__ == "__main__":
