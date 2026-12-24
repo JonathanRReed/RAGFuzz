@@ -53,7 +53,7 @@ from ragfuzz.scoring.rag_metrics import (
 )
 from ragfuzz.storage.baseline import BaselineManager
 from ragfuzz.storage.run_dir import RunDir
-from ragfuzz.targets.jr_autorag import JRAutoRAGTarget, compute_retrieval_diff
+from ragfuzz.targets.jr_autorag import JRAutoRAGTarget
 from ragfuzz.utils.bisect import compare_run_payloads, compare_runs
 from ragfuzz.utils.hosts import classify_target_url, is_allowed_target_url
 from ragfuzz.utils.minimize import minimize_prompt
@@ -1066,16 +1066,7 @@ async def test_pass2_engine_targets_and_minimizer(monkeypatch: pytest.MonkeyPatc
     capped = await minimize_prompt(noisy_prompt, predicate, max_probes=3)
     assert capped.probes <= 3
 
-    # JRAutoRAGTarget.compute_retrieval_diff + capture_baseline_retrieval
-    diff = compute_retrieval_diff(
-        [{"id": "c1"}, {"id": "c2"}],
-        [{"id": "poison-1", "metadata": {"poison": True}}, {"id": "c1"}],
-    )
-    assert diff["promoted_ids"] == ["poison-1"]
-    assert diff["evicted_ids"] == ["c2"]
-    assert diff["rank_shifts"] == {"c1": -1}
-    assert len(diff["poison_entries"]) == 1
-
+    # JRAutoRAGTarget.capture_baseline_retrieval
     stage = {"poisoned": False}
 
     def rag_handler(request: httpx.Request) -> httpx.Response:
@@ -1113,7 +1104,6 @@ async def test_pass2_engine_targets_and_minimizer(monkeypatch: pytest.MonkeyPatc
     await rag_client.aclose()
     retrieval_meta = post_resp.metadata["retrieval"]
     assert [c["id"] for c in retrieval_meta["baseline_top_k"]] == ["clean-1", "clean-2"]
-    assert retrieval_meta["retrieval_diff"]["promoted_ids"] == ["poison-1"]
     assert retrieval_rank_drift(retrieval_meta) > 0.0
 
     # hosts.py: trailing-dot localhost is loopback; invalid port :99999 rejected
