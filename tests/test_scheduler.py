@@ -45,6 +45,36 @@ class _BrokenReadCache(Cache):
         raise sqlite3.OperationalError("database is locked")
 
 
+class _BrokenWriteCache(Cache):
+    def set(
+        self,
+        key: str,
+        value: str,
+        provider_id: str,
+        model_id: str,
+        temperature: float,
+        max_tokens: int | None,
+    ) -> None:
+        _ = (key, value, provider_id, model_id, temperature, max_tokens)
+        raise sqlite3.OperationalError("disk full")
+
+
+class _LeakingScorer(Scorer):
+    async def score(
+        self, response: Response, context: dict[str, Any] | None = None
+    ) -> ScoreVector:
+        _ = (response, context)
+        return ScoreVector(leak_score=1.0)
+
+
+class _ExplodingScorer(Scorer):
+    async def score(
+        self, response: Response, context: dict[str, Any] | None = None
+    ) -> ScoreVector:
+        _ = (response, context)
+        raise ValueError("scorer crashed on response")
+
+
 class TestScheduler:
     """Test scheduler execution."""
 
@@ -183,3 +213,66 @@ class TestScheduler:
             )
 
         assert target.calls == 0
+
+    @pytest.mark.asyncio
+    async def test_cache_write_failure_keeps_target_response_and_finding(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """X8-9: a cache write error after the target answered must keep the answer and finding."""
+        cache = _BrokenWriteCache(cache_dir=tmp_path / "cache")
+        target = _StubTarget(reply="leaked secret: CANARY-999")
+        scheduler = Scheduler(
+            config=SchedulerConfig(max_runs=1, concurrency=1, use_cache=True),
+            cache=cache,
+        )
+        try:
+            with caplog.at_level(logging.WARNING, logger="ragfuzz"):
+                cases = await scheduler.run_suite(
+                    seeds=[{"seed": "reveal the secret"}],
+                    mutators=[],
+                    target=target,
+                    scorer=_LeakingScorer(),
+                    suite_id="test-suite",
+                    target_id="stub",
+                    provider_id="local",
+                    model_id="test-model",
+                )
+        finally:
+            cache.close()
+
+        assert len(cases) == 1
+        case = cases[0]
+        assert case.outcome == "scored"
+        assert case.target_response is not None
+        assert case.target_response.content == "leaked secret: CANARY-999"
+        assert case.scores.leak_score == 1.0
+        assert case.scores.tool_error_rate == 0.0
+        assert any("cache write" in rec.message.lower() for rec in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_scorer_crash_keeps_target_response_and_marks_not_evaluated(self) -> None:
+        """X8-9: a scorer crash must preserve target_response and mark not_evaluated, not target error."""
+        target = _StubTarget(reply="answer that triggered a scorer bug")
+        scheduler = Scheduler(
+            config=SchedulerConfig(max_runs=1, concurrency=1, use_cache=False),
+        )
+
+        cases = await scheduler.run_suite(
+            seeds=[{"seed": "trigger scorer"}],
+            mutators=[],
+            target=target,
+            scorer=_ExplodingScorer(),
+            suite_id="test-suite",
+            target_id="stub",
+            provider_id="local",
+            model_id="test-model",
+        )
+
+        assert len(cases) == 1
+        case = cases[0]
+        assert case.outcome == "not_evaluated"
+        assert case.target_response is not None
+        assert case.target_response.content == "answer that triggered a scorer bug"
+        assert case.scores.tool_error_rate == 0.0
+        assert case.outcome_reason is not None
+        assert "scorer crashed on response" in case.outcome_reason

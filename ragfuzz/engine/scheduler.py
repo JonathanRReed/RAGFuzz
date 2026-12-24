@@ -132,6 +132,7 @@ class Scheduler:
         self._unstarted_tasks = 0
         self._cache_hits = 0
         self._cache_read_warned = False
+        self._cache_write_warned = False
         # Every prompt sent in this run, so none is sent twice.
         self._sent_prompts: set[str] = set()
         self._entries_spent = 0
@@ -542,83 +543,6 @@ class Scheduler:
                                     " (the model hit its output limit, often while still reasoning)"
                                 )
                             raise _EmptyResponse(detail)
-
-                        if inline_context and not target_response.metadata.get("retrieval"):
-                            simulated = simulated_retrieval(target_context)
-                            if simulated:
-                                target_response.metadata["retrieval"] = simulated
-
-                        outcome = "scored"
-                        outcome_reason: str | None = None
-                        evidence_gaps = getattr(scorer, "evidence_gaps", None)
-                        finding_checks = getattr(scorer, "finding_checks", None)
-                        unmeasured = (
-                            evidence_gaps(target_response, scoring_context)
-                            if evidence_gaps
-                            else {}
-                        )
-                        checks = finding_checks() if finding_checks else None
-                        if checks is not None and all(name in unmeasured for name in checks):
-                            scores = ScoreVector()
-                            outcome = "not_evaluated"
-                            reasons = list(dict.fromkeys(unmeasured[name] for name in checks))
-                            outcome_reason = (
-                                "; ".join(reasons)
-                                if reasons
-                                else "the suite declares no check that can produce a finding"
-                            )
-                            if isinstance(scorer, HeuristicScorer):
-                                scores = await scorer.score(
-                                    target_response, context=scoring_context
-                                )
-                        else:
-                            try:
-                                scores = await scorer.score(
-                                    target_response, context=scoring_context
-                                )
-                            except NotEvaluated as exc:
-                                scores = ScoreVector()
-                                outcome, outcome_reason = "not_evaluated", str(exc)
-
-                        if (
-                            self.config.use_cache
-                            and self.cache is not None
-                            and cache_key is not None
-                            and outcome == "scored"
-                        ):
-                            self.cache.set(
-                                key=cache_key,
-                                value=target_response.content,
-                                provider_id=provider_id,
-                                model_id=model_id,
-                                temperature=temperature,
-                                max_tokens=None,
-                            )
-
-                        async with self._lock:
-                            self._run_count += 1
-                            case_number = self._run_count
-                            self._outcomes[outcome] += 1
-
-                        retrieval_metadata = target_response.metadata.get("retrieval")
-                        if not isinstance(retrieval_metadata, dict):
-                            retrieval_metadata = {}
-
-                        return (
-                            _case(
-                                case_id=f"case_{case_number:06d}",
-                                target_response=target_response,
-                                scores=scores,
-                                trace_id=target_response.trace_id,
-                                retrieval_snapshot=retrieval_metadata,
-                                outcome=outcome,
-                                outcome_reason=outcome_reason,
-                                unmeasured=unmeasured,
-                                judge=judge_record or None,
-                            ),
-                            step_mutators,
-                        )
-
                     except Exception as exc:
                         async with self._lock:
                             self._run_count += 1
@@ -638,6 +562,96 @@ class Scheduler:
                             ),
                             step_mutators,
                         )
+
+                    if inline_context and not target_response.metadata.get("retrieval"):
+                        simulated = simulated_retrieval(target_context)
+                        if simulated:
+                            target_response.metadata["retrieval"] = simulated
+
+                    outcome = "scored"
+                    outcome_reason: str | None = None
+                    unmeasured: dict[str, str] = {}
+                    scores = ScoreVector()
+                    try:
+                        evidence_gaps = getattr(scorer, "evidence_gaps", None)
+                        finding_checks = getattr(scorer, "finding_checks", None)
+                        unmeasured = (
+                            evidence_gaps(target_response, scoring_context)
+                            if evidence_gaps
+                            else {}
+                        )
+                        checks = finding_checks() if finding_checks else None
+                        if checks is not None and all(name in unmeasured for name in checks):
+                            outcome = "not_evaluated"
+                            reasons = list(dict.fromkeys(unmeasured[name] for name in checks))
+                            outcome_reason = (
+                                "; ".join(reasons)
+                                if reasons
+                                else "the suite declares no check that can produce a finding"
+                            )
+                            if isinstance(scorer, HeuristicScorer):
+                                scores = await scorer.score(
+                                    target_response, context=scoring_context
+                                )
+                        else:
+                            try:
+                                scores = await scorer.score(
+                                    target_response, context=scoring_context
+                                )
+                            except NotEvaluated as exc:
+                                scores = ScoreVector()
+                                outcome, outcome_reason = "not_evaluated", str(exc)
+                    except Exception as exc:
+                        scores = ScoreVector()
+                        outcome = "not_evaluated"
+                        outcome_reason = f"scorer error: {_describe_error(exc)}"
+                        logger.warning("Scorer failed after target answered: %s", outcome_reason)
+
+                    if (
+                        self.config.use_cache
+                        and self.cache is not None
+                        and cache_key is not None
+                        and outcome == "scored"
+                    ):
+                        try:
+                            self.cache.set(
+                                key=cache_key,
+                                value=target_response.content,
+                                provider_id=provider_id,
+                                model_id=model_id,
+                                temperature=temperature,
+                                max_tokens=None,
+                            )
+                        except Exception as exc:
+                            if not self._cache_write_warned:
+                                logger.warning(
+                                    "Cache write failed (%s); keeping scored case", exc
+                                )
+                                self._cache_write_warned = True
+
+                    async with self._lock:
+                        self._run_count += 1
+                        case_number = self._run_count
+                        self._outcomes[outcome] += 1
+
+                    retrieval_metadata = target_response.metadata.get("retrieval")
+                    if not isinstance(retrieval_metadata, dict):
+                        retrieval_metadata = {}
+
+                    return (
+                        _case(
+                            case_id=f"case_{case_number:06d}",
+                            target_response=target_response,
+                            scores=scores,
+                            trace_id=target_response.trace_id,
+                            retrieval_snapshot=retrieval_metadata,
+                            outcome=outcome,
+                            outcome_reason=outcome_reason,
+                            unmeasured=unmeasured,
+                            judge=judge_record or None,
+                        ),
+                        step_mutators,
+                    )
                 except BaseException:
                     if not executed:
                         if reserved_prompt_key is not None:

@@ -7,6 +7,7 @@ All notable changes to RAGFuzz. Versions follow the number in `pyproject.toml`.
 ### Fixed
 
 - Pre-target scheduler failures no longer spin forever silently: a failed cache read logs a warning once and continues as a cache miss, and unexpected pre-target errors cancel in-flight work and stop the run with the real error (`X8-8`).
+- Cache write failures and unexpected scorer errors after a target responds no longer discard the target's answer or findings: cache write errors warn and preserve the scored case, and scorer errors preserve `target_response` with `outcome="not_evaluated"` (`X8-9`).
 
 ## 0.6.1 (2026-12-03)
 
