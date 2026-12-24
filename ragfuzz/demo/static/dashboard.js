@@ -1613,8 +1613,8 @@
             const body = el("div", { className: "case-detail-body" });
             const meta = el("div", { className: "case-detail-meta" });
             meta.append(
-                el("span", { text: `Category: ${item.category || "unknown"}` }),
-                el("span", { text: `Severity: ${item.severity || "low"}` }),
+                el("span", { text: `Category: ${item.category || "N/A"}` }),
+                el("span", { text: `Severity: ${item.severity || "N/A"}` }),
                 el("span", { text: `RAG risk: ${formatScore(item.rag_risk)}` }),
             );
             if (item.trace_id) {

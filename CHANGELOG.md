@@ -6,9 +6,9 @@ All notable changes to RAGFuzz. Versions follow the number in `pyproject.toml`.
 
 ### Fixed
 
-- OWASP LLM coverage in HTML, Markdown, and JSON reports now bases `pass`/`fail` status only on detectors that actually ran with evidence (mapping `canary_regex` by `run_type`), marking unmeasured suite tags as `not tested (declared only)` (`R43-2`).
-- Detector summaries and comparison deltas now average only over measured cases (returning `None` / `not measured` when 0 cases were measured) and surface measured counts and per-detector evidence gap reasons in HTML, Markdown, and comparison reports (`R43-3`).
-- Errored and `not_evaluated` cases now report `N/A` (with a neutral badge) for severity, category, and score cells instead of green `low` severity with `0.000` scores, and are excluded from the severity breakdown and chart heading counts (`R44-11`).
+- The OWASP table in reports says `pass` only when a check that covers the item really ran. Items the suite lists but never tested now read "not tested". They used to read `pass`.
+- Averages per check count only the cases where that check could measure something, and the report says how many that was and why the others are missing. A check that measured nothing says so instead of showing 0.000.
+- A case that ended in an error, or wasn't evaluated, shows N/A for severity, category and scores. It used to show a green "low". The dashboard does the same.
 
 ## 0.6.1 (2026-12-03)
 
