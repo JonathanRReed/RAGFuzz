@@ -392,7 +392,7 @@ def _render_owasp_section(report_data: dict[str, Any]) -> str:
         elif status_norm in {"not_tested", "untested", "skipped", "none"}:
             tone = "neutral"
             glyph = "○"
-            status_label = "not tested"
+            status_label = "not tested (declared only)" if entry.get("declared") else "not tested"
         else:
             tone = "good"
             glyph = "✓"
@@ -407,11 +407,17 @@ def _render_owasp_section(report_data: dict[str, Any]) -> str:
             "</tr>"
         )
 
+    tested_count = sum(
+        1
+        for entry in entries
+        if str(entry.get("status") or "").lower()
+        not in {"not_tested", "untested", "skipped", "none"}
+    )
     return (
         '<section class="panel">'
         '<div class="section-title">'
         "<h2>OWASP LLM coverage</h2>"
-        f'<p class="subtle tabular">{len(entries)} mapped categories</p>'
+        f'<p class="subtle tabular">{tested_count} tested of {len(entries)} categories</p>'
         "</div>"
         '<div class="table-wrap">'
         "<table><thead><tr>"

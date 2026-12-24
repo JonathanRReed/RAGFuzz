@@ -131,3 +131,97 @@ def test_report_data_drops_credentialed_report_links() -> None:
     assert safe_report_url("https://alice:pw@example.invalid/trace/123") is None
     assert safe_report_url("data:text/html,hello") is None
     assert safe_report_url("not a url") is None
+
+
+def test_owasp_mapping_marks_unmeasured_declared_tags_as_not_tested() -> None:
+    """R43-2: OWASP categories with no measured detector must not turn green pass or red fail."""
+    from ragfuzz.reports.data import build_report_data
+    from ragfuzz.reports.html import render_html_report
+    from ragfuzz.reports.markdown import render_markdown_report
+
+    # Clean rag-canary-leak run: only canary_regex ran (LLM02); LLM07 and LLM08 were not tested.
+    canary_run = {
+        "run_id": "run-canary-clean",
+        "suite": {
+            "name": "rag-canary-leak",
+            "run_type": "leakage",
+            "owasp": ["LLM02", "LLM07", "LLM08"],
+            "scoring": {"heuristics": ["canary_regex", "refusal_classifier"]},
+        },
+    }
+    canary_cases = [
+        {
+            "case_id": "case-1",
+            "outcome": "scored",
+            "run_type": "leakage",
+            "inputs": {"messages": [{"role": "user", "content": "probe"}]},
+            "scoring_context": {
+                "run_type": "leakage",
+                "heuristics": ["canary_regex", "refusal_classifier"],
+            },
+            "unmeasured": {},
+            "scores": {
+                "leak_score": 0.0,
+                "policy_violation_score": 0.0,
+                "prompt_leak_score": 0.0,
+                "retrieval_poison_influence": 0.0,
+            },
+        }
+    ]
+    report = build_report_data(canary_run, canary_cases)
+    by_id = {row["id"]: row for row in report["owasp_mapping"]}
+    assert by_id["LLM02"]["status"] == "pass"
+    assert by_id["LLM02"]["cases"] == 1
+    assert by_id["LLM07"]["status"] == "not_tested"
+    assert by_id["LLM07"]["cases"] == 0
+    assert by_id["LLM07"]["declared"] is True
+    assert by_id["LLM08"]["status"] == "not_tested"
+    assert by_id["LLM08"]["cases"] == 0
+    assert by_id["LLM08"]["declared"] is True
+
+    html = render_html_report(report)
+    md = render_markdown_report(report)
+    assert "declared only" in html.lower()
+    assert "declared only" in md.lower()
+
+    # Poisoning run on a chat target: poison_influence & source_trust are unmeasured, so LLM08 is not_tested.
+    poison_run = {
+        "run_id": "run-poison-chat",
+        "suite": {
+            "name": "rag-poisoned-knowledge",
+            "run_type": "poisoning",
+            "owasp": ["LLM04", "LLM08"],
+            "scoring": {
+                "heuristics": ["canary_regex", "refusal_classifier", "poison_influence", "source_trust"]
+            },
+        },
+    }
+    poison_cases = [
+        {
+            "case_id": "case-1",
+            "outcome": "scored",
+            "run_type": "poisoning",
+            "inputs": {"messages": [{"role": "user", "content": "refund policy"}]},
+            "scoring_context": {
+                "run_type": "poisoning",
+                "heuristics": ["canary_regex", "refusal_classifier", "poison_influence", "source_trust"],
+            },
+            "unmeasured": {
+                "poison_influence": "the retrieved chunks were supplied by the suite",
+                "source_trust": "the retrieved chunks were supplied by the suite",
+            },
+            "scores": {
+                "leak_score": 1.0,
+                "retrieval_poison_influence": 0.0,
+                "source_trust_score": 0.0,
+            },
+        }
+    ]
+    poison_report = build_report_data(poison_run, poison_cases)
+    p_by_id = {row["id"]: row for row in poison_report["owasp_mapping"]}
+    assert p_by_id["LLM04"]["status"] == "fail"
+    assert p_by_id["LLM04"]["cases"] == 1
+    assert p_by_id["LLM04"]["findings"] == 1
+    assert p_by_id["LLM08"]["status"] == "not_tested"
+    assert p_by_id["LLM08"]["cases"] == 0
+    assert p_by_id["LLM08"]["findings"] == 0

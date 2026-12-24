@@ -2,6 +2,12 @@
 
 All notable changes to RAGFuzz. Versions follow the number in `pyproject.toml`.
 
+## Unreleased
+
+### Fixed
+
+- OWASP LLM coverage in HTML, Markdown, and JSON reports now bases `pass`/`fail` status only on detectors that actually ran with evidence (mapping `canary_regex` by `run_type`), marking unmeasured suite tags as `not tested (declared only)` (`R43-2`).
+
 ## 0.6.1 (2026-12-03)
 
 A run could send the same prompt more than once and count each copy as its own case. The scheduler picks a seed and a mutation at random, and a small suite has only a few of each, so the same pair came up again. A `--runs 6` run of the `rag-poisoned-knowledge` suite against JR AutoRAG reported 3 findings of 6, and its six saved cases hold four distinct prompts. A reader takes six cases as six different prompts. This release makes that true for new runs and marks every old run where it was false.

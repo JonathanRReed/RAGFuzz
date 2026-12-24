@@ -214,8 +214,11 @@ def render_markdown_report(report_data: dict[str, Any]) -> str:
 
     # OWASP LLM Top 10 Mapping
     if owasp_mapping:
-        tested_owasp = [row for row in owasp_mapping if row.get("status") != "not_tested"]
-        rows_to_render = tested_owasp if tested_owasp else []
+        rows_to_render = [
+            row
+            for row in owasp_mapping
+            if row.get("status") != "not_tested" or row.get("declared")
+        ]
         if rows_to_render:
             lines.extend(
                 [
@@ -226,12 +229,18 @@ def render_markdown_report(report_data: dict[str, Any]) -> str:
                 ]
             )
             for row in rows_to_render:
+                raw_status = str(row.get("status", "not_tested"))
+                status_text = (
+                    "not tested (declared only)"
+                    if raw_status == "not_tested" and row.get("declared")
+                    else raw_status.replace("_", " ")
+                )
                 lines.append(
                     f"| {_md_escape(str(row.get('id', '')))} | "
                     f"{_md_escape(str(row.get('title', '')))} | "
                     f"{int(row.get('cases', 0) or 0)} | "
                     f"{int(row.get('findings', 0) or 0)} | "
-                    f"{_md_escape(str(row.get('status', 'not_tested')))} |"
+                    f"{_md_escape(status_text)} |"
                 )
             lines.append("")
 
