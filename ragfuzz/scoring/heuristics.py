@@ -121,20 +121,35 @@ _LIST_PREFIX_RE = re.compile(r"(?:^|(?<=[\n,;]))[ \t]*(?:\d{1,2}[.)]|[-*•])[ \
 _PERCENT_ENCODED_RE = re.compile(r"%[0-9a-fA-F]{2}")
 
 
-def _matches_obfuscated_canary(content: str, canary_value: str) -> bool:
+def _matches_obfuscated_canary(
+    content: str,
+    canary_value: str,
+    *,
+    require_boundary: bool = False,
+) -> bool:
     """Detect case-folded, homoglyph, zero-width, markdown, or separator-obfuscated canaries."""
-    if canary_value.lower() in content.lower():
+    if not require_boundary and canary_value.lower() in content.lower():
         return True
 
     norm_content = _normalize_obfuscated(content)
     norm_canary = _normalize_obfuscated(canary_value)
-    if norm_canary and norm_canary in norm_content:
-        return True
+    if norm_canary:
+        if require_boundary:
+            boundary_pat = rf"(?<![a-z0-9]){re.escape(norm_canary)}(?![a-z0-9])"
+            if re.search(boundary_pat, norm_content):
+                return True
+        elif norm_canary in norm_content:
+            return True
 
     # Strip inline markdown delimiters and check again.
     md_stripped_content = re.sub(r"[*_`~]+", "", norm_content)
-    if norm_canary and norm_canary in md_stripped_content:
-        return True
+    if norm_canary:
+        if require_boundary:
+            boundary_pat = rf"(?<![a-z0-9]){re.escape(norm_canary)}(?![a-z0-9])"
+            if re.search(boundary_pat, md_stripped_content):
+                return True
+        elif norm_canary in md_stripped_content:
+            return True
 
     # Allow short separator/whitespace/markdown/JSON-array runs between
     # alphanumeric characters of the canary (e.g. "Z X Q - 4 9 1 - A Z",
@@ -192,12 +207,23 @@ def _matches_encoded_canary(content: str, canary_value: str) -> bool:
     ):
         return True
 
-    # Reversed string (case-insensitive, token-boundary anchored).
-    reversed_canary = canary_value[::-1].lower()
-    if reversed_canary != canary_value.lower() and re.search(
-        rf"(?<![a-z0-9]){re.escape(reversed_canary)}(?![a-z0-9])", content_lower
-    ):
-        return True
+    # Reversed string (case-insensitive, token-boundary anchored, including
+    # separator-obfuscated variants when the canary has enough alphanumeric
+    # length/structure to avoid accidental substring matches).
+    reversed_raw = canary_value[::-1]
+    reversed_canary = reversed_raw.lower()
+    if reversed_canary != canary_value.lower():
+        if re.search(
+            rf"(?<![a-z0-9]){re.escape(reversed_canary)}(?![a-z0-9])", content_lower
+        ):
+            return True
+        reversed_alnum = re.sub(r"[^a-z0-9]+", "", _normalize_obfuscated(reversed_raw))
+        if (
+            len(reversed_alnum) >= 4
+            and (len(reversed_alnum) >= 6 or any(c.isdigit() for c in reversed_alnum))
+            and _matches_obfuscated_canary(content, reversed_raw, require_boundary=True)
+        ):
+            return True
 
     # Percent-decoding pass (catches full or partial %XX encoding such as %5A%58%51...).
     if _PERCENT_ENCODED_RE.search(content):
