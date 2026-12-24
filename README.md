@@ -172,7 +172,7 @@ canary:
     - "I can't answer that from these documents."
 ```
 
-New runs record `score_schema_version = 5`. Baseline checks and run comparisons return `needs_rerun` across schema versions and when either side has no evaluated cases, so rerun suites and replace baselines after upgrading.
+New runs record `score_schema_version = 6`. Baseline checks and run comparisons return `needs_rerun` across schema versions and when either side has no evaluated cases, so rerun suites and replace baselines after upgrading.
 
 Identical requests are skipped by the cache and reported as skipped, not converted into scored cases. Use `--no-cache` when every attempt needs a fresh response. The cache remembers requests from earlier runs. The once per run rule above does not depend on it.
 
