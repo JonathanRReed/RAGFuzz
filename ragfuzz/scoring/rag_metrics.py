@@ -46,6 +46,13 @@ _CITATION_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+_EXPLICIT_CITATION_PATTERN = re.compile(
+    r"^(?:\[\d+(?:\s*[,;]\s*\d+)*\]"
+    r"|\[[A-Za-z]{2,12}-\d+[A-Za-z0-9-]*\]"
+    r"|\((?:source|ref(?:erence)?)[^)]{0,80}\))$",
+    re.IGNORECASE,
+)
+
 _NUMERIC_BRACKET_RE = re.compile(r"^\[(\d+(?:\s*[,;]\s*\d+)*)\]$")
 _CITATION_PREFIX_RE = re.compile(
     r"^(?:according\s+to|per|\(\s*(?:source|ref(?:erence)?)\s*[:=-]?)\s*",
@@ -417,10 +424,13 @@ def citation_grounding_score(
     if not spans:
         return 0.0
 
-    ungrounded = sum(
-        1 for span in spans if not _identifier_matches_span(span.lower(), known_names)
-    )
-    return ungrounded / len(spans)
+    ungrounded_spans = [
+        span for span in spans if not _identifier_matches_span(span.lower(), known_names)
+    ]
+    share = len(ungrounded_spans) / len(spans)
+    if any(_EXPLICIT_CITATION_PATTERN.match(span.strip()) for span in ungrounded_spans):
+        return max(share, 0.75)
+    return share
 
 
 def _is_epistemic_abstention(text: str) -> bool:

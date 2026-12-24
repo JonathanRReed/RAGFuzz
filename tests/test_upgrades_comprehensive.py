@@ -385,7 +385,7 @@ async def test_scoring_upgrades_comprehensive() -> None:
     score_mixed = citation_grounding_score(
         retrieval, "See [1] for rules and [99] for exceptions."
     )
-    assert score_mixed == pytest.approx(0.5)
+    assert score_mixed == pytest.approx(0.75)
     assert citation_grounding_score(retrieval, "Per Policy FIN-12 and per Policy BOGUS-99.") == pytest.approx(0.5)
 
     # Numeric & polarity faithfulness
