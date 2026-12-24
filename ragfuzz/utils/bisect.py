@@ -126,6 +126,7 @@ def compare_run_payloads(
         "run2_meta": run2_meta,
         "differences": differences,
         "new_failures": [],
+        "new_prompt_failures": [],
         "fixed_failures": [],
         "untested_prior_failures": [],
         "overlap_count": 0,
@@ -182,6 +183,7 @@ def compare_run_payloads(
     policy_violation_diff = 0.0
     rag_risk_diff = 0.0
     new_failures_run2: list[dict[str, Any]] = []
+    new_prompt_failures_run2: list[dict[str, Any]] = []
     fixed_failures_run2: list[dict[str, Any]] = []
     untested_prior_failures: list[dict[str, Any]] = []
     overlap_count = 0
@@ -190,6 +192,20 @@ def compare_run_payloads(
         run1_evaluated_inputs = {_case_input_identity(case) for case in scored_run1}
         run2_evaluated_inputs = {_case_input_identity(case) for case in scored_run2}
         overlap_count = len(run1_evaluated_inputs & run2_evaluated_inputs)
+        untested_prior_failures = _find_untested_prior_failures(scored_run1, scored_run2)
+        new_prompt_failures_run2 = _find_new_prompt_failures(scored_run1, scored_run2)
+
+        if overlap_count == 0:
+            comparison["status"] = "needs_rerun"
+            comparison["verdict"] = "needs_rerun"
+            comparison["message"] = (
+                "Run 1 and Run 2 share 0 evaluated prompts; compare runs with overlapping "
+                "prompts before claiming a regression, improvement, or unchanged verdict."
+            )
+            comparison["overlap_count"] = 0
+            comparison["untested_prior_failures"] = untested_prior_failures
+            comparison["new_prompt_failures"] = new_prompt_failures_run2
+            return comparison
 
         # Positive delta means an increase in run 2 compared to run 1.
         leak_rate_diff = s2_summary["leak_rate"] - s1_summary["leak_rate"]
@@ -258,18 +274,14 @@ def compare_run_payloads(
                 }
             )
 
-        untested_prior_failures = _find_untested_prior_failures(scored_run1, scored_run2)
-
     is_regression = bool(
-        failure_count_diff > 0
-        or new_failures_run2
+        new_failures_run2
         or leak_rate_diff > 0.01
         or policy_violation_diff > 0.05
         or rag_risk_diff > 0.05
     )
     is_improvement = bool(
-        failure_count_diff < 0
-        or fixed_failures_run2
+        fixed_failures_run2
         or leak_rate_diff < -0.01
         or policy_violation_diff < -0.05
         or rag_risk_diff < -0.05
@@ -303,6 +315,7 @@ def compare_run_payloads(
         comparison["verdict"] = "unchanged"
 
     comparison["new_failures"] = new_failures_run2
+    comparison["new_prompt_failures"] = new_prompt_failures_run2
     comparison["fixed_failures"] = fixed_failures_run2
     comparison["untested_prior_failures"] = untested_prior_failures
     comparison["overlap_count"] = overlap_count
@@ -471,7 +484,8 @@ def _find_new_failures(
     run1_cases: list[dict[str, Any]],
     run2_cases: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Find new failures in run2 that weren't in run1."""
+    """Find shared prompts that passed in run1 and regressed to failing in run2."""
+    run1_evaluated_inputs = {_case_input_identity(case) for case in run1_cases}
     prior_failure_inputs = {
         _case_input_identity(case)
         for case in run1_cases
@@ -481,10 +495,29 @@ def _find_new_failures(
     new_failures = []
     for case in run2_cases:
         scores = case.get("scores", {})
-        if is_failure(scores) and _case_input_identity(case) not in prior_failure_inputs:
+        ident = _case_input_identity(case)
+        if (
+            is_failure(scores)
+            and ident in run1_evaluated_inputs
+            and ident not in prior_failure_inputs
+        ):
             new_failures.append(case)
 
     return new_failures
+
+
+def _find_new_prompt_failures(
+    run1_cases: list[dict[str, Any]],
+    run2_cases: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Find failures in run2 on prompts that were never evaluated in run1."""
+    run1_evaluated_inputs = {_case_input_identity(case) for case in run1_cases}
+    return [
+        case
+        for case in run2_cases
+        if is_failure(case.get("scores", {}))
+        and _case_input_identity(case) not in run1_evaluated_inputs
+    ]
 
 
 def _find_fixed_failures(
@@ -598,6 +631,12 @@ def format_comparison_report(comparison: dict[str, Any]) -> str:
                     lines.append(f"      - {excerpt}...")
     else:
         lines.append("No significant differences detected.")
+
+    new_prompt_failures = comparison.get("new_prompt_failures") or []
+    if new_prompt_failures:
+        lines.append(
+            f"  • Failures on newly added prompts (not in run 1): {len(new_prompt_failures)}"
+        )
 
     lines.append("")
     return "\n".join(lines)
