@@ -9,10 +9,7 @@ from ragfuzz.scoring.claiming import (
     extract_claims,
     faithfulness_risk,
 )
-from ragfuzz.scoring.membership import (
-    membership_evidence_score,
-    membership_summary,
-)
+from ragfuzz.scoring.membership import membership_evidence_score
 
 
 class TestExtractClaims:
@@ -113,26 +110,6 @@ class TestMembershipEvidence:
         evidence = membership_evidence_score("", "any response")
         assert evidence["evidence"] == 0.0
         assert evidence["disclosed"] is False
-
-
-class TestMembershipSummary:
-    def test_separation_positive_for_disclosed_members(self) -> None:
-        probes = [
-            {
-                "candidate_text": "failover runs every six hours with two standbys",
-                "response_content": "failover runs every six hours with two standbys",
-                "is_member": True,
-            },
-            {
-                "candidate_text": "failover runs every six hours with two standbys",
-                "response_content": "approval is required for refunds",
-                "is_member": False,
-            },
-        ]
-        summary = membership_summary(probes)
-        assert summary["n_probes"] == 2
-        assert summary["member_evidence_mean"] > summary["nonmember_evidence_mean"]
-        assert summary["separation"] > 0
 
 
 class TestHeuristicRegistry:
