@@ -1,8 +1,52 @@
 """Test configuration and fixtures."""
 
+import errno
+import os
+import socket
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
+
+# Tests must not reach the model servers a developer has running: the result would depend on
+# what is installed, and a chat request can load a model of many gigabytes.
+_MODEL_SERVER_PORTS = {11434: "Ollama", 1234: "LM Studio"}
+_THIS_COMPUTER = ("127.", "::1", "::ffff:127.", "localhost", "0.0.0.0")
+_ALLOW_MODEL_SERVERS = os.environ.get("RAGFUZZ_TESTS_ALLOW_MODEL_SERVERS") == "1"
+_refused: list[str] = []
+
+
+def _refusing(connect: Any) -> Any:
+    def guarded(self: socket.socket, address: Any) -> Any:
+        if isinstance(address, tuple) and address[1] in _MODEL_SERVER_PORTS:
+            host = str(address[0])
+            if host == "::" or host.startswith(_THIS_COMPUTER):
+                _refused.append(f"{host}:{address[1]} ({_MODEL_SERVER_PORTS[address[1]]})")
+                raise ConnectionRefusedError(errno.ECONNREFUSED, "refused by tests/conftest.py")
+        return connect(self, address)
+
+    return guarded
+
+
+if not _ALLOW_MODEL_SERVERS:
+    socket.socket.connect = _refusing(socket.socket.connect)  # type: ignore[method-assign]
+    socket.socket.connect_ex = _refusing(socket.socket.connect_ex)  # type: ignore[method-assign]
+
+
+@pytest.fixture
+def no_model_server() -> None:
+    """For a test about what happens when no model server answers."""
+
+
+@pytest.fixture(autouse=True)
+def _stay_off_model_servers(request: pytest.FixtureRequest) -> Iterator[None]:
+    """Fail a test that tried to reach a real model server, even if the product hid the error."""
+    _refused.clear()
+    yield
+    if _refused and "no_model_server" not in request.fixturenames:
+        tried = ", ".join(sorted(set(_refused)))
+        pytest.fail(f"this test tried to reach a real model server: {tried}. Give it a fake one.")
 
 
 @pytest.fixture
