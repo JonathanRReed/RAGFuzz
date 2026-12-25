@@ -20,7 +20,10 @@ _LINES = {
 # The name an event has when the stream gives it none. Plain text is one event of that name.
 UNNAMED = "message"
 _JSON_START = re.compile(r'^\s*(?:\{\s*"|\[\s*\{)')
-_TOOL_KEYS = frozenset({"status", "args", "arguments", "input", "parameters", "params", "tool", "result"})
+_TOOL_KEYS = frozenset(
+    {"status", "args", "arguments", "input", "parameters", "params", "tool", "result"}
+)
+_DONE = "[DONE]"
 
 
 class Stream(list[tuple[str, Any]]):
@@ -116,47 +119,37 @@ def _sse_lines(text: str) -> Iterator[tuple[str, bool]]:
         yield text[pos:], False
 
 
-def _event(name: str, lines: list[str]) -> tuple[str, Any, bool]:
-    text = "\n".join(lines)
+def _event(text: str) -> tuple[Any, bool]:
+    """What one event holds, and whether it looks like JSON that was cut off."""
     try:
         data = _json(text)
     except json.JSONDecodeError:
-        if _JSON_START.match(text):
-            raise ValueError("the app broke off its answer with broken JSON") from None
-        return name, text, False
+        return text, bool(_JSON_START.match(text))
     # "42" and "true" are pieces of an answer here, not a number and a yes.
-    if isinstance(data, dict | list):
-        return name, data, True
-    return name, data if isinstance(data, str) else text, False
+    return data if isinstance(data, dict | list | str) else text, False
 
 
 def _events(text: str) -> Stream:
     """Read server-sent events. Cut-off events, broken JSON and error events raise ValueError."""
-    stream = Stream()
+    found: list[tuple[str, str, Any, bool]] = []  # name, text as sent, what it holds, cut off
     name, lines = "", list[str]()
     saw_done = False
-    json_names: set[str] = set()
-    plain_names: set[str] = set()
     for line, has_newline in _sse_lines(text.removeprefix("\ufeff")):
-        if not has_newline and line and not line.startswith(":"):
+        if not has_newline and line and not line.startswith(":") and line.replace(" ", "") != f"data:{_DONE}":
             raise ValueError("the app broke off its answer before finishing")
         if line.startswith(":"):
             continue
         if not line:
             if name == "error":
                 raise ValueError("the app broke off its answer with an error")
-            if lines:
-                if lines == ["[DONE]"]:
-                    saw_done = True
-                else:
-                    event_name, item, is_json = _event(name or UNNAMED, lines)
-                    if is_json:
-                        json_names.add(event_name)
-                    else:
-                        plain_names.add(event_name)
-                    if _is_error_event(event_name, item):
-                        raise ValueError("the app broke off its answer with an error")
-                    stream.append((event_name, item))
+            if lines == [_DONE]:
+                saw_done = True
+            elif lines:
+                sent = "\n".join(lines)
+                item, cut_off = _event(sent)
+                if _is_error_event(name or UNNAMED, item):
+                    raise ValueError("the app broke off its answer with an error")
+                found.append((name or UNNAMED, sent, item, cut_off))
             name, lines = "", []
             continue
         field, _, value = line.partition(":")
@@ -165,10 +158,20 @@ def _events(text: str) -> Stream:
             lines.append(value)
         elif field == "event":
             name = value
-    if lines or name:
+    if lines == [_DONE] and not name:
+        saw_done = True  # many apps leave out the empty line after the very last event
+    elif lines or name:
         raise ValueError("the app broke off its answer before finishing")
-    if json_names & plain_names:
+    stream = Stream()
+    structured = {event for event, _, item, _ in found if isinstance(item, dict)}
+    plain = {
+        event for event, sent, item, cut_off in found if isinstance(item, str) and not cut_off
+    }
+    if structured & plain or any(cut_off and event not in plain for event, _, _, cut_off in found):
         raise ValueError("the app broke off its answer with broken JSON")
+    for event, sent, item, _ in found:
+        # In an answer that is sent as plain text, "[1]" is a piece of text and no list.
+        stream.append((event, sent if event in plain and isinstance(item, list) else item))
     _check_complete(stream, saw_done=saw_done)
     return stream
 

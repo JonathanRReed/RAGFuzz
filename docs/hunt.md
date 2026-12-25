@@ -111,6 +111,8 @@ logins:
   dana: { Authorization: Bearer for-dana }
 ```
 
+RAGFuzz hides these logins, and cookies your app sends, in the reports, the finding files and what it prints. It can't recognise them all: values under 4 characters stay visible, and so does a header from `headers` that has no login word in its name and a value under 12 characters. Look at a report before you share it.
+
 **A conversation has to be opened first.** `start` is sent once before the first question of each conversation, and `{session}` is then the id from its reply. It doesn't count toward `--budget`.
 
 ```yaml

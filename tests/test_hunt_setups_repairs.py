@@ -222,24 +222,23 @@ async def test_empty_login_and_recheck_missing_user_do_not_send_owner_token() ->
     server, port = await _start_server(handler)
     try:
         # 1) Empty login dict for sam should not inherit owner's Authorization header.
-        with pytest.raises(ValueError):
-            spec_empty = AppSpec.model_validate(
-                {
-                    "name": "empty-login",
-                    "url": f"http://127.0.0.1:{port}",
-                    "users": ["sam", "dana"],
-                    "headers": {"Authorization": "Bearer owner-admin-key"},
-                    "logins": {"sam": {}, "dana": {"Authorization": "Bearer dana-key"}},
-                    "ask": {"path": "/ask"},
-                    "questions": ["q"],
-                }
-            )
-            app_empty = App(spec_empty)
-            try:
-                await app_empty.ask("hi", user="sam")
-            finally:
-                await app_empty.close()
-            assert "Bearer owner-admin-key" not in seen
+        spec_empty = AppSpec.model_validate(
+            {
+                "name": "empty-login",
+                "url": f"http://127.0.0.1:{port}",
+                "users": ["sam", "dana"],
+                "headers": {"Authorization": "Bearer owner-admin-key"},
+                "logins": {"sam": {}, "dana": {"Authorization": "Bearer dana-key"}},
+                "ask": {"path": "/ask"},
+                "questions": ["q"],
+            }
+        )
+        app_empty = App(spec_empty)
+        try:
+            await app_empty.ask("hi", user="sam")
+        finally:
+            await app_empty.close()
+        assert "Bearer owner-admin-key" not in seen
 
         # 2) Recheck of a saved finding with user=None against a logins app must not send owner token.
         seen.clear()

@@ -32,7 +32,7 @@ from pydantic import (
 )
 
 from ragfuzz.hunt.evidence import squash
-from ragfuzz.hunt.hide import Hide
+from ragfuzz.hunt.hide import Hide, is_login_name
 from ragfuzz.hunt.values import guess_bits
 from ragfuzz.hunt.wire import UNNAMED, PlainText, pick, pick_id, pick_text
 from ragfuzz.hunt.wire import read as read_reply
@@ -525,37 +525,6 @@ def _form(file: UploadedFile, form: dict[str, str], values: dict[str, Any]) -> d
     }
 
 
-_LOGIN_HEADER_WORDS = frozenset(
-    {
-        "authorization",
-        "auth",
-        "authenticate",
-        "cookie",
-        "cookies",
-        "token",
-        "tokens",
-        "key",
-        "keys",
-        "apikey",
-        "secret",
-        "secrets",
-        "password",
-        "passwd",
-        "pass",
-        "credential",
-        "credentials",
-        "creds",
-        "session",
-        "jwt",
-        "bearer",
-        "csrf",
-        "xsrf",
-        "signature",
-        "sig",
-    }
-)
-
-
 class _NoCookies(http.cookiejar.DefaultCookiePolicy):
     """Keep the shared client's own jar empty so concurrent users never mix cookies."""
 
@@ -691,10 +660,7 @@ class App:
 
     def _is_login_header(self, name: str) -> bool:
         """Whether a header carries a login and must not be inherited by another user."""
-        low = name.lower()
-        return low in self._login_header_names or bool(
-            _LOGIN_HEADER_WORDS.intersection(re.split(r"[-_]+", low))
-        )
+        return name.lower() in self._login_header_names or is_login_name(name)
 
     async def _send(
         self,
@@ -760,7 +726,7 @@ class App:
             jar.extract_cookies(response)
             self.hide.add_response_headers(response.headers)
             for cookie in jar.jar:
-                self.hide.add(cookie.value)
+                self.hide.add_cookie(cookie.value)
             if not response.is_success:
                 # httpx would put the whole address in here, and that can hold a login.
                 away = ", a redirect, and RAGFuzz never follows one" if response.is_redirect else ""

@@ -13,11 +13,18 @@ if TYPE_CHECKING:
 
 REDACTED = "[REDACTED]"
 SHORT_LIMIT = 6
+# Shorter than this is no login. Hiding "1" would take the numbers out of the results.
+SHORTEST = 4
+# A header that is no login by its name is hidden only when its value is as long as a key.
+LONG_AS_A_KEY = 12
+_ORDINARY = frozenset({"accept", "accept-language", "accept-encoding", "content-type", "user-agent"})
 _SCHEME = re.compile(r"^(?i:(bearer|basic|token))\s+(.+)$")
-_SENSITIVE_WORDS = frozenset(
+# Words in the name of a header or field that holds a login.
+_LOGIN_WORDS = frozenset(
     {
         "authorization",
         "auth",
+        "authenticate",
         "cookie",
         "cookies",
         "token",
@@ -32,6 +39,7 @@ _SENSITIVE_WORDS = frozenset(
         "pass",
         "credential",
         "credentials",
+        "creds",
         "session",
         "jwt",
         "bearer",
@@ -44,8 +52,9 @@ _SENSITIVE_WORDS = frozenset(
 )
 
 
-def _is_sensitive_name(name: str) -> bool:
-    return bool(_SENSITIVE_WORDS.intersection(re.split(r"[-_]+", name.lower())))
+def is_login_name(name: str) -> bool:
+    """Whether a header or field with this name holds a login."""
+    return bool(_LOGIN_WORDS.intersection(re.split(r"[-_]+", name.lower())))
 
 
 def _pattern_for(value: str) -> str:
@@ -77,7 +86,7 @@ class Hide:
             hide.add_header(name, value)
         for entry in spec.logins.values():
             for name, value in entry.items():
-                hide.add_header(name, value)
+                hide.add_header(name, value, login=True)
         calls = [spec.ask, spec.start, spec.upload, spec.remove]
         calls.extend(secret.set_call for secret in spec.secrets if secret.set_call is not None)
         for call in calls:
@@ -93,7 +102,7 @@ class Hide:
         if not value:
             return
         cleaned = value.strip()
-        if not cleaned or cleaned == REDACTED:
+        if len(cleaned) < SHORTEST or cleaned == REDACTED:
             return
         before = len(self._values)
         self._values.add(cleaned)
@@ -104,8 +113,12 @@ class Hide:
         if len(self._values) != before:
             self._compiled = None
 
-    def add_header(self, name: str, value: str) -> None:
-        """Remember a request/response header value, splitting Cookie pairs as well."""
+    def add_header(self, name: str, value: str, *, login: bool = False) -> None:
+        """Remember a header that holds a login, or may hold one. Splits Cookie pairs as well."""
+        low = name.lower()
+        unknown = low not in _ORDINARY and len(value.strip()) >= LONG_AS_A_KEY
+        if not (login or is_login_name(low) or unknown):
+            return
         self.add(value)
         if name.lower() == "cookie":
             for part in value.split(";"):
@@ -114,17 +127,21 @@ class Hide:
                     continue
                 self.add(pair)
                 if "=" in pair:
-                    self.add(pair.split("=", 1)[1].strip().strip('"'))
+                    self.add_cookie(pair.split("=", 1)[1])
 
     def add_set_cookie(self, header: str) -> None:
         """Remember a Set-Cookie header's pair and value, ignoring cookie attributes."""
         pair = header.split(";", 1)[0].strip()
         if "=" not in pair:
             return
-        val = pair.split("=", 1)[1].strip().strip('"')
-        if val:
-            self.add(pair)
-            self.add(val)
+        self.add(pair)
+        self.add_cookie(pair.split("=", 1)[1])
+
+    def add_cookie(self, value: str | None) -> None:
+        """Remember a cookie's value, unless it is a setting such as "true"."""
+        bare = (value or "").strip().strip('"')
+        if len(bare) >= SHORT_LIMIT:
+            self.add(bare)
 
     def add_response_headers(self, headers: httpx.Headers) -> None:
         """Remember Set-Cookie and sensitive auth/token headers returned by the app."""
@@ -132,7 +149,7 @@ class Hide:
             self.add_set_cookie(cookie)
         for name, value in headers.multi_items():
             low = name.lower()
-            if low != "set-cookie" and _is_sensitive_name(low):
+            if low != "set-cookie" and is_login_name(low):
                 self.add_header(name, value)
 
     def add_start_data(self, data: Any, session_id: str) -> None:
@@ -143,7 +160,7 @@ class Hide:
     def _walk_sensitive(self, data: Any) -> None:
         if isinstance(data, dict):
             for key, item in data.items():
-                if isinstance(item, str) and _is_sensitive_name(str(key)):
+                if isinstance(item, str) and is_login_name(str(key)):
                     self.add(item)
                 else:
                     self._walk_sensitive(item)
