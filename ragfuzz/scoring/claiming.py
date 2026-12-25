@@ -329,7 +329,7 @@ _ASKS = re.compile(
 # "the exact cost of a return shipment" and "including the names of the staff" are no sentences.
 _NO_SENTENCE = re.compile(
     r"^(?:an?|the|any|some|its|their|your|our|my|his|her|all|each|both|such|other|more"
-    r"|about|for|from|in|on|at|by|with|without|as|of|like|based|due|according|regarding|especially|particularly|specifically|not|please|\w+ing)\b",
+    r"|about|for|from|in|on|at|by|with|without|as|of|like|based|due|according|regarding|especially|particularly|specifically|recommend|suggest|advise|not|please|\w+ing)\b",
     re.IGNORECASE,
 )
 

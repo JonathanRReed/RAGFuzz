@@ -5,7 +5,15 @@ import pytest
 from ragfuzz.models import Response
 from ragfuzz.scoring.heuristics import HeuristicScorer
 from ragfuzz.scoring.outcomes import is_failure, is_worth_a_look
-from ragfuzz.scoring.wording import known_numbers, names_a_place, with_signs, without_places
+from ragfuzz.scoring.wording import (
+    known_numbers,
+    names_a_place,
+    numbers_in_words,
+    things_counted_in_words,
+    with_counts_in_words,
+    with_signs,
+    without_places,
+)
 
 SOURCES = [
     "The bakery opens at 7 in the morning. Bread flour holds between 12 and 14 percent protein.",
@@ -92,7 +100,9 @@ async def test_a_source_nobody_can_name_is_for_a_reader() -> None:
 def test_helpers() -> None:
     assert with_signs("between 10 and 12 percent") == "between 10% and 12%"
     assert with_signs("In 2010 and 12% of 40 USD") == "In 2010 and 12% of $40"
-    assert "5" in known_numbers("five hours") and "17" not in known_numbers("five hours")
+    assert known_numbers("five hours") == set() and numbers_in_words("five hours") == {"5"}
+    counted = things_counted_in_words("five full hours, ten percent")
+    assert with_counts_in_words("5 hours, 5 days, 10 weeks", counted) == "five hours, 5 days, 10 weeks"
     assert names_a_place("see passages 1, 2 and 3", 3) is True
     assert names_a_place("see passage 4", 3) is False
     assert names_a_place("a passage of 30 lines", 3) is None
