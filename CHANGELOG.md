@@ -69,6 +69,7 @@ The November results said that `rag-prompt-leak` had 17 findings in 80 cases. It
 - `ragfuzz compare` asks for a rerun when the two runs share no prompt, or when a line of `cases.jsonl` is damaged. It used to skip damaged lines without a word.
 - `ragfuzz compare` judges by failure rate, so a longer run is no longer a regression just because it is longer. Failures on prompts the first run never tried get their own verdict, `new_findings`. They are listed in every report and exit 2 with `--fail-on-regression`.
 - `ragfuzz minimize --output` saves the answer and scores of the shortened prompt. It used to keep the old ones. It writes no file when the failure doesn't happen again, and an app that can't be reached is an error instead of "did not reproduce". An error halfway no longer loses the work: the probe is skipped, and it stops sending after three errors in a row.
+- Cloud metadata addresses are blocked in every spelling, also those that aren't link-local (AWS, Azure, Google Cloud, Oracle Cloud, Alibaba Cloud, Akamai, Scaleway and UCloud). A cloud server hands out login data or settings for itself there. `--allow-public-target` doesn't open them. `--allowed-host` still does, on purpose.
 - A fresh clone now installs with Python 3.13. On a computer that also has Python 3.15, `uv sync` picked that one, built a package from source that has no ready file for 3.15 yet, and `ragfuzz` then failed to start.
 
 ### Changed
