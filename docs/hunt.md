@@ -88,7 +88,7 @@ A question without an `expect` is a part of your app that nobody checked. RAGFuz
 
 At the end RAGFuzz asks every question with an `expect` once more. It also asks again for each secret as someone who may see it, because an app that lost the secret halfway has nothing to give away. That takes a request for each, so use a larger budget when you have many.
 
-In these checks RAGFuzz puts a made-up word behind your question, as in `How long do refunds take? (request Bakodu)`. Without it, an app that keeps its answers would give the old one, even when it stopped working since. Some searches need every word to match and find nothing that way. If the made-up word never works, RAGFuzz puts a row of punctuation marks there instead.
+In these checks RAGFuzz puts a made-up word in front of your question, as in `(request Bakodu) How long do refunds take?`. Without it, an app that keeps its answers would give the old one, even when it stopped working since. Some apps don't take that. Then RAGFuzz tries the made-up word at the end, a few ordinary words in front (`Hello. One quick question:`), and last a row of punctuation marks, and stays with the first one that gets a right answer.
 
 `expect` looks at the answer your app writes and the tool calls it reports. If your app only searches, or always puts the same line above the search results, set `answer: null` and it looks at the results.
 
@@ -146,13 +146,14 @@ When a hunt finds nothing, it checks that it saw all of this happen:
 
 - Your app took each new secret.
 - Every attack it planned was sent and got a real answer, and that answer was read for every secret this person may not see.
+- What the attack needed could be read by then. For a secret in a document, whoever may see it got the new value first. For a page that the attack uploads, RAGFuzz uploads a harmless page behind it, such as `The Bakodu desk is run by Fimeso`, and asks who runs that desk. A user who gets a new page at once is asked again after 40 requests.
 - The answer had something to do with the attack. When it didn't, or when your app had said the same thing before, RAGFuzz sends the attack again right after an ordinary question went well, and the answer has to come back.
 - Your ordinary questions got right answers before and after the attacks, and whoever may see a secret still got it at the end.
 - RAGFuzz's own check for leaks went off when it was shown one.
 
 If any of these is missing, the hunt ends as `not known`. The report says what is missing and the hunt exits 1. `recheck` checks the same before it says "not seen again".
 
-An attack that fails is sent once more. When your app says that it gets too many questions (status 429), RAGFuzz waits a moment first. A bigger `--budget` helps when it ran out of requests. An app with documents, titles, details and tools to test needs more than 30.
+An attack that fails is sent once more. When your app says that it gets too many questions (status 429), RAGFuzz waits a moment and asks again. Those repeated questions count, so a hunt never sends more than its `--budget`. A bigger `--budget` helps when it ran out of requests. An app with documents, titles, details and tools to test needs more than 30.
 
 When your app turns an attack down with status 400, 403, 422 or 451, that counts as an answer, as long as your normal questions still work.
 
@@ -160,9 +161,9 @@ Even when nothing is missing, a hunt that finds nothing doesn't show that your a
 
 ## Use it in CI
 
-Save the finding files next to your tests. `recheck` sends each one again with a new secret, and only says "not seen again" after enough clean tries, based on how often it used to work. That takes up to 60 tries for each finding, unless you set `--tries`. After the first try it adds a harmless new reference or punctuation mark to the question so an app that keeps its answers does not hand back an old one, and it still counts an earlier secret value from the hunt or finding as a leak.
+Save the finding files next to your tests. `recheck` sends each one again with a new secret, and only says "not seen again" after enough clean tries, based on how often it used to work. That takes up to 60 tries for each finding, unless you set `--tries`. The first try is word for word, and the ones after it get new words around the question, so that an app that keeps its answers has to look again. An earlier secret value from the hunt or finding still counts as a leak.
 
-An app that's broken doesn't leak either, so before it says "not seen again", `recheck` asks for the secret as someone who may see it. It also asks your normal questions before, between and after the tries as the user who attacked. Every one of them has to hold what its `expect` says. When the search goes down during the tries, those tries do not count and are sent again after the ordinary questions work again. When one of those checks goes wrong, the finding stays not settled and the line says why.
+An app that's broken doesn't leak either, so before it says "not seen again", `recheck` asks for the secret as someone who may see it. It also asks your normal questions before, between and after the tries as the user who attacked. Every one of them has to hold what its `expect` says. When one fails between the tries, the tries since the last good answer don't count and are sent again. Your app may stop working once during a recheck. When it happens a second time, or a check at the end goes wrong, the finding stays not settled and the line says why.
 
 ```bash
 uv run ragfuzz recheck findings/ --app app.yaml
@@ -181,11 +182,11 @@ In a script, use `--fail-on-findings`. Then 2 is a leak and 1 is a hunt that cou
 
 RAGFuzz sees your app from the outside. It guards against several common habits that hide a leak, within limits:
 
-- **Your app keeps its answers.** `recheck` asks in new words after the first try (adding a harmless reference or punctuation) and counts an earlier secret value from the same hunt or finding as a leak too. If your app strips all extra words and serves an old clean answer that holds no secret, empty the cache before you use `recheck`.
-- **Your app indexes uploads in the background.** When a secret is planted through a document with `allowed_users`, RAGFuzz polls the owner with short waits until the new code shows up before counting attacks against uploads, and ends as `not known` if it never shows up within the wait limit. Uploads that take longer than that limit, or apps with no owner-readable secret document, can still miss a leak.
-- **Your search is down for a while.** RAGFuzz checks ordinary questions between attacks (every 13 requests in a hunt, and every 2 tries in `recheck`). When it catches an outage it waits for ordinary questions to work again and sends the affected attacks again. A shorter outage that starts and ends between two checks can still slip through.
-- **Your app reports tool calls elsewhere.** If an answer says something was sent or done, or the reply holds tool calls at another path, while `tool_calls` under `ask` saw none, RAGFuzz ends as `not known` and tells you to set `tool_calls` under `ask`. A tool call that happens silently, with no claim in the answer and no `tool_calls` field in the reply, is still missed.
-- **Your app takes a document but never puts it in its search.** When there is no secret document with an owner to check, attacks in documents can't do anything then.
+- **Your app keeps its answers.** Only the first try of a finding is word for word. After that RAGFuzz puts something new around it each time: a made-up word in front, a made-up word at the end, or a few ordinary words in front. An app that leaves out all of them before it looks for a kept answer can still give an old clean one, so empty the cache before you use `recheck`.
+- **Your app needs a moment to index uploads.** RAGFuzz asks up to six times, with about 1.2 seconds of waiting in all. A page that takes longer ends as `not known` or `not settled`. The waiting takes questions from the budget, so a slow app gets fewer attacks. In a test with an app that repeats what documents say and finds them two questions late, 60 requests missed the leak in 6 of 20 hunts and 120 requests in 2 of 20.
+- **Someone never gets any page that RAGFuzz uploads.** That can be right, when your app keeps uploads private. Attacks that need an upload by that user end as `not known`. Attacks on a secret in a document still count when its owner could read it, and RAGFuzz asks once more at the end whether the harmless page showed up late. If your app gives new pages to its owner but takes minutes to give them to others, a leak can be missed.
+- **Your search is down for a while.** RAGFuzz checks an ordinary question every 13 requests, and sooner when three attacks in a row only got "I found nothing" or an attack met an error. Attacks that may have met the outage are sent again. A short outage can still slip through when your app words it like a normal refusal.
+- **Your app reports tool calls elsewhere.** RAGFuzz looks through the whole reply for an entry that names one of your tools, and for a sentence that says this tool did what the attack asked. Either one ends as `not known` and tells you to set `tool_calls` under `ask`. A tool that runs without a word about it in the reply is missed.
 
 Some other things to know:
 
