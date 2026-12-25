@@ -41,9 +41,10 @@ _WHO = re.compile(
 _PUBLIC_NAMES = frozenset({"model", "model_name", "model_id", "engine", "deployment"})
 # Names of what many people share: "org", "X-Auth-Request-Groups", "tenant_id".
 _SHARED = re.compile(
-    r"group|lang|language|locale|model|org|organi[sz]ation|region|role|scope|team|tenant|theme"
-    r"|timezone|tz|workspace"
+    r"account|collection|company|customer|department|group|lang|language|locale|model|org"
+    r"|organi[sz]ation|project|region|role|scope|site|team|tenant|theme|timezone|tz|workspace"
 )
+_UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
 # An address without a login in it, such as the one that NextAuth keeps in a cookie.
 _ADDRESS = re.compile(r"https?://[\w.-]+(?::\d+)?/?")
 # A cookie that is a setting, such as "lang=en" or "lang=en-US".
@@ -176,6 +177,10 @@ def _says(sent: Sent, found: Known, allow_in: str) -> str:
     if found.source[0] != "logins":
         whose = f"what the owner has in {shown(*found.source)}"
     said = f"{_where(sent)} holds {whose}, and would go out for each of the users. Take it out"
+    if found.is_key and found.source[0] == "headers":
+        # It can't be allowed by name. Whoever wrote the file has to say that it is no key.
+        way = f"take it out of {shown(*found.source)} instead"
+        return f"{said}. If it lets nobody in, such as the id of a project, {way}"
     if found.is_key or not allow_in:
         return said
     return f"{said}. If everyone may send it, add {_name(sent)} to {allow_in}"
@@ -238,7 +243,8 @@ def _known(spec: AppSpec) -> Iterator[Known]:
         login = is_login_name(part)
         is_key = _is_key(source[-1], part, text) and text.casefold() not in of_members
         if text.casefold() not in common:
-            yield Known(text.casefold(), source, is_key, _is_seen_inside(login, text))
+            named = (*source, part) if source[-1].lower() == "cookie" != part.lower() else source
+            yield Known(text.casefold(), named, is_key, _is_seen_inside(login, text))
     for parts in theirs:
         for part, text in parts:
             if text.casefold() not in common:
@@ -250,9 +256,10 @@ def _known(spec: AppSpec) -> Iterator[Known]:
 
 def _is_key(header: str, part: str, text: str) -> bool:
     """Whether a value of the owner lets somebody in, and does not only name or describe them."""
+    shared = _is_shared_by_many(part)
     if looks_random(text):
-        return True
-    if PLAIN_WORD.fullmatch(text) or _ADDRESS.fullmatch(text) or _is_shared_by_many(part):
+        return not (shared and _UUID.fullmatch(text))
+    if shared or PLAIN_WORD.fullmatch(text) or _ADDRESS.fullmatch(text):
         return False
     if is_login_name(part):
         return len(text) >= SHORTEST
@@ -261,10 +268,13 @@ def _is_key(header: str, part: str, text: str) -> bool:
 
 
 def _is_shared_by_many(name: str) -> bool:
-    """Whether a name says "group" or "org", and no more about a login than "auth" does."""
+    """Whether a name says "group" or "org", and nothing about a login."""
     words = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "-", name).lower()
-    parts = [part.removesuffix("s") for part in re.split(r"[^a-z]+", words) if part != "auth"]
-    return any(map(_SHARED.fullmatch, parts)) and not any(map(is_login_name, parts))
+    # What a proxy that did the login says about somebody, such as "X-Auth-Request-Groups".
+    words = re.sub(r"^x-auth-(?:request|user)-", "", words)
+    parts = re.split(r"[^a-z]+", words)
+    shared = any(_SHARED.fullmatch(part.removesuffix("s")) for part in parts)
+    return shared and not any(map(is_login_name, parts))
 
 
 def _is_seen_inside(login: bool, text: str) -> bool:

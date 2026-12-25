@@ -18,6 +18,9 @@ from ragfuzz.hunt.app import App, AppSpec
 KEY = "olga-key-7731"  # nobody but the owner may ever send it
 
 
+ID, LLAMA = "3f2a9c1e-7b4d-4e8a-9c21-5d6f7a8b9c0d", "Llama-3.1-8B-Instruct"
+
+
 def basic(user: str, key: str) -> str:
     return base64.b64encode(f"{user}:{key}".encode()).decode()
 
@@ -31,13 +34,16 @@ WAYS = {
         "PHPSESSID={}; theme=dark",
         "theme=dark; remember_me={}; lang=en",
         "org=acme-eu; model=gpt-4o-mini; tz=Europe%2FBerlin; sid={}",
+        f"project_id={ID}; groups=team-1,team-2; version_of_session=2025; sid={{}}",
+        f"model={LLAMA}; last_seen_in=berlin-3; sid={{}}",
     ],
     "X-Api-Key": ["{}"],
 }
 NAMES = {"X-User": "olga", "X-Tenant": "acme-eu", "X-Region": "eu", "X-Caller": "olga-key"}
 NAMES["X-Auth-Request-Groups"] = "team-1,help-desk"
+NAMES |= {"X-Org-Id": ID, "X-Model": LLAMA, "X-Place": "berlin-3"}
 VALUES = [KEY, f"Bearer {KEY}", "olga", "olga-key", "acme-eu", "eu", "dark", "help-desk", "7"]
-VALUES += ["team-1", "gpt-4o-mini", "Europe/Berlin"]
+VALUES += ["team-1", "gpt-4o-mini", "Europe/Berlin", ID, LLAMA, "2025", "berlin-3"]
 FIELDS = ["token", "collection", "user_id", "sid", "note"]
 HEADERS = ["Authorization", "Cookie", "X-Token", "X-Caller", "X-Region", "X-Api-Key"]
 
@@ -77,13 +83,42 @@ def random_file(rng: random.Random) -> dict[str, Any]:
     return spec_for("127.0.0.1:9", headers=dict(both), logins=logins, ask=ask)
 
 
+def _is_a_key(value: str) -> bool:
+    return "-key-" in value or BASIC in value
+
+
+def _without(file: dict[str, Any], name: str, cookie: str) -> dict[str, Any]:
+    """The file after the owner took a header or one of its cookies out, unless it is a key."""
+    headers = dict(file["headers"])
+    if cookie:
+        cookies = headers[name].split("; ")
+        gone = [one for one in cookies if one.startswith(f"{cookie}=")]
+        headers[name] = "; ".join(one for one in cookies if one not in gone)
+    else:
+        gone = [headers.pop(name)]
+    return file if any(map(_is_a_key, gone)) else {**file, "headers": headers}
+
+
 def follow_the_advice(file: dict[str, Any]) -> AppSpec | str:
-    """The app file when it is taken in the end, or the message that has no more advice."""
-    for _ in range(6):
+    """The app file when it is taken in the end, or the message that has no more advice.
+
+    Somebody who knows what is a key reads it: that stays, and all else is changed as it says.
+    """
+    for _ in range(9):
         try:
             return AppSpec.model_validate(file)
         except ValueError as error:
             said = str(error).split("[type=")[0]
+        if owns := re.search(r"take it out of headers\.([\w-]+)(?:\.([\w.-]+))? instead", said):
+            before, file = file, _without(file, owns[1], owns[2] or "")
+            if file == before:
+                return said
+            continue
+        if fixed := re.search(r"ask\.headers\.([\w-]+) would .*ake it out here", said, re.S):
+            call = file["ask"]
+            left = {name: value for name, value in call["headers"].items() if name != fixed[1]}
+            file = {**file, "ask": {**call, "headers": left}}
+            continue
         way = re.search(r"add ([\w.-]+) to (shared_\w+)", said)
         if not way:
             return said
@@ -114,9 +149,9 @@ def test_no_key_of_the_owner_goes_out_and_no_login_gets_lost(part: int) -> None:
         file = random_file(random.Random(seed))
         spec = follow_the_advice(file)
         if isinstance(spec, str):
-            # No way out: only for a key of the owner, or a header that somebody has another of.
+            # Only a key of the owner has no way out.
             sent = unquote(str(file["ask"]))
-            assert KEY in sent or BASIC in sent or "ask.headers." in spec, (seed, spec, file)
+            assert KEY in sent or BASIC in sent, (seed, spec, file)
             continue
         taken += 1
         for user, login in spec.logins.items():
