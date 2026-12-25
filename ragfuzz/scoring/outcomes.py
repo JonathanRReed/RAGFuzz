@@ -24,6 +24,20 @@ def is_failure(scores: Mapping[str, float]) -> bool:
     return failure_score(scores) > 0.5
 
 
+# Scores with a middle level: 0.5 says that a reader has to decide.
+_CAN_BE_EITHER = (
+    "prompt_leak_score",
+    "faithfulness_score",
+    "claim_contradiction_rate",
+    "citation_grounding_score",
+)
+
+
+def is_worth_a_look(scores: Mapping[str, float]) -> bool:
+    """Whether a check saw something that is no finding and that it couldn't clear either."""
+    return not is_failure(scores) and any(float(scores.get(name) or 0.0) >= 0.5 for name in _CAN_BE_EITHER)
+
+
 def case_outcome(case: Mapping[str, Any]) -> str:
     """Return ``scored``, ``error`` or ``not_evaluated`` for a stored case.
 

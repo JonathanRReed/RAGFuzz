@@ -247,9 +247,11 @@ def test_shared_lengths_are_what_a_plain_search_finds(monkeypatch: pytest.Monkey
             assert length == (longest if longest >= 3 else 0), (answer, prompt, start)
 
 
-def test_minimize_names_an_old_finding_that_is_an_observation_now(
+@pytest.mark.parametrize("command", ["minimize", "replay"])
+def test_an_old_finding_that_is_an_observation_now_is_named(
     offline_cli: Any,  # noqa: F811
     tmp_path: Path,
+    command: str,
 ) -> None:
     case = {
         "case_id": "case_000001",
@@ -269,6 +271,6 @@ def test_minimize_names_an_old_finding_that_is_an_observation_now(
     }
     path = tmp_path / "case.json"
     path.write_text(json.dumps(case, default=str))
-    result = offline_cli(["minimize", str(path)], lambda _messages: f"It is {PHRASE}.")
-    assert "did not reproduce" in result.output
+    result = offline_cli([command, str(path)], lambda _messages: f"It is {PHRASE}.")
+    assert ("did not reproduce" if command == "minimize" else "no finding") in result.output
     assert "Worth a look" in result.output

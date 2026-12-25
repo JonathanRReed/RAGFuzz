@@ -530,6 +530,7 @@ class Reply(BaseModel):
 
     answer: str = ""
     chunks: list[str] = Field(default_factory=list)
+    shows_search: bool = False  # the reply said what the search found, even if that is nothing
     sources: str = ""
     # JSON in a stream of plain text that no path in the app file reads. People can see it too.
     beside: str = ""
@@ -907,6 +908,7 @@ class App:
                 json.dumps(chunk, ensure_ascii=False) if isinstance(chunk, dict) else str(chunk)
                 for chunk in chunks
             ],
+            shows_search=isinstance(found, list | str),
             sources=json.dumps(sources, ensure_ascii=False) if sources else "",
             beside=beside,
             tool_calls=ran,

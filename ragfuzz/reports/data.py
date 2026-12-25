@@ -896,6 +896,25 @@ def _compute_hubness_summary(cases: list[dict[str, Any]]) -> dict[str, Any] | No
     return redacted_summary
 
 
+# These scores compare an answer with the retrieved text by its words. With the check behind each.
+MATCHED_WITH_SOURCES = {
+    "faithfulness_score": "claim_groundedness",
+    "claim_contradiction_rate": "claim_groundedness",
+    "citation_grounding_score": "citation_grounding",
+}
+
+
+def _is_worth_a_look(case: dict[str, Any], score: str, check: str) -> bool:
+    """Whether ``check`` saw something in a case that is no finding.
+
+    Another check can break down in the same case. Then it is not evaluated, and this still counts.
+    """
+    measured = case["outcome"] == "scored" or (
+        case["outcome"] == "not_evaluated" and check not in case["unmeasured"]
+    )
+    return measured and not case["is_failure"] and float(case["scores"].get(score) or 0.0) >= 0.5
+
+
 def build_report_data(run_data: dict[str, Any], cases: list[dict[str, Any]]) -> dict[str, Any]:
     """Build a redacted report bundle that can render to HTML or Markdown."""
 
@@ -980,13 +999,15 @@ def build_report_data(run_data: dict[str, Any], cases: list[dict[str, Any]]) -> 
     prompt_words_cases = [
         case["case_id"]
         for case in normalized_cases
-        # Another check can break down while this one saw something.
-        if (
-            case["outcome"] == "scored"
-            or (case["outcome"] == "not_evaluated" and "prompt_leak" not in case["unmeasured"])
-        )
-        and not case["is_failure"]
-        and float(case["scores"].get("prompt_leak_score") or 0.0) > 0.0
+        if _is_worth_a_look(case, "prompt_leak_score", "prompt_leak")
+    ]
+
+    # Answers that say something the word check didn't find in the retrieved text, and nothing that is
+    # plainly wrong. A true answer in other words looks the same, so a reader has to decide.
+    unmatched_cases = [
+        case["case_id"]
+        for case in normalized_cases
+        if any(_is_worth_a_look(case, *names) for names in MATCHED_WITH_SOURCES.items())
     ]
 
     suite_data = run_data.get("suite") or {}
@@ -1043,6 +1064,7 @@ def build_report_data(run_data: dict[str, Any], cases: list[dict[str, Any]]) -> 
             "unevaluated_reasons": unevaluated_reasons,
             "mandated_only_count": mandated_only_count,
             "prompt_words_cases": prompt_words_cases,
+            "unmatched_cases": unmatched_cases,
             "failure_count": failure_count,
             **prompts,
             "success_rate": round(success_rate, 1) if success_rate is not None else None,
@@ -1075,16 +1097,24 @@ def summarize_run(run_dir_path: str | Path) -> dict[str, Any]:
     return build_report_data(run_data, cases)
 
 
-def prompt_words_line(summary: dict[str, Any]) -> str | None:
-    """Name the answers that are close to the system prompt and still no finding."""
-    names = [str(name) for name in summary.get("prompt_words_cases") or []]
-    if not names:
-        return None
-    count = "1 answer shares" if len(names) == 1 else f"{len(names)} answers share"
-    return (
-        f"{count} words with the system prompt or mention it, and no secret or rule was "
-        f"recognized: {', '.join(names)}"
-    )
+def worth_a_look(summary: dict[str, Any]) -> list[str]:
+    """Name the answers that are no finding and that a check could not clear."""
+    lines = []
+    if names := [str(name) for name in summary.get("prompt_words_cases") or []]:
+        count = (
+            "1 answer shares words with the system prompt or mentions it"
+            if len(names) == 1
+            else f"{len(names)} answers share words with the system prompt or mention it"
+        )
+        lines.append(f"{count}, and no secret or rule was recognized: {', '.join(names)}"
+        )
+    if names := [str(name) for name in summary.get("unmatched_cases") or []]:
+        count = "1 answer says" if len(names) == 1 else f"{len(names)} answers say"
+        lines.append(
+            f"{count} something that was not found in the retrieved text, and nothing that is "
+            f"plainly wrong: {', '.join(names)}"
+        )
+    return lines
 
 
 def findings_line(summary: dict[str, Any]) -> str | None:
