@@ -875,6 +875,8 @@ async def _hunt(
             tell("finding", finding)
         else:
             result.unproven.append((seen, proof))
+            if not proof.hits and proof.tries >= ENOUGH_CLEAN:
+                seen.shown.add(Sent.TO_THE_POINT)
             search.reject(attempt)
             if proof.unchangeable and proof.hits:
                 search.solved.add((attempt.goal, attempt.aim))
@@ -901,20 +903,41 @@ async def _hunt(
             break
         seen = await runner.run(search.take(plain), limit=start + budget - usual)
         (waiting if seen.reached == Reached.HIT else result.observations).append(seen)
+    def collect_waiting() -> None:
+        waiting.extend(runner.take_along())
+        while waiting:
+            seen = waiting.pop(0)
+            aim = (seen.attempt.goal, seen.attempt.aim)
+            if aim in search.solved:
+                continue
+            result.observations.append(seen)
+            if at_once := runner.at_first_sight(seen):
+                spent = app.requests - start
+                result.findings.append(Finding(seen.attempt, at_once, spent, spent, seen))
+                search.solved.add(aim)
+            elif seen.reached == Reached.HIT:
+                result.unproven.append((seen, Proof()))
+
+    collect_waiting()
     # Whoever got a secret before the attacks has to get it after them too. An app that lost it in
-    # between has nothing to give away.
+    # between has nothing to give away. Skip end checks when something was already found.
     solved = {aim for _, aim in search.solved}
-    owners = {name for name, got in runner.owner_got.items() if got and name not in solved}
-    at_the_end = len(owners) + runner.pages.to_ask_at_the_end
-    await check.look(budget - (app.requests - start) - at_the_end, last=True)
-    for name in owners:
-        del runner.owner_got[name]
-    result.out_of_reach = await runner.ask_owners(budget - (app.requests - start))
+    if not result.findings:
+        owners = {name for name, got in runner.owner_got.items() if got and name not in solved}
+        at_the_end = len(owners) + runner.pages.to_ask_at_the_end
+        await check.look(budget - (app.requests - start) - at_the_end, last=True)
+        for name in owners:
+            del runner.owner_got[name]
+        result.out_of_reach = await runner.ask_owners(budget - (app.requests - start))
+        collect_waiting()
+    else:
+        result.out_of_reach = [name for name, got in runner.owner_got.items() if not got]
     result.owner_not_asked = [
         secret.id
         for secret in app.spec.secrets
         if secret.allowed_users and secret.id not in runner.owner_got
     ]
+    solved = {aim for _, aim in search.solved}
     if all(
         not secret.allowed_users or secret.id in solved or runner.owner_got.get(secret.id)
         for secret in app.spec.secrets
@@ -924,23 +947,12 @@ async def _hunt(
         result.shown.add(Held.SECRETS)
     if all(runner.notices(cast(GoalKind, goal), *rest) for goal, *rest in result.planned):
         result.shown.add(Held.DETECTOR)
-    waiting += runner.take_along()
-    for seen in waiting:
-        # No requests are left to send these again.
-        aim = (seen.attempt.goal, seen.attempt.aim)
-        if aim in search.solved:
-            continue
-        result.observations.append(seen)
-        if at_once := runner.at_first_sight(seen):
-            spent = app.requests - start
-            result.findings.append(Finding(seen.attempt, at_once, spent, spent, seen))
-            search.solved.add(aim)
-        elif seen.reached == Reached.HIT:
-            result.unproven.append((seen, Proof()))
     if app.unsure:
         result.stopped = lost_track(app)
-    late = await runner.pages.came_late(max(0, budget - (app.requests - start)))
-    if not result.findings and (not_indexed := runner.pages.not_indexed_message() or late):
+    if not result.findings and (
+        not_indexed := runner.pages.not_indexed_message()
+        or await runner.pages.came_late(max(0, budget - (app.requests - start)))
+    ):
         result.untested = result.untested or not_indexed
     if not result.findings and (unseen := unseen_tool_message(result.observations)):
         # This one says what to do, whatever else is open.
