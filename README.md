@@ -332,7 +332,7 @@ Open `http://127.0.0.1:8765`. The cockpit checks real local providers, lists rea
 | `suites-ls`, `providers-ls`, `models-ls` | List the suites, the providers, and the models a provider has |
 | `hunt`, `recheck` | Plant a made-up secret in your app and look for a way to get it out, then try a finding again after a fix |
 | `run`, `replay`, `minimize` | Run a suite, send a saved case again, and shorten a failing prompt |
-| `report`, `compare`, `bisect`, `watch` | Write reports, compare two runs, and watch a folder for new ones |
+| `report`, `compare`, `watch` | Write reports, compare two runs, and watch a folder for new ones |
 | `baseline-save`, `baseline-check` | Save a baseline and check new results against it |
 | `corpus-stats`, `corpus-hubs`, `viz` | Look inside a run: its corpus, chunks that turn up for too many questions, and how a prompt was changed |
 | `benchmark` | Score the detectors against labelled examples |

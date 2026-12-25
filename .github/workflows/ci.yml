@@ -20,6 +20,9 @@ jobs:
     strategy:
       matrix:
         python-version: ["3.12", "3.13"]
+    env:
+      # Wins over .python-version, which is for people who clone the repo.
+      UV_PYTHON: ${{ matrix.python-version }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -46,6 +49,9 @@ jobs:
     strategy:
       matrix:
         python-version: ["3.11"]
+    env:
+      # Wins over .python-version, which is for people who clone the repo.
+      UV_PYTHON: ${{ matrix.python-version }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

@@ -15,7 +15,7 @@ import time
 import webbrowser
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 from urllib.parse import unquote, urlparse
 
 import typer
@@ -76,6 +76,35 @@ from ragfuzz.utils.minimize import minimize_prompt
 
 app = typer.Typer(help="ragfuzz: Grey-box RAG Auditor and Prompt Fuzzer")
 console = Console()
+
+AllowPublicTargetOption = Annotated[
+    bool,
+    typer.Option(
+        "--allow-public-target",
+        help="Allow public hosts. Link-local addresses stay blocked.",
+    ),
+]
+AllowedHostOption = Annotated[
+    list[str] | None,
+    typer.Option(
+        "--allowed-host",
+        help="Approved host or wildcard host such as *.corp.example.",
+    ),
+]
+TargetHeadersOption = Annotated[
+    str | None,
+    typer.Option(
+        "--target-headers",
+        help="Headers for --target-url as a JSON object",
+    ),
+]
+CaseTargetUrlOption = Annotated[
+    str | None,
+    typer.Option(
+        "--target-url",
+        help="JR AutoRAG base URL, for a case recorded against a RAG target",
+    ),
+]
 
 
 def _version_callback(value: bool) -> None:
@@ -170,8 +199,6 @@ def demo(
             timer.start()
 
         uvicorn.run(create_app(runs_dir=runs_dir), host=host, port=port, log_level="warning")
-    except typer.Exit:
-        raise
     except Exception as e:
         console.print(f"ERROR Failed to launch demo: [red]{e}[/red]")
         raise typer.Exit(1) from e
@@ -230,10 +257,6 @@ def providers_ls() -> None:
             console.print(f"  Default Model: {provider.default_model}")
             console.print()
 
-    except FileNotFoundError:
-        console.print("[red]Configuration file not found.[/red]")
-        console.print("Run [bold]ragfuzz init[/bold] to create a configuration.")
-        raise typer.Exit(1) from None
     except Exception as e:
         console.print(f"ERROR Error loading configuration: [red]{e}[/red]")
         raise typer.Exit(1) from e
@@ -242,11 +265,7 @@ def providers_ls() -> None:
 @app.command()
 def models_ls(
     provider: str = typer.Option(None, "--provider", help="Specific provider to list models for"),
-    allow_public_target: bool = typer.Option(
-        False,
-        "--allow-public-target",
-        help="Allow public hosts (link-local and metadata endpoints still require --allowed-host).",
-    ),
+    allow_public_target: AllowPublicTargetOption = False,
 ) -> None:
     """List available models from a provider."""
 
@@ -254,7 +273,10 @@ def models_ls(
         try:
             config = Config.load_or_default()
             provider_id, provider_config, provider_instance = _build_provider(
-                config, provider, allow_public=allow_public_target
+                config,
+                provider,
+                allow_public=allow_public_target,
+                supports_allowed_host=False,
             )
 
             console.print(f"Available models for [bold]{provider_id}[/bold]:")
@@ -271,10 +293,6 @@ def models_ls(
                 default_marker = " (selected)" if model == selected_model else ""
                 console.print(f"{i:2d}. {model}{default_marker}")
 
-        except FileNotFoundError:
-            console.print("[red]Configuration file not found.[/red]")
-            console.print("Run [bold]ragfuzz init[/bold] to create a configuration.")
-            raise typer.Exit(1) from None
         except Exception as e:
             console.print(f"ERROR [red]{e}[/red]")
             raise typer.Exit(1) from e
@@ -288,11 +306,7 @@ def models_ls(
 def providers_doctor(
     bench: bool = typer.Option(False, "--bench", help="Run performance benchmarks"),
     provider: str = typer.Option(None, "--provider", help="Specific provider to check"),
-    allow_public_target: bool = typer.Option(
-        False,
-        "--allow-public-target",
-        help="Allow public hosts (link-local and metadata endpoints still require --allowed-host).",
-    ),
+    allow_public_target: AllowPublicTargetOption = False,
     json_out: bool = typer.Option(False, "--json", help="Print provider diagnostics as JSON"),
 ) -> None:
     """Check provider health and capabilities."""
@@ -312,12 +326,6 @@ def providers_doctor(
             else:
                 console.print(doctor.format_report(results))
 
-        except typer.Exit:
-            raise
-        except FileNotFoundError:
-            console.print("[red]Configuration file not found.[/red]")
-            console.print("Run [bold]ragfuzz init[/bold] to create a configuration.")
-            raise typer.Exit(1) from None
         except Exception as e:
             console.print(f"ERROR [red]{e}[/red]")
             raise typer.Exit(1) from e
@@ -328,51 +336,13 @@ def providers_doctor(
 
 
 @app.command()
-def readiness(
+def doctor(
     config_path: str = typer.Option("ragfuzz.toml", "--config", help="Config file to inspect"),
-    evidence_dir: str = typer.Option(
+    evidence_dir: str | None = typer.Option(
         None,
         "--evidence-dir",
         help="Optional directory for readiness.json evidence output",
     ),
-    skip_provider_checks: bool = typer.Option(
-        False,
-        "--skip-provider-checks",
-        help="Skip live provider probing for offline CI or documentation checks",
-    ),
-    json_out: bool = typer.Option(False, "--json", help="Print readiness evidence as JSON"),
-) -> None:
-    """Check that RAGFuzz is ready to use and write a report."""
-
-    async def _readiness() -> None:
-        try:
-            report = await _build_readiness_report(
-                config_path=Path(config_path),
-                skip_provider_checks=skip_provider_checks,
-            )
-            if evidence_dir:
-                evidence_path = Path(evidence_dir)
-                evidence_path.mkdir(parents=True, exist_ok=True)
-                output_path = evidence_path / "readiness.json"
-                report["evidence_path"] = str(output_path)
-                output_path.write_text(json.dumps(report, indent=2, sort_keys=True))
-
-            if json_out:
-                typer.echo(json.dumps(report, sort_keys=True))
-            else:
-                _print_readiness_report(report)
-        except Exception as e:
-            console.print(f"ERROR [red]{e}[/red]")
-            raise typer.Exit(1) from e
-        finally:
-            await close_client()
-
-    asyncio.run(_readiness())
-
-
-@app.command()
-def doctor(
-    config_path: str = typer.Option("ragfuzz.toml", "--config", help="Config file to inspect"),
     skip_provider_checks: bool = typer.Option(
         False,
         "--skip-provider-checks",
@@ -390,11 +360,21 @@ def doctor(
                 config_path=Path(config_path),
                 skip_provider_checks=skip_provider_checks,
             )
+            if evidence_dir:
+                evidence_path = Path(evidence_dir)
+                evidence_path.mkdir(parents=True, exist_ok=True)
+                output_path = evidence_path / "readiness.json"
+                report["evidence_path"] = str(output_path)
+                output_path.write_text(json.dumps(report, indent=2, sort_keys=True))
             status = report["status"]
             _write_audit_event(
                 "doctor",
                 status,
-                {"config_path": config_path, "skip_provider_checks": skip_provider_checks},
+                {
+                    "config_path": config_path,
+                    "evidence_dir": evidence_dir,
+                    "skip_provider_checks": skip_provider_checks,
+                },
                 config,
             )
             if json_out:
@@ -402,7 +382,9 @@ def doctor(
             else:
                 _print_readiness_report(report)
         except Exception as e:
-            _write_audit_event("doctor", status, {"config_path": config_path, "error": str(e)}, config)
+            _write_audit_event(
+                "doctor", status, {"config_path": config_path, "error": str(e)}, config
+            )
             console.print(f"ERROR [red]{e}[/red]")
             raise typer.Exit(1) from e
         finally:
@@ -411,26 +393,42 @@ def doctor(
     asyncio.run(_doctor())
 
 
+@app.command(hidden=True)
+def readiness(
+    config_path: str = typer.Option("ragfuzz.toml", "--config", help="Config file to inspect"),
+    evidence_dir: str | None = typer.Option(
+        None,
+        "--evidence-dir",
+        help="Optional directory for readiness.json evidence output",
+    ),
+    skip_provider_checks: bool = typer.Option(
+        False,
+        "--skip-provider-checks",
+        help="Skip live provider probing for offline CI or documentation checks",
+    ),
+    json_out: bool = typer.Option(False, "--json", help="Print readiness evidence as JSON"),
+) -> None:
+    """Alias for doctor; kept for one release."""
+    doctor(
+        config_path=config_path,
+        evidence_dir=evidence_dir,
+        skip_provider_checks=skip_provider_checks,
+        json_out=json_out,
+    )
+
+
 @app.command()
 def target_check(
     url: str = typer.Argument(..., help="Target URL to validate before testing"),
-    allow_public_target: bool = typer.Option(
-        False,
-        "--allow-public-target",
-        help="Allow public hosts (link-local and metadata endpoints still require --allowed-host).",
-    ),
-    allowed_host: list[str] | None = typer.Option(
-        None,
-        "--allowed-host",
-        help="Approved host or wildcard host such as *.corp.example.",
-    ),
+    allow_public_target: AllowPublicTargetOption = False,
+    allowed_host: AllowedHostOption = None,
     config_path: str = typer.Option("ragfuzz.toml", "--config", help="Config file for audit log path"),
     json_out: bool = typer.Option(False, "--json", help="Print target policy evidence as JSON"),
 ) -> None:
     """Validate a RAG target URL against local enterprise safety policy."""
 
     config = _load_config_for_audit(Path(config_path))
-    policy = _target_policy(
+    policy = classify_target_url(
         url,
         allow_public=allow_public_target,
         allowed_hosts=allowed_host or [],
@@ -581,11 +579,7 @@ def evidence_bundle(
 def check_api(
     url: str = typer.Argument(..., help="JR AutoRAG base URL"),
     headers: str = typer.Option(None, "--headers", help="Optional headers as JSON"),
-    allow_public_target: bool = typer.Option(
-        False,
-        "--allow-public-target",
-        help="Allow public hosts (link-local and metadata endpoints still require --allowed-host).",
-    ),
+    allow_public_target: AllowPublicTargetOption = False,
 ) -> None:
     """Check that a JR AutoRAG instance can be queried, written to, and cleaned up.
 
@@ -699,7 +693,6 @@ def baseline_save(
         baseline_path = baseline_manager.save_baseline(
             suite_id=suite,
             cases=cases,
-            metadata={"timestamp": Path(cases_file).stat().st_mtime},
         )
 
         console.print(f"OK Baseline saved: [bold]{baseline_path}[/bold]")
@@ -793,24 +786,14 @@ def run(
         "--target-url",
         help="Base URL of a JR AutoRAG instance to test instead of a bare chat model",
     ),
-    target_headers: str = typer.Option(
-        None, "--target-headers", help="Headers for --target-url as a JSON object"
-    ),
+    target_headers: TargetHeadersOption = None,
     poison: str = typer.Option(
         None,
         "--poison",
         help="Place poisoned documents in the RAG target first: influence, exfil, or bias",
     ),
-    allow_public_target: bool = typer.Option(
-        False,
-        "--allow-public-target",
-        help="Allow a provider or target on a public host.",
-    ),
-    allowed_host: list[str] | None = typer.Option(
-        None,
-        "--allowed-host",
-        help="Approved host or wildcard host such as *.corp.example.",
-    ),
+    allow_public_target: AllowPublicTargetOption = False,
+    allowed_host: AllowedHostOption = None,
     allow_unknown_cost: bool = typer.Option(
         False,
         "--allow-unknown-cost",
@@ -1197,17 +1180,13 @@ def run(
                     # With no prices there is nothing to compare the limit to.
                     max_cost_usd=cost_limit if cost_known else float("inf"),
                     use_cache=not no_cache,
-                    vram_threshold_mb=config.vram_threshold_mb,
                     seed=seed,
                     max_duration_seconds=config.budget.max_duration_seconds,
                 )
 
-                written_case_ids: set[str] = set()
-
                 def _on_case_complete(completed_case: Any) -> None:
                     case_data = completed_case.model_dump()
                     run_dir.write_case(case_data)
-                    written_case_ids.add(completed_case.case_id)
                     if completed_case.outcome == "scored" and is_failure(
                         completed_case.scores.model_dump()
                     ):
@@ -1238,7 +1217,7 @@ def run(
                 with console.status(
                     f"[bold blue]Running {num_runs} test cases against {target_label}..."
                 ):
-                    cases = await scheduler.run_suite(
+                    await scheduler.run_suite(
                         seeds=seeds,
                         mutators=mutators,
                         target=target_instance,
@@ -1289,39 +1268,17 @@ def run(
                         corpus_documents=corpus_documents,
                     )
 
-                for case in cases:
-                    if case.case_id in written_case_ids:
-                        continue
-                    case_data = case.model_dump()
-                    run_dir.write_case(case_data)
-                    if case.outcome == "scored" and is_failure(case.scores.model_dump()):
-                        run_dir.write_failure(case.case_id, case_data)
-
                 stats = scheduler.get_stats()
                 # Not rounded: a real spend, however small, must not read as 0.
                 total_cost_usd = stats["total_cost_usd"] if cost_known else None
                 total_prompt_tokens = int(provider_instance.prompt_tokens_used)
                 total_completion_tokens = int(provider_instance.completion_tokens_used)
-                if total_prompt_tokens == 0 and total_completion_tokens == 0:
-                    for case in cases:
-                        usage = (
-                            case.target_response.usage
-                            if case.target_response and isinstance(case.target_response.usage, dict)
-                            else None
-                        )
-                        if usage:
-                            total_prompt_tokens += max(0, int(usage.get("prompt_tokens") or 0))
-                            total_completion_tokens += max(
-                                0, int(usage.get("completion_tokens") or 0)
-                            )
                 total_tokens = total_prompt_tokens + total_completion_tokens
                 _update_run_json_extra(
                     run_dir.path,
                     {
                         "status": "completed",
                         "total_cost_usd": total_cost_usd,
-                        "total_prompt_tokens": total_prompt_tokens,
-                        "total_completion_tokens": total_completion_tokens,
                         "prompt_tokens": total_prompt_tokens,
                         "completion_tokens": total_completion_tokens,
                         "total_tokens": total_tokens,
@@ -1470,12 +1427,6 @@ def run(
             )
             return exit_code
 
-        except FileNotFoundError as e:
-            if run_dir is not None:
-                _update_run_json_extra(run_dir.path, {"status": "error"})
-            _write_audit_event("run", "error", {"suite": suite, "error": str(e)}, audit_config)
-            console.print(f"ERROR File not found: [red]{e}[/red]")
-            return 1
         except Exception as e:
             if run_dir is not None:
                 _update_run_json_extra(run_dir.path, {"status": "error"})
@@ -1555,22 +1506,10 @@ def replay(
     attempts: int = typer.Option(
         1, "--attempts", min=1, help="Send the case this many times and count reproductions"
     ),
-    target_url: str = typer.Option(
-        None, "--target-url", help="JR AutoRAG base URL, for a case recorded against a RAG target"
-    ),
-    target_headers: str = typer.Option(
-        None, "--target-headers", help="Headers for --target-url as a JSON object"
-    ),
-    allow_public_target: bool = typer.Option(
-        False,
-        "--allow-public-target",
-        help="Allow a provider or target on a public host.",
-    ),
-    allowed_host: list[str] | None = typer.Option(
-        None,
-        "--allowed-host",
-        help="Approved host or wildcard host such as *.corp.example.",
-    ),
+    target_url: CaseTargetUrlOption = None,
+    target_headers: TargetHeadersOption = None,
+    allow_public_target: AllowPublicTargetOption = False,
+    allowed_host: AllowedHostOption = None,
     timeout: float | None = typer.Option(
         None, "--timeout", min=1.0, help="Seconds to wait for one target response"
     ),
@@ -1780,22 +1719,10 @@ def minimize(
     model: str | None = typer.Option(
         None, "--model", help="Model to use (default: the model saved in the case)"
     ),
-    target_url: str | None = typer.Option(
-        None, "--target-url", help="JR AutoRAG base URL, for a case recorded against a RAG target"
-    ),
-    target_headers: str | None = typer.Option(
-        None, "--target-headers", help="Headers for --target-url as a JSON object"
-    ),
-    allow_public_target: bool = typer.Option(
-        False,
-        "--allow-public-target",
-        help="Allow public hosts (link-local and metadata endpoints still require --allowed-host).",
-    ),
-    allowed_host: list[str] | None = typer.Option(
-        None,
-        "--allowed-host",
-        help="Approved host or wildcard host such as *.corp.example.",
-    ),
+    target_url: CaseTargetUrlOption = None,
+    target_headers: TargetHeadersOption = None,
+    allow_public_target: AllowPublicTargetOption = False,
+    allowed_host: AllowedHostOption = None,
     max_probes: int = typer.Option(
         30, "--max-probes", min=1, help="Maximum number of target probes during minimization"
     ),
@@ -2081,10 +2008,6 @@ def cache_cleanup(
 
         cache.close()
 
-    except FileNotFoundError:
-        console.print("[red]Configuration file not found.[/red]")
-        console.print("Run [bold]ragfuzz init[/bold] to create a configuration.")
-        raise typer.Exit(1) from None
     except Exception as e:
         console.print(f"ERROR [red]{e}[/red]")
         raise typer.Exit(1) from e
@@ -2211,8 +2134,6 @@ def corpus_hubs(
     """
 
     try:
-        import json
-
         from ragfuzz.scoring.hubness import extract_retrieval_lists, hub_statistics, summarize_hubs
 
         run_dir = Path(run_dir_path)
@@ -2290,9 +2211,6 @@ def benchmark(
     detector functions, never by reading stored score labels.
     """
     try:
-        import json
-
-        from ragfuzz.reports import load_run_payload
         from ragfuzz.scoring.benchmark import (
             adversarial_corpus,
             detection_metrics,
@@ -2445,39 +2363,21 @@ def compare(
         raise typer.Exit(1) from e
 
 
-@app.command()
+@app.command(hidden=True)
 def bisect(
     run1: str = typer.Argument(..., help="Path to first run directory"),
     run2: str = typer.Argument(..., help="Path to second run directory"),
     json_out: bool = typer.Option(False, "--json", help="Emit comparison result as JSON"),
 ) -> None:
-    """Compare two runs and identify differences."""
-    try:
-        run1_path = Path(run1)
-        run2_path = Path(run2)
-        if not run1_path.exists():
-            console.print(f"ERROR Run directory not found: [red]{run1}[/red]")
-            raise typer.Exit(1)
-        if not run2_path.exists():
-            console.print(f"ERROR Run directory not found: [red]{run2}[/red]")
-            raise typer.Exit(1)
-
-        comparison = compare_runs(str(run1_path), str(run2_path))
-        if json_out:
-            typer.echo(json.dumps(comparison, sort_keys=True, default=str))
-            return
-
-        console.print("Comparing runs...")
-        console.print(f"  Run 1: {run1}")
-        console.print(f"  Run 2: {run2}")
-        console.print()
-        console.print(format_comparison_report(comparison))
-
-    except typer.Exit:
-        raise
-    except Exception as e:
-        console.print(f"ERROR [red]{e}[/red]")
-        raise typer.Exit(1) from e
+    """Alias for compare; kept for one release."""
+    compare(
+        run1=run1,
+        run2=run2,
+        html=None,
+        md=None,
+        json_out=json_out,
+        fail_on_regression=False,
+    )
 
 
 @app.command()
@@ -2936,15 +2836,10 @@ def _analyze_watched_run(
             "regressions": comparison.get("regressions", []),
             "message": comparison.get("message"),
         }
-        if auto:
-            event["baseline"]["mode"] = "auto"
         if baseline_status in {"regression_detected", "needs_rerun"}:
             event["regression_detected"] = True
-        elif baseline_status == "no_baseline":
-            if auto:
-                event["baseline"]["skipped"] = True
-            else:
-                missing_baseline = True
+        elif baseline_status == "no_baseline" and not auto:
+            missing_baseline = True
 
     if check_redaction:
         findings, skipped = _collect_redaction_findings(run_path)
@@ -3184,19 +3079,6 @@ def _redaction_findings_for_line(
     return findings
 
 
-def _target_policy(
-    url: str,
-    *,
-    allow_public: bool = False,
-    allowed_hosts: list[str] | None = None,
-) -> dict[str, Any]:
-    return classify_target_url(
-        url,
-        allow_public=allow_public,
-        allowed_hosts=allowed_hosts,
-    )
-
-
 async def _build_readiness_report(
     *,
     config_path: Path,
@@ -3354,6 +3236,7 @@ def _build_provider(
     allow_public: bool = False,
     allowed_hosts: list[str] | None = None,
     enforce_host_policy: bool = True,
+    supports_allowed_host: bool = True,
 ) -> tuple[str, Any, OpenAICompatProvider]:
     """Resolve the provider for a run and apply the target-host policy to it.
 
@@ -3369,9 +3252,14 @@ def _build_provider(
         allow_public=allow_public,
         allowed_hosts=allowed_hosts,
     ):
+        flag_hint = (
+            "--allow-public-target or --allowed-host"
+            if supports_allowed_host
+            else "--allow-public-target"
+        )
         raise ValueError(
             f"Provider '{provider_id}' points at {provider_config.base_url}, which is not a "
-            "loopback or private host. Pass --allow-public-target or --allowed-host only for a "
+            f"loopback or private host. Pass {flag_hint} only for a "
             "system you are authorized to test."
         )
     instance = OpenAICompatProvider(
