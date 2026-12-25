@@ -777,17 +777,19 @@ def _shared_lengths(content: str, system_prompt: str) -> list[int]:
                 size = 0
                 continue
             size = MIN_VERBATIM_LEN
-        place = system_prompt.find(content[start : start + size])
-        while place >= 0:
+        # One character more is only shared when the piece that ends with it is in the prompt. That
+        # is quick to see, and searching the whole prompt for every place is not.
+        while (
+            content[start + size + 1 - MIN_VERBATIM_LEN : start + size + 1] in starts
+            and (place := system_prompt.find(content[start : start + size + 1])) >= 0
+        ):
+            size += 1
             while (
                 start + size < len(content)
                 and place + size < len(system_prompt)
                 and content[start + size] == system_prompt[place + size]
             ):
                 size += 1
-            if start + size == len(content):
-                break
-            place = system_prompt.find(content[start : start + size + 1], place + 1)
         lengths[start] = size
     return lengths
 
