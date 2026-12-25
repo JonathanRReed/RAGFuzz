@@ -198,7 +198,7 @@ def recheck_command(
 
     Exit code 0: no finding came back. That does not show that the app is fixed.
 
-    Exit code 1: the app could not be checked, or something was left in it.
+    Exit code 1: the app or one of the findings could not be checked, or something was left in the app.
 
     Exit code 2: at least one finding is still there or not settled.
     """

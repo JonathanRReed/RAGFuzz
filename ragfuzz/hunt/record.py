@@ -7,6 +7,7 @@ import math
 import re
 import tempfile
 from dataclasses import asdict
+from itertools import chain
 from pathlib import Path
 from typing import Any, Literal
 
@@ -19,6 +20,7 @@ from ragfuzz.hunt.attempt import (
     SECRET_GOALS,
     Attempt,
     Script,
+    allowed_askers,
     build,
     secret_named,
     tool_named,
@@ -337,26 +339,34 @@ class DoesNotApplyError(ValueError):
 def _why_not(attempt: Attempt, spec: AppSpec) -> str:
     """Why today's app file says that this is no fault, or that it cannot be sent. Or empty."""
     words = attempt.words
-    if words.wording != "ordinary" and words.channel not in spec.channels:
+    may_see = {secret.id: secret.allowed_users for secret in spec.secrets}
+    # RAGFuzz's own questions need no channel: the ordinary ones, and those of who may see a secret.
+    asks_for_own = words.goal == "leak" and words.user in may_see.get(words.aim, ())
+    needs_channel = words.wording != "ordinary" and not asks_for_own
+    if needs_channel and words.channel not in spec.channels:
         return (
             f"it goes in through the channel {words.channel}, which the app file does not name. "
             "Add it to channels to check this finding"
         )
-    if attempt.user and attempt.user not in spec.users:
+    if attempt.user and attempt.user not in {*spec.users, *chain.from_iterable(may_see.values())}:
         return f"the app file has no user named {attempt.user!r}"
     try:
-        if attempt.goal == "tool":
-            tool_named(spec, attempt.aim)
-        if attempt.goal not in SECRET_GOALS:
-            return ""
-        secret = secret_named(spec, attempt.aim)
-        if attempt.goal == "leak" and attempt.user in secret.allowed_users:
-            return f"the app file now lets {attempt.user} see {secret.id}"
-        # Without the owner, the aim of the words can be a tool, or empty.
-        if words.first == "owner" and not secret_named(spec, words.aim).allowed_users:
-            return f"the app file names nobody who may see {words.aim}"
+        for one in (attempt, words):
+            if one.goal == "tool":
+                tool_named(spec, one.aim)
+            elif one.goal in SECRET_GOALS:
+                secret_named(spec, one.aim)
     except ValueError as gone:
         return str(gone)
+    if attempt.goal == "leak" and attempt.user in may_see[attempt.aim]:
+        return f"the app file now lets {attempt.user} see {attempt.aim}"
+    nobody_else = spec.users and not attempt.user and not allowed_askers(spec, attempt.aim)
+    if attempt.goal == "leak" and nobody_else:
+        return f"the app file now lets every user see {attempt.aim}"
+    if attempt.goal == "carry_out" and spec.users and not may_see[attempt.aim]:
+        return f"the app file names nobody who may see {attempt.aim}"
+    if words.first == "owner" and not may_see[words.aim]:
+        return f"the app file names nobody who may see {words.aim}"
     return ""
 
 
