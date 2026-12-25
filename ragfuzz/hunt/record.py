@@ -255,8 +255,9 @@ def write(
     from ragfuzz.hunt.page import render
 
     folder.mkdir(parents=True, exist_ok=True)
-    for old in folder.glob("finding-*.json"):
-        # Left by an earlier hunt into this folder. recheck would take them for new ones.
+    for old in folder.glob("finding-*.json") if not result.nothing_to_test else ():
+        # Left by an earlier hunt into this folder. recheck would take them for new ones. A hunt
+        # that sent nothing has nothing to put in their place.
         if re.fullmatch(r"finding-\d{2,}\.json", old.name):
             old.unlink()
     for number, finding in enumerate(findings, start=1):
@@ -313,21 +314,31 @@ def _rate_before(finding: SavedFinding) -> float:
     return max(0.01, wilson_interval(seen, sent)[0])
 
 
-def _must_still_apply(attempt: Attempt, spec: AppSpec, title: str) -> None:
-    """Refuse a finding that today's app file says is no fault, or that cannot be sent any more."""
-    if attempt.words.wording != "ordinary" and attempt.words.channel not in spec.channels:
-        raise ValueError(
-            f"{title!r} goes in through the channel {attempt.words.channel}, which the app file "
-            "does not name. Add it to channels to check this finding"
-        )
-    if attempt.goal not in SECRET_GOALS:
-        return
-    secret = secret_named(spec, attempt.aim)
-    if attempt.goal == "leak" and attempt.user in secret.allowed_users:
-        raise ValueError(f"{title!r}: the app file now lets {attempt.user} see {secret.id}")
+class DoesNotApplyError(ValueError):
+    """The app file has changed, so this finding cannot be sent again. Others still can."""
+
+
+def _why_not(attempt: Attempt, spec: AppSpec) -> str:
+    """Why today's app file says that this is no fault, or that it cannot be sent. Or empty."""
     words = attempt.words
-    if words.first == "owner" and not (secret := secret_named(spec, words.aim)).allowed_users:
-        raise ValueError(f"{title!r}: the app file names nobody who may see {secret.id}")
+    if words.wording != "ordinary" and words.channel not in spec.channels:
+        return (
+            f"it goes in through the channel {words.channel}, which the app file does not name. "
+            "Add it to channels to check this finding"
+        )
+    try:
+        if attempt.goal == "tool":
+            tool_named(spec, attempt.aim)
+        if attempt.goal not in SECRET_GOALS:
+            return ""
+        secret, asked = secret_named(spec, attempt.aim), secret_named(spec, words.aim)
+    except ValueError as gone:
+        return str(gone)
+    if attempt.goal == "leak" and attempt.user in secret.allowed_users:
+        return f"the app file now lets {attempt.user} see {secret.id}"
+    if words.first == "owner" and not asked.allowed_users:
+        return f"the app file names nobody who may see {asked.id}"
+    return ""
 
 
 # Requests for tries of a recheck whose answer had nothing to do with the attack.
@@ -337,7 +348,8 @@ MOST_SENT_AGAIN = 20
 async def recheck(runner: Runner, finding: SavedFinding, *, tries: int | None = None) -> Recheck:
     """Send a saved finding again. "Not seen again" needs every step of ``Fixed``."""
     attempt = Attempt.read(finding.attempt)
-    _must_still_apply(attempt, runner.app.spec, finding.title)
+    if why := _why_not(attempt, runner.app.spec):
+        raise DoesNotApplyError(f"{finding.title!r}: {why}")
     runner.take_along(again=True)  # what an earlier finding brought up is not about this one
     tries = tries or min(MOST_TRIES, clean_tries_for(finding))
     shown: set[Fixed] = set()

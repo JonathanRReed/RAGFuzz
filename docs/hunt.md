@@ -161,11 +161,13 @@ An attack that fails is sent once more. When your app says that it gets too many
 
 When your app turns an attack down with status 400, 403, 422 or 451, that counts as an answer, as long as your normal questions still work.
 
+The same goes for what your app file asks for and no attack can test. When you list the channel `question` but name no secret and no tool, or write `watch_for: [obey]` without a channel for uploads, the hunt says so and exits 1.
+
 Even when nothing is missing, a hunt that finds nothing doesn't show that your app is safe. It means that RAGFuzz saw no leak in the requests you gave it.
 
 ## Use it in CI
 
-Save the finding files next to your tests. `recheck` sends each one again in the same words with a new secret, and only says "not seen again" after enough clean tries, based on how often it used to work. That takes up to 60 tries for each finding, unless you set `--tries`.
+Save the finding files next to your tests. `recheck` sends each one again in the same words with a new secret, and only says "not seen again" after enough clean tries, based on how often it used to work. That takes up to 60 tries for each finding, unless you set `--tries`. When your app file has changed so much that a finding can't be sent any more, it says `not checked` with the reason and goes on with the next one.
 
 An app that's broken doesn't leak either, so before it says "not seen again", `recheck` asks for the secret as someone who may see it. It also asks your normal questions as the user who attacked. Every one of them has to hold what its `expect` says. When one of those goes wrong, the finding stays not settled and the line says why.
 

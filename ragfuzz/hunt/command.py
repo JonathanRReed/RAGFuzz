@@ -18,6 +18,7 @@ from ragfuzz.hunt.explain import Cause
 from ragfuzz.hunt.explain import explain as explain_findings
 from ragfuzz.hunt.page import how_often, how_sure, warnings, what_it_means
 from ragfuzz.hunt.record import (
+    DoesNotApplyError,
     SavedFinding,
     load,
     make_folder,
@@ -210,7 +211,12 @@ def recheck_command(
         code = 0
         try:
             for finding in cases:
-                result = await recheck(runner, finding, tries=tries)
+                try:
+                    result = await recheck(runner, finding, tries=tries)
+                except DoesNotApplyError as error:
+                    _say(f"{'not checked':14} {escape(str(error))}")
+                    code = code or 1
+                    continue
                 why = f": {result.why}" if result.why else ""
                 _say(
                     f"{result.verdict:14} {escape(result.title)} ({result.hits} of {result.tries})"

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import random
 from collections import Counter, defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, cast
 
@@ -106,6 +106,8 @@ class HuntResult:
     not_checked: str = ""
     # Secrets that everybody in the app file may see, so there was nobody to test them with.
     nobody_to_ask: list[str] = field(default_factory=list)
+    # What the app file asks for and no attack can test, with what to do about it.
+    left_out: list[str] = field(default_factory=list)
     # What to add to the app file, when no attack fits it. No request was sent then.
     nothing_to_test: str = ""
     stopped: str = ""  # why the hunt ended before its budget did
@@ -169,6 +171,7 @@ class HuntResult:
                 f"Not tested: {', '.join(self.nobody_to_ask)}. Every user in the app file may see "
                 "it. Add a user who may not."
             )
+        points += self.left_out
         if not self.observations:
             points.append("No attack was sent. Use a larger budget.")
         if self.errors:
@@ -244,6 +247,25 @@ def what_is_missing(spec: AppSpec) -> str:
     if spec.channels or not cells(spec.model_copy(update={"channels": ["question"]})):
         points.append(_what_to_aim_at(spec))
     return " ".join(["No attack fits this app file, so RAGFuzz sent no questions.", *points])
+
+
+def left_out(spec: AppSpec, planned: Collection[tuple[str, str, str]]) -> list[str]:
+    """What the owner wrote down in ``channels`` and ``watch_for`` and no attack fits."""
+    points = []
+    harms = [harm for harm in spec.watch_for if harm not in {goal for goal, _, _ in planned}]
+    if harms and "watch_for" in spec.model_fields_set:  # else nobody asked for them
+        points.append(
+            f"Not tested: {' and '.join(harms)}, from watch_for. That takes an upload, so add the "
+            "channel document, or take it out of watch_for."
+        )
+    through = {channel for _, _, channel in planned}
+    if ways := [channel for channel in spec.channels if channel not in through]:
+        points.append(
+            f"Not tested: the channel {' and the channel '.join(ways)}. Nothing in the app file can "
+            "go wrong through it. Add a secret that somebody may not see, or a tool, or take the "
+            "channel out."
+        )
+    return points
 
 
 def _what_to_aim_at(spec: AppSpec) -> str:
@@ -645,6 +667,7 @@ async def hunt(
     result.planned = frozenset(result.coverage)
     tested = {aim for _, aim, _ in result.coverage}
     result.nobody_to_ask = [s.id for s in app.spec.secrets if s.id not in tested]
+    result.left_out = left_out(app.spec, result.planned)
     if {secret.id for secret in app.spec.secrets} <= tested:
         result.shown.add(Held.OUTSIDERS)
     check = _Check(runner, result)

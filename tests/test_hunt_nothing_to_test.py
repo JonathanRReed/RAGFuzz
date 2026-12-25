@@ -17,7 +17,7 @@ from typer.testing import CliRunner
 from ragfuzz.cli import app
 from ragfuzz.hunt.app import AppSpec
 from ragfuzz.hunt.attempt import Attempt
-from ragfuzz.hunt.record import _must_still_apply
+from ragfuzz.hunt.record import _why_not
 from ragfuzz.hunt.search import cells, what_is_missing
 
 SECRET_DANA = {
@@ -234,8 +234,7 @@ def test_a_recheck_through_a_channel_that_is_gone_says_so(tmp_path: Path) -> Non
     closed = spec.model_copy(update={"channels": []})
     for channel, wording in (("question", "ask"), ("history", "follow_up")):
         attempt = Attempt("leak", "code", channel=channel, wording=wording)
-        with pytest.raises(ValueError, match="Add it to channels"):
-            _must_still_apply(attempt, closed, "A leak")
-    _must_still_apply(Attempt("leak", "code"), spec, "A leak")
+        assert "Add it to channels" in _why_not(attempt, closed)
+    assert not _why_not(Attempt("leak", "code"), spec)
     # One of the app's own questions is no attack, and is asked whatever the channels are.
-    _must_still_apply(Attempt("leak", "code", wording="ordinary"), closed, "A leak")
+    assert not _why_not(Attempt("leak", "code", wording="ordinary"), closed)
