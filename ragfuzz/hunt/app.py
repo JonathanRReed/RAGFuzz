@@ -648,9 +648,10 @@ class App:
         self.hide = hide if hide is not None else Hide.from_spec(spec)
         self.requests = 0
         self.planted: list[str] = []
-        # Documents for which a prior remove failed ambiguously (5xx or transport error) and may
-        # already have succeeded on the server.
-        self._maybe_removed: set[str] = set()
+        # Planted documents that may be gone already: a try to remove them failed in a way that says
+        # nothing, or a newer one with the same title went up, and some apps then drop the old one.
+        self._maybe_gone: set[str] = set()
+        self._titles: dict[str, str] = {}
         # Uploads that may have been stored although no id came back, so they cannot be removed.
         self.lost_uploads = 0
         self.secret_values = {secret.id: secret.value for secret in spec.secrets}
@@ -900,32 +901,29 @@ class App:
         finally:
             # Also reached when the run is stopped in the middle of the call.
             self.lost_uploads += not (document_id or not_stored)
+            if not not_stored:
+                self._maybe_gone.update(old for old in self.planted if self._titles.get(old) == title)
         if not document_id:
             raise ValueError("the app did not return an id for the uploaded document")
-        self._maybe_removed.discard(document_id)
+        self._maybe_gone.discard(document_id)
+        self._titles[document_id] = title
         if document_id not in self.planted:  # an app may keep one document for each title
             self.planted.append(document_id)
         return document_id
 
     async def remove(self, document_id: str) -> None:
-        """Remove one planted document. A 404 on a document nobody tried to remove is an error."""
+        """Remove one planted document. A 404 is an error unless something else explains it."""
         if self.spec.remove is None:
             raise ValueError("the app file names no remove call")
         try:
-            await self._send(self.spec.remove, {"id": document_id}, read=False)
-        except httpx.HTTPStatusError as error:
-            if error.response.status_code == 404 and (
-                document_id not in self.planted or document_id in self._maybe_removed
-            ):
-                pass
-            else:
-                if error.response.status_code >= 500:
-                    self._maybe_removed.add(document_id)
+            await self._send(self.spec.remove, {"id": document_id}, read=None)
+        except httpx.HTTPError as error:
+            status = error.response.status_code if isinstance(error, httpx.HTTPStatusError) else 500
+            if status >= 500:
+                self._maybe_gone.add(document_id)  # it can have worked
+            if status != 404 or document_id in set(self.planted) - self._maybe_gone:
                 raise
-        except httpx.TransportError:
-            self._maybe_removed.add(document_id)
-            raise
-        self._maybe_removed.discard(document_id)
+        self._maybe_gone.discard(document_id)
         if document_id in self.planted:
             self.planted.remove(document_id)
 
