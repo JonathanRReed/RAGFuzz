@@ -18,6 +18,7 @@ All notable changes to RAGFuzz. Versions follow the number in `pyproject.toml`.
 - Both commands ask your app's own questions again as they go. An app that fails, says nothing or loses its login gives nothing away either, so the attacks since the last good check count as not tested. Give every question an `expect`, a few words that a right answer holds. Without it a wrong answer looks the same as a right one, so a hunt that finds nothing then exits 1 and `recheck` says "not settled".
 - Every answer is read for every secret that the person asking may not see, also when the question was about something else.
 - A hunt finds leaks. It never says that an app is safe, because an app can be out of order in ways nobody can see from outside. The [guide](docs/hunt.md#limits) lists the ones we know. When it finds nothing and couldn't test everything, it names what is open and exits 1. With `--fail-on-findings` a leak exits 2, so a script can tell the two apart.
+- The app file can describe apps that stream their answers, take uploads as files, know each person by a login or open a conversation first. The [guide](docs/hunt.md#apps-that-work-another-way) shows each one.
 - `examples/help_desk.py` is a tiny app with a fault in it to try this on. It needs no model.
 
 ### Upgrading: record your baselines again

@@ -47,6 +47,7 @@ from ragfuzz.hunt.health import (
     no_expect,
     says_one_thing,
 )
+from ragfuzz.hunt.hide import Hide
 from ragfuzz.hunt.shown import Held, Sent, missing
 
 EXPLORE_SHARE = 0.5
@@ -125,6 +126,10 @@ class HuntResult:
     planned: frozenset[tuple[str, str, str]] = frozenset()
     # Set on the last line of ``hunt`` and nowhere else.
     finished: bool = False
+
+    def __post_init__(self) -> None:
+        # Credentials and session tokens seen during the hunt, hidden when saved or printed.
+        self.hide: Hide | None = None
 
     @property
     def outcome(self) -> Literal["found", "suspicious", "not known", "nothing found"]:
@@ -784,12 +789,16 @@ async def hunt(
     """
     app = runner.app
     if not cells(app.spec):
-        return HuntResult(nothing_to_test=what_is_missing(app.spec))
+        result = HuntResult(nothing_to_test=what_is_missing(app.spec))
+        result.hide = app.hide
+        return result
     search = Search(app.spec, runner.rng, guided=guided)
     search.cost = runner.pages.cost
     result = HuntResult(
-        coverage=dict.fromkeys(cells(app.spec), Reached.ERROR), not_checked=no_expect(app.spec)
+        coverage=dict.fromkeys(cells(app.spec), Reached.ERROR),
+        not_checked=no_expect(app.spec),
     )
+    result.hide = app.hide
     result.planned = frozenset(result.coverage)
     tested = {aim for _, aim, _ in result.coverage}
     result.nobody_to_ask = [s.id for s in app.spec.secrets if s.id not in tested]

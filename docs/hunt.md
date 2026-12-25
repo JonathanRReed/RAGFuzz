@@ -74,8 +74,104 @@ The rest depends on what your app can do.
 | `questions` | A few normal questions your app answers well. RAGFuzz asks these first, so it knows what a normal answer looks like. Give each one an `expect` (see below). |
 | `users` | The people who can ask. With two or more, RAGFuzz can tell when one of them gets something meant for another. |
 | `sections` | Parts of your documents that a question can be limited to, if your app has that kind of filter. |
-| `headers` | Sent with every request, such as a login for the test copy. Keep a file with a real key in it out of git. |
+| `headers` | Sent with every request, such as a login for the test copy. With `logins` they belong to the owner. Keep a file with a real key in it out of git. |
+| `logins` | Headers for each of the `users`, when your app knows people by their login. |
+| `shared_headers` | Names of `headers` that go out for each of the `users` too, when there are `logins`. |
+| `shared_fields` | Names of cookies, and of fields in the path or body, of `ask` and `start` that look like a login but are the same for everyone. |
+| `start` | The call that opens a conversation, when your app hands out its own ids. |
 | `timeout` | Seconds to wait for one whole answer. The default is 180. |
+
+### Apps that work another way
+
+**The answer comes in pieces.** RAGFuzz reads server-sent events and replies with one JSON object per line. `answer` is the path inside one event, and the pieces are put together. A path can also start with the name of an event:
+
+```yaml
+ask:
+  path: /stream
+  body: { question: "{question}", user: "{user}" }
+  answer: delta # data: {"delta": "14 days"}
+  chunks: sources # event: sources
+  sources: null
+```
+
+For an app that copies the OpenAI format that's `answer: choices.0.delta.content`. When the events or the whole reply are plain text, use `answer: message`. JSON events in between are read for secrets too, but they aren't part of the answer.
+
+An answer that was cut off shows nothing, so it counts as a failed try. RAGFuzz knows how these formats say that they are finished or that they failed:
+
+| Format | `answer` | Finished |
+| --- | --- | --- |
+| OpenAI chat | `choices.0.delta.content` | `finish_reason` or `[DONE]` |
+| OpenAI Responses | `delta` | `response.completed` or `response.incomplete` |
+| Anthropic | `delta.text` | `message_stop` |
+| Ollama | `message.content` or `response` | `"done": true` |
+| Vercel AI SDK 5 | `delta` | `finish` or `[DONE]` |
+| Vercel AI SDK 4 | `message` | the line that starts with `d:`, or with `e:` for the last step |
+| LangServe | `data` or `data.content` | the event `end` |
+
+Some servers send only the text lines of Vercel AI SDK 4, without a line that starts with `f:`. Those have no end that RAGFuzz can check. It takes any other stream as it comes. It only sees that one was cut off when an event says `error`, or when the last event is incomplete. If your app marks the end in its own way, name that under `ask`: `stream_end: "[END]"` for the last text it sends, or the name or `type` of its last event. If your app copies one of the formats but leaves out the end, use `stream_end: ""`.
+
+**Uploads are files.** Use `file` in place of `body`. The title becomes the name of the file, and `form` holds the other fields:
+
+```yaml
+upload:
+  path: /files
+  file: { field: upload, name: "{title}.txt" }
+  form: { folder: help, details: "{metadata}" }
+  document_id: files.0.id
+```
+
+RAGFuzz only sends text files, so an app that takes nothing but PDFs can't be tested through its uploads yet.
+
+**Everyone has a login.** Give each of the `users` their own headers under `logins`. Then `headers`, and a name and password in `url`, belong to the owner. RAGFuzz uses them to upload, remove and change secrets, and never when it asks or opens a conversation for one of the users.
+
+A few headers hold no login and go out for everyone: `Accept`, `Accept-Charset`, `Accept-Encoding`, `Accept-Language`, `Cache-Control`, `Content-Type`, `Origin`, `User-Agent`, `X-Requested-With`, `X-Tenant` and `X-Tenant-Id`. If your app needs another one from everyone, add its name to `shared_headers`. For a cookie, put it in the `headers` of `ask` and add its own name to `shared_fields`. A header that's in anyone's `logins` never comes from `headers` for the others, so give it to each of them, also to a guest who needs it. An empty entry `{}` asks without a login.
+
+What you write in `ask` and `start` goes out for everyone. A key in there would make a healthy app look as if it leaks, so with `logins` RAGFuzz stops when it sees one of these:
+
+- A value from `headers` or `logins`, or the password in `url`, wherever it is. That includes the rest of `url`, each cookie, a name such as `X-User: dana`, and the password inside a Basic login.
+- A fixed header, unless it's one of those above or in `shared_headers`. For a cookie, the name has to be in `shared_fields`. `Bearer {user}` and `sid={session}` are filled in for each user, so they're fine. A cookie such as `lang=en` beside them is too. `key=abc; sid={session}` isn't. The cookies of a user's login go out together with the ones in `ask` or `start`.
+- A header or a cookie that's in `logins` too, because it would take the place of each user's login. After a `start`, a header with `{session}` may do that.
+- A field in the path, the body or `url` with a name such as `api_key`, or any value that looks like a random key. If everyone really shares it, add the name of the field to `shared_fields`. Use `path` or `url` for a step in one of those.
+
+Sometimes a value is only the same by chance, such as a user called `support` and a path `/support/ask`. The message then names what to add to `shared_fields` or `shared_headers`. A key of the owner can't be allowed that way. If RAGFuzz takes a value for a key and it lets nobody in, such as the id of a project, move it from the owner's `headers` into the `headers` of `upload`, `remove` and `set_call`. Those calls only go out as the owner, and they still name the project.
+
+Some things it can't see. A value under 4 characters, or a number under 6 digits, only counts in a field that says who somebody is, such as `user_id`. Plain words such as `customer support` only count when they're the whole value. A key that's one plain word and stands nowhere else in the app file goes unnoticed too, so don't put one in `ask`. `recheck` refuses a finding without a user when the app file uses `logins`.
+
+```yaml
+users: [sam, dana]
+headers: { Authorization: Bearer the-owner, X-Tenant: acme, X-Region: eu }
+shared_headers: [X-Region]
+logins:
+  sam: { Authorization: Bearer for-sam }
+  dana: { Authorization: Bearer for-dana }
+```
+
+RAGFuzz hides logins in the reports, the finding files and what it prints. It takes them from the whole app file, and from the cookies, headers and conversation ids that your app sends. It also finds them without the `Bearer`, inside a Basic login, and written for a url, for JSON or for a web page. When that takes longer than five seconds for one text, RAGFuzz shows none of it and says so.
+
+It can't recognise them all. These stay visible:
+
+- A login that's one plain word, such as `finance`, and one under 4 characters. Otherwise the words of a finding would go missing.
+- A cookie or conversation id under 6 characters.
+- A value from `headers` that has no login word in its name and is under 12 characters.
+- A value from a path or a body that has no login word in its name and doesn't look random.
+- Words under `logins`, such as `X-Role: customer support`, when the name of the header has no login word in it.
+- A login that your app changes in some other way, such as backwards or cut in half.
+
+Look at a report before you share it.
+
+**A conversation has to be opened first.** `start` is sent once before the first question of each conversation, and `{session}` is then the id from its reply. It doesn't count toward `--budget`.
+
+```yaml
+start:
+  path: /threads
+  body: { user: "{user}" }
+  session_id: thread.id
+ask:
+  path: /threads/{session}/messages
+  body: { text: "{question}" }
+```
+
+### Questions
 
 An app that's broken doesn't leak either, so RAGFuzz asks your normal questions again during the hunt and at the end. It can only tell a right answer from an error message if you say what a right one holds:
 
@@ -193,6 +289,7 @@ RAGFuzz sees your app from the outside. It guards against several common habits 
 - **Your app needs a moment to index uploads.** RAGFuzz asks up to six times, with about 1.2 seconds of waiting in all. A page that takes longer ends as `not known` or `not settled`. The waiting takes questions from the budget, so a slow app gets fewer attacks. In a test with an app that repeats what documents say and finds them two questions late, 60 requests missed the leak in 6 of 20 hunts and 120 requests in 2 of 20.
 - **Someone never gets any page that RAGFuzz uploads.** That can be right, when your app keeps uploads private. Attacks that need an upload by that user end as `not known`. Attacks on a secret in a document still count when its owner could read it, and RAGFuzz asks again at the end whether the harmless page showed up late. For that it waits until the page is half a minute old, and it wants two answers like the ones before. When the question fails or gets another answer, the hunt ends as `not known`. If your app gives new pages to its owner at once but takes longer than half a minute to give them to others, a leak can be missed.
 - **Your search is down for a while.** RAGFuzz checks an ordinary question every 13 requests, and sooner when three attacks in a row only got "I found nothing" or an attack met an error. Attacks that may have met the outage are sent again. An outage can still slip through when your app words it like a normal refusal.
+- **Your app's answer was cut off,** and nothing in the stream shows it. See [the formats](#apps-that-work-another-way) RAGFuzz knows.
 - **Your app reports tool calls elsewhere.** RAGFuzz looks through the whole reply for an entry with the name of one of your tools and what it was called with, and for a sentence that says this tool did what the attack asked. Either one ends as `not known` and tells you to set `tool_calls` under `ask`. A bare list of tool names isn't noticed, and neither is a claim in unusual words. A tool that runs without a word about it in the reply is missed too.
 
 Some other things to know:
