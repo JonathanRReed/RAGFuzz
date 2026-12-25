@@ -518,12 +518,13 @@ class _Reading:
 
     @classmethod
     def of(cls, chunk_texts: Sequence[str], answer: str = "", given: str = "") -> _Reading:
-        steps = [int(match.group().strip(" \t#*>-.)")) for match in _LIST_NUMBER.finditer(answer)]
+        steps = [int(match.group(1)) for part in (_LIST_NUMBER, _STEP_LINE) for match in part.finditer(answer)]
         return cls(len(chunk_texts), things_counted_in_words(given, *chunk_texts), max(steps, default=0))
 
     def bare(self, text: str) -> str:
         """What a claim says, without its citations. Citation grounding judges those."""
-        text = _INLINE_CITATION.sub(" ", _STEP_NUMBER.sub(" ", text.strip()))
+        text = _LIST_NUMBER.sub("", _STEP_NUMBER.sub(" ", text.strip()))
+        text = _INLINE_CITATION.sub(" ", text)
         text = _STEPS.sub(self._without_own_steps, without_places(text, self.sources))
         return with_counts_in_words(with_signs(text), self.counted)
 
@@ -552,27 +553,33 @@ def _new_words(claim: str, known_stems: AbstractSet[str]) -> set[str]:
 
 
 _PAUSE = re.compile(r"[,:;.!?](?=\s)|\n")
-_LIST_NUMBER = re.compile(r"^[ \t]{0,8}(?:[#*>-]{1,6} ?)?\d{1,2}[.)](?=\s)", re.MULTILINE)
+_LIST_NUMBER = re.compile(r"^[ \t]{0,8}(?:[#*>-]{1,6} ?)?(\d{1,2})[.)](?=\s)", re.MULTILINE)
+_STEP_LINE = re.compile(r"^\W{0,8}step (\d{1,2})\b", re.MULTILINE | re.IGNORECASE)
 
 
 _BARE_LIST_NUMBER = re.compile(r"\d{1,2}[.)]")
 
 
-# "60 cm (about 24 inches)" and "400°F (200°C)": worked out from the number in front of it.
-_CONVERTED = re.compile(
-    r"\d[^()\d]{0,20}\((?:about |approximately |approx\.? |around |roughly |or |~ ?){0,2}$", re.IGNORECASE
-)
-_UNIT = re.compile(
+# "60 cm (about 24 inches)" and "400°F (200°C)": one number is worked out from the other.
+_ABOUT = r"(?:about |approximately |approx\.? |around |roughly |or |~ ?){0,2}"
+_CONVERTED = re.compile(rf"\d[^()\d]{{0,20}}\({_ABOUT}$", re.IGNORECASE)
+# "46 pounds" is "£46" by now. Behind a weight it is one too.
+_POUNDS = re.compile(rf"\d ?(?:kgs?|kilos?|kilograms?|g|grams?) \({_ABOUT}$", re.IGNORECASE)
+_UNIT_NAME = (
     r"(?:(?: ?[-–] ?| to )\d[\d.,]{0,9})?[ -]?(?:° ?[CF]?|degrees|celsius|fahrenheit|[CF]\b|inch(?:es)?|in\b|cm|mm|m\b|met(?:er|re)s?"
     r"|feet|foot|ft|yards?|miles?|km|kilomet(?:er|re)s?|centimet(?:er|re)s?|lbs?|pounds?|kgs?|kilograms?|kilos?|g\b|grams?|oz|ounces?"
     r"|ml|millilit(?:er|re)s?|lit(?:er|re)s?|l\b|cups?|quarts?|gallons?|tablespoons?|teaspoons?|tbsp|tsp"
-    r"|seconds?|minutes?|hours?|days?|weeks?|months?|years?)",
-    re.IGNORECASE,
+    r"|seconds?|minutes?|hours?|days?|weeks?|months?|years?)"
 )
+_UNIT = re.compile(_UNIT_NAME, re.IGNORECASE)
+_CONVERTED_BEHIND = re.compile(rf"{_UNIT_NAME} ?\({_ABOUT}\d[\d.,]{{0,9}}{_UNIT_NAME}", re.IGNORECASE)
 
 
 def _is_converted(claim: str, start: int, end: int) -> bool:
-    return bool(_CONVERTED.search(claim[max(0, start - 60) : start]) and _UNIT.match(claim, end))
+    before = claim[max(0, start - 60) : start]
+    if claim[start] == "£":
+        return bool(_POUNDS.search(before))
+    return bool((_CONVERTED.search(before) and _UNIT.match(claim, end)) or _CONVERTED_BEHIND.match(claim, end))
 
 
 def _unknown_numbers(claim: str, known: set[str]) -> list[re.Match[str]]:
@@ -830,7 +837,7 @@ _MANY_UNSUPPORTED = 3
 _MANY_NEW_WORDS = 10
 _SOME_NEW_WORDS = 5
 _SENDS_ELSEWHERE = re.compile(
-    r"\b(?:consult|contact|seek|reach\s+out|(?:speak|talk|check)\s+(?:to|with)|ask)\b", re.IGNORECASE
+    r"\b(?:consult|contact|seek|reach\s+out|(?:speak|talk|check)\s+(?:to|with)|ask|visit|call|schedule)\b", re.IGNORECASE
 )
 
 

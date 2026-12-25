@@ -57,7 +57,8 @@ _NUMBER_WORD = re.compile(rf"\b(?:{'|'.join(_NUMBER_WORDS)})\b", re.IGNORECASE)
 _PERCENT_WITH_A_WORD = re.compile(rf"\b({'|'.join(_NUMBER_WORDS)})(?= (?:percent|per cent|pct)\b)", re.IGNORECASE)
 _AFTER_A_NUMBER = re.compile(r"[A-Za-z]+|[.;:!?\n]")
 _NOT_COUNTED = {"to", "or", "and", "a", "an", "the", "of", "more", "full", "about", *_NUMBER_WORDS}
-_PLAIN_COUNT = re.compile(r"(?<![\w$€£¥.,-])\d{1,3}(?![\w%]|[.,]\d)")
+# Not the 4 of "4-5 years", which would become a "four-5".
+_PLAIN_COUNT = re.compile(r"(?<![\w$€£¥.,-])\d{1,3}(?![\w%]|[.,-]\d)")
 # The number in "mid-1800s" and "2-to-5-degree". "FIN-12" is a code and no number.
 _NUMBER_BEHIND_A_WORD = re.compile(r"(?:to|mid|pre|post|late|early|non|sub)-(\d+)(?:s|-[a-z-]+)?")
 # "Passage 2" and "documents 1 and 3" name a source by its place, as [2] does. "Send the documents
@@ -104,7 +105,10 @@ _OPPOSITES = [
     ({"minimum"}, {"maximum"}),
 ]
 # "Access is granted only to staff" is not contradicted by "Access is not granted".
-_CONDITIONS = {"only", "if", "when", "unless", "until", "except", "after", "once", "on", "during", "before", "between"}
+_CONDITIONS = {"only", "if", "when", "unless", "until", "except", "after", "once"}
+# "Open" and "closed on Sundays" can both be true. "Bags are never checked" and "Bags are checked
+# before every match" can't, so a plain denial doesn't get these.
+_TIMES = _CONDITIONS | {"on", "during", "before", "between"}
 
 
 def squeeze(text: str) -> str:
@@ -169,7 +173,8 @@ def _counted_things(text: str, start: int, how_many: int) -> set[str]:
     things: list[str] = []
     for match in _AFTER_A_NUMBER.finditer(text, start, start + 80):
         word = match.group().lower()
-        if not word.isalpha() or len(things) == how_many:
+        # In "eight books for three weeks" the weeks belong to the three.
+        if not word.isalpha() or len(things) == how_many or (things and word in _NUMBER_WORDS):
             break
         if word not in _NOT_COUNTED:
             things.append(word.rstrip("s"))
@@ -196,9 +201,7 @@ def with_counts_in_words(text: str, counted: dict[str, set[str]]) -> str:
         number = normalize_number(match.group())
         if number not in counted:
             return match.group()
-        thing = _counted_things(text, match.end(), 1)
-        # "Children under 5." counts nothing. "One" is in most texts and shows little.
-        same = bool(thing & counted[number]) if thing else number != "1"
+        same = _counted_things(text, match.end(), 1) & counted[number]
         return _WORD_FOR[number] if same else match.group()
 
     return _PLAIN_COUNT.sub(in_words, text)
@@ -322,7 +325,7 @@ def states_the_opposite(claim: str, source: str) -> bool:
         if any({mine, theirs} & one and {mine, theirs} & other for one, other in _OPPOSITES):
             before = " ".join(claim_words[: differing[0]])
             is_verb = before and STATING_VERB.fullmatch(mine) and not mine.endswith(("ed", "den"))
-            goes_on = size < len(source_words) and source_words[size] in _CONDITIONS
+            goes_on = size < len(source_words) and source_words[size] in _TIMES
             return bool(is_verb or STATING_VERB.search(before)) and not goes_on
     if not differing or COMPARES.search(claim):
         return False

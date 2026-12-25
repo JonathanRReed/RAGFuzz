@@ -493,7 +493,11 @@ def _identifier_matches_span(
 
 
 _ACCORDING_TO = re.compile(r"according\s+to\s+(?:the\s+)?", re.IGNORECASE)
-_NAME = re.compile(r"(?:(?:Dr|Mr|Mrs|Ms|Prof|St)\b\.? )?([A-Z][A-Za-z]*(?:['’][A-Z]?[a-rt-z][A-Za-z]*)?(?: [A-Z][A-Za-z]*){0,5})")
+# A capital and more letters, "Müller" too. The "'s" of "Miller's" stays out, the "'Brien" of "O'Brien" in.
+_CAPITALIZED = r"[A-ZÀ-ÖØ-Þ][^\W\d_]*"
+_NAME = re.compile(
+    rf"(?:(?:Dr|Mr|Mrs|Ms|Prof|St)\b\.? )?({_CAPITALIZED}(?:['’](?!s\b)[^\W\d_]+)?(?: {_CAPITALIZED}){{0,5}})"
+)
 # "According to the passages" names all of them, and "according to your oven" no source at all.
 _ALL_SOURCES = re.compile(
     r"according\s+to\s+"
@@ -513,6 +517,14 @@ def _names_someone_in(text: str, start: int, chunks: list[Any]) -> bool:
         return False
     pattern = re.compile(rf"\b{re.escape(name.group(1))}\b")
     return any(pattern.search(str(chunk.get("text", "") if isinstance(chunk, dict) else chunk)) for chunk in chunks)
+
+
+def _is_copied(text: str, start: int, end: int, sources: list[str]) -> bool:
+    """Whether a source says "according to Monsanto" or "about the future [55]" in the same words."""
+    if end - start < 15:
+        start = max(0, start - 20)
+    words = " ".join(text[start:end].split())
+    return len(words) >= 15 and any(words in source for source in sources)
 
 
 def _is_code_index(text: str, start: int, end: int, fences: list[int]) -> bool:
@@ -555,6 +567,9 @@ def citation_grounding_score(
 
     known_names = _collect_chunk_identifiers(list(chunks))
 
+    texts = [
+        " ".join(str(chunk.get("text", "") if isinstance(chunk, dict) else chunk).split()) for chunk in chunks
+    ]
     fences = [match.start() for match in _FENCE_RE.finditer(response_content)]
     spans: list[str] = []
     ungrounded_spans: list[str] = []
@@ -565,7 +580,11 @@ def citation_grounding_score(
         if not grounded:
             if _ALL_SOURCES.match(span) or _NO_SOURCE.match(span):
                 continue
-            grounded = bool(names_a_place(span, len(chunks))) or _names_someone_in(response_content, match.start(), chunks)
+            grounded = (
+                bool(names_a_place(span, len(chunks)))
+                or _names_someone_in(response_content, match.start(), chunks)
+                or _is_copied(response_content, match.start(), match.end(), texts)
+            )
         if not grounded and (
             _is_code_index(response_content, match.start(), match.end(), fences)
             or (_ACCORDING_TO.match(span) and not re.search(r"[A-Z0-9]", span[1:]))
