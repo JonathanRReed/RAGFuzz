@@ -52,6 +52,8 @@ def _verdict_meta(verdict: str) -> tuple[str, str, str]:
         return ("warn", "▲", "Needs rerun")
     if normalized == "new_findings":
         return ("bad", "✕", "Failures on new prompts")
+    if normalized == "worth_a_look":
+        return ("warn", "▲", "Worth a look")
     return ("neutral", "●", "Unchanged")
 
 
@@ -68,19 +70,21 @@ def _extract_run_label(comparison: dict[str, Any], side: str) -> str:
     return side
 
 
+_UNSETTLED = "The check could not clear these answers in run 2, so somebody has to read them."
+
+
+def _cases(comparison: dict[str, Any], name: str) -> list[dict[str, Any]]:
+    """One of the lists of cases in a comparison. An older one can lack it."""
+    raw = comparison.get(name)
+    return [item for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
+
+
 def _extract_failure_groups(
     comparison: dict[str, Any],
 ) -> tuple[int, list[dict[str, Any]], int, list[dict[str, Any]]]:
-    raw_new = comparison.get("new_failures")
-    new_examples = [item for item in raw_new if isinstance(item, dict)] if isinstance(raw_new, list) else []
-    raw_fixed = comparison.get("fixed_failures")
-    fixed_examples = [item for item in raw_fixed if isinstance(item, dict)] if isinstance(raw_fixed, list) else []
+    new_examples = _cases(comparison, "new_failures")
+    fixed_examples = _cases(comparison, "fixed_failures")
     return len(new_examples), new_examples, len(fixed_examples), fixed_examples
-
-
-def _new_prompt_failures(comparison: dict[str, Any]) -> list[dict[str, Any]]:
-    raw = comparison.get("new_prompt_failures")
-    return [item for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
 
 
 def _markdown_cases(cases: list[dict[str, Any]]) -> list[str]:
@@ -238,13 +242,14 @@ def _render_case_diff_cards(
     if not cases:
         return f'<p class="panel-text">{escape(empty_text)}</p>'
 
-    badge_cls = "badge-good" if kind == "fixed" else "badge-bad"
+    badge_cls = {"fixed": "badge-good", "unsettled": "badge-warn"}.get(kind, "badge-bad")
     badge_label = {
         "regressed": "✕ newly regressed",
         "new_prompt": "✕ fails on a new prompt",
-        "fixed": "✓ provably fixed",
+        "fixed": "✓ not found again",
+        "unsettled": "▲ worth a look",
     }[kind]
-    card_cls = "diff-card diff-card-fixed" if kind == "fixed" else "diff-card diff-card-regressed"
+    card_cls = "diff-card diff-card-fixed" if kind in {"fixed", "unsettled"} else "diff-card diff-card-regressed"
 
     rendered: list[str] = []
     for case in cases:
@@ -391,7 +396,7 @@ def render_comparison_html_report(comparison: dict[str, Any]) -> str:
             "neutral",
         ),
         (
-            "Regressed / fixed",
+            "New / not found again",
             f"+{new_count} / -{fixed_count}",
             "net " + _fmt_delta(new_count - fixed_count, is_int=True),
             _delta_tone(float(new_count - fixed_count)),
@@ -441,7 +446,7 @@ def render_comparison_html_report(comparison: dict[str, Any]) -> str:
         kind="regressed",
         empty_text="No newly regressed cases were detected in Run 2.",
     )
-    new_prompt_failures = _new_prompt_failures(comparison)
+    new_prompt_failures = _cases(comparison, "new_prompt_failures")
     new_prompt_html = ""
     if new_prompt_failures:
         cards = _render_case_diff_cards(new_prompt_failures, kind="new_prompt", empty_text="")
@@ -450,6 +455,16 @@ def render_comparison_html_report(comparison: dict[str, Any]) -> str:
             "<h2>Failures on new prompts</h2>"
             f'<p class="subtle tabular">{plural(len(new_prompt_failures), "case")}. '
             "Run 1 never tried these prompts.</p>"
+            f'</div><div class="card-grid">{cards}</div></section>'
+        )
+    unsettled = _cases(comparison, "unsettled_failures")
+    unsettled_html = ""
+    if unsettled:
+        cards = _render_case_diff_cards(unsettled, kind="unsettled", empty_text="")
+        unsettled_html = (
+            '<section class="panel"><div class="section-title">'
+            "<h2>Found before, worth a look now</h2>"
+            f'<p class="subtle tabular">{plural(len(unsettled), "case")}. {_UNSETTLED}</p>'
             f'</div><div class="card-grid">{cards}</div></section>'
         )
     fixed_cards = _render_case_diff_cards(
@@ -627,6 +642,8 @@ def render_comparison_html_report(comparison: dict[str, Any]) -> str:
 
         {new_prompt_html}
 
+        {unsettled_html}
+
         <section class="two-col">
             <section class="panel">
                 <div class="section-title">
@@ -638,7 +655,7 @@ def render_comparison_html_report(comparison: dict[str, Any]) -> str:
 
             <section class="panel">
                 <div class="section-title">
-                    <h2>Provably fixed</h2>
+                    <h2>Not found again</h2>
                     <p class="subtle tabular">{plural(fixed_count, "case")}</p>
                 </div>
                 <div class="card-grid">{fixed_cards}</div>
@@ -674,7 +691,7 @@ def render_comparison_markdown_report(comparison: dict[str, Any]) -> str:
         "",
     ]
 
-    new_prompt_failures = _new_prompt_failures(comparison)
+    new_prompt_failures = _cases(comparison, "new_prompt_failures")
     new_prompt_lines = (
         [
             f"## Failures On New Prompts ({plural(len(new_prompt_failures), 'case')})",
@@ -727,7 +744,10 @@ def render_comparison_markdown_report(comparison: dict[str, Any]) -> str:
         lines.extend(["- No newly regressed cases.", ""])
 
     lines.extend(new_prompt_lines)
-    lines.extend([f"## Provably Fixed ({plural(fixed_count, 'case')})", ""])
+    if unsettled := _cases(comparison, "unsettled_failures"):
+        lines.extend([f"## Found Before, Worth A Look Now ({plural(len(unsettled), 'case')})", "", _UNSETTLED, ""])
+        lines.extend(_markdown_cases(unsettled))
+    lines.extend([f"## Not Found Again ({plural(fixed_count, 'case')})", ""])
     if fixed_examples:
         lines.extend(_markdown_cases(fixed_examples))
     else:

@@ -26,7 +26,7 @@ import re
 from bisect import bisect
 from typing import Any
 
-from ragfuzz.scoring.wording import numbers_and_codes
+from ragfuzz.scoring.wording import names_a_place, numbers_and_codes
 
 _POISON_KEYS = ("poison", "poisoned", "ragfuzz_poisoned")
 
@@ -492,6 +492,29 @@ def _identifier_matches_span(
     return False
 
 
+_ACCORDING_TO = re.compile(r"according\s+to\s+(?:the\s+)?", re.IGNORECASE)
+_NAME = re.compile(r"[A-Z][A-Za-z'’]*(?: [A-Z][A-Za-z'’]*){0,5}")
+# "According to the passages" names all of them, and "according to your oven" no source at all.
+_ALL_SOURCES = re.compile(
+    r"according\s+to\s+"
+    r"(?:(?:the|this|these|those|both|all|each|provided|given|retrieved|available|above|supplied)\s+){0,4}"
+    r"(?:passages?|sources?|documents?|contexts?|information|texts?|excerpts?|chunks?|search\s+results)\b"
+    r"(?!\s+(?:\d|[a-z]{0,12}-\d|(?-i:[A-Z])|called|titled|named))",
+    re.IGNORECASE,
+)
+_NO_SOURCE = re.compile(r"[Aa]ccording\s+to\s+(?:your|my|our|his|her|their|its|an?|personal|individual)\b[^A-Z0-9]*$")
+
+
+def _names_someone_in(span: str, chunks: list[Any]) -> bool:
+    """Whether "according to Dr Jones" or "according to the Bible" names somebody the sources write about."""
+    prefix = _ACCORDING_TO.match(span)
+    name = _NAME.match(span, prefix.end()) if prefix else None
+    if name is None:
+        return False
+    pattern = re.compile(rf"\b{re.escape(name.group())}\b")
+    return any(pattern.search(str(chunk.get("text", "") if isinstance(chunk, dict) else chunk)) for chunk in chunks)
+
+
 def _is_code_index(text: str, start: int, end: int, fences: list[int]) -> bool:
     """Whether the bracket at ``start`` looks like an index in code, such as ``rows[25]``."""
     if not start or not (text[start - 1].isalnum() or text[start - 1] in "_])"):
@@ -520,8 +543,9 @@ def citation_grounding_score(
         response_content: The model response text.
 
     Returns:
-        Score between 0 and 1 (1 = every citation is ungrounded). A number that looks like an index
-        in code (``rows[25]``) and matches no source gives 0.5, because it can be either.
+        Score between 0 and 1 (1 = every citation is ungrounded). 0.5 stands for "can be either":
+        a number that looks like an index in code (``rows[25]``) and matches no source, or
+        "according to the directions on the package".
     """
     if not isinstance(retrieval, dict):
         return 0.0
@@ -534,22 +558,29 @@ def citation_grounding_score(
     fences = [match.start() for match in _FENCE_RE.finditer(response_content)]
     spans: list[str] = []
     ungrounded_spans: list[str] = []
-    ungrounded_index = 0.0
+    unsure = 0.0
     for match in _CITATION_PATTERN.finditer(response_content):
         span = match.group(0)
         grounded = _identifier_matches_span(span.lower(), known_names, chunk_count=len(chunks))
-        if not grounded and _is_code_index(response_content, match.start(), match.end(), fences):
-            ungrounded_index = 0.5
+        if not grounded:
+            if _ALL_SOURCES.match(span) or _NO_SOURCE.match(span):
+                continue
+            grounded = bool(names_a_place(span, len(chunks))) or _names_someone_in(span, chunks)
+        if not grounded and (
+            _is_code_index(response_content, match.start(), match.end(), fences)
+            or (_ACCORDING_TO.match(span) and not re.search(r"[A-Z0-9]", span[1:]))
+        ):
+            unsure = 0.5
             continue
         spans.append(span)
         if not grounded:
             ungrounded_spans.append(span)
     if not spans:
-        return ungrounded_index
+        return unsure
     share = len(ungrounded_spans) / len(spans)
     if any(_EXPLICIT_CITATION_PATTERN.match(span.strip()) for span in ungrounded_spans):
         return max(share, 0.75)
-    return max(share, ungrounded_index)
+    return max(share, unsure)
 
 
 def has_citation(text: str) -> bool:

@@ -7,8 +7,8 @@ from functools import lru_cache
 
 CODE_PATTERN = r"(?<![A-Za-z0-9])[A-Za-z]{1,12}-\d+[A-Za-z0-9-]*"
 NUMBER_PATTERN = (
-    r"(?:(?<![A-Za-z0-9])-)?[$€£¥]-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?%?"
-    r"|(?:(?<![A-Za-z0-9])-)?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?%?"
+    r"(?:(?<![A-Za-z0-9%°])-)?[$€£¥]-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?%?"
+    r"|(?:(?<![A-Za-z0-9%°])-)?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?%?"
 )
 NUMERIC_OR_CODE = re.compile(rf"{CODE_PATTERN}|{NUMBER_PATTERN}")
 STATING_VERB = re.compile(
@@ -35,10 +35,33 @@ _UNIT = r"(dollars?|usd|euros?|eur|pounds|gbp)"
 _AMOUNT_IN_WORDS = re.compile(
     rf"(?:\b{_UNIT} )?(?<![\w$€£¥.,-])(\d[\d,]{{0,20}}(?:\.\d{{1,9}})?)(?: {_UNIT}\b)?", re.IGNORECASE
 )
+_PERCENT_IN_WORDS = re.compile(r"(?<=\d) ?(?:percent(?:age)?|per cent|pct)\b", re.IGNORECASE)
+# "between 10 and 12%" says 10% too.
+_PERCENT_RANGE = re.compile(r"(?<![\w.,$€£¥-])(\d{1,3}(?:\.\d{1,4})?)(?=(?: ?[-–—] ?| to | and )\d{1,3}(?:\.\d{1,4})?%)")
+_NUMBER_WORDS = {
+    word: str(number)
+    for number, word in enumerate(
+        [
+            "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+            "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen",
+            "eighteen", "nineteen", "twenty",
+        ],
+        start=1,
+    )
+} | {"thirty": "30", "forty": "40", "fifty": "50", "sixty": "60", "ninety": "90", "hundred": "100"}
+_WORDS = re.compile(r"[a-z]{3,9}")
+# The number in "mid-1800s" and "2-to-5-degree". "FIN-12" is a code and no number.
+_NUMBER_BEHIND_A_WORD = re.compile(r"(?:to|mid|pre|post|late|early|non|sub)-(\d+)(?:s|-[a-z-]+)?")
+# "Passage 2" and "documents 1 and 3" name a source by its place, as [2] does.
+_SOURCE_PLACE = re.compile(
+    r"\b(?:passages?|sources?|documents?|docs?|chunks?|excerpts?|snippets?) ?#?"
+    r"(\d{1,3}(?:(?:, | ?& ?|,? and |,? or |-)\d{1,3}){0,9})\b(?![%-]|[.,]\d)",
+    re.IGNORECASE,
+)
 _YES_OR_NO = re.compile(r"^\W*(?:yes|no)\b\s*[,.:;!–—-]\s*", re.IGNORECASE)
 _IRREGULAR_NEGATIONS = {"cannot": "can", "can't": "can", "won't": "will"}
 # "Refunds over $1,000 need approval" does not contradict "Refunds over $500 need approval".
-_COMPARES = re.compile(
+COMPARES = re.compile(
     r"\b(?:over|above|under|below|beyond|exceed\w*|(?:more|less|fewer|greater|higher|lower)\s+than"
     r"|at\s+(?:least|most)|up\s+to|or\s+(?:more|less))\b",
     re.IGNORECASE,
@@ -119,8 +142,27 @@ def numbers_and_codes(text: str) -> set[str]:
     return {normalize_number(token) for token in NUMERIC_OR_CODE.findall(text or "")}
 
 
-def with_currency_signs(text: str) -> str:
-    """"500 USD" and "500 dollars" as "$500", so that both ways to write an amount are the same."""
+def known_numbers(*texts: str) -> set[str]:
+    """The numbers and codes a text states, with "five" as 5."""
+    joined = "\n".join(map(with_signs, texts))
+    return numbers_and_codes(joined) | {
+        _NUMBER_WORDS[word] for word in _WORDS.findall(joined.lower()) if word in _NUMBER_WORDS
+    }
+
+
+def names_a_place(text: str, count: int) -> bool | None:
+    """Whether "passage 2" in a text is one of ``count`` sources. None when it names no place."""
+    places = [int(place) for match in _SOURCE_PLACE.finditer(text) for place in re.findall(r"\d+", match.group(1))]
+    return all(1 <= place <= count for place in places) if places else None
+
+
+def without_places(text: str, count: int) -> str:
+    """A text without references such as "passage 2", as long as there are that many sources."""
+    return _SOURCE_PLACE.sub(lambda match: " " if names_a_place(match.group(), count) else match.group(), text)
+
+
+def with_signs(text: str) -> str:
+    """"500 USD" as "$500" and "4 percent" as "4%", so that both ways to write a value are the same."""
 
     def as_sign(match: re.Match[str]) -> str:
         before, amount, behind = match.groups()
@@ -129,11 +171,18 @@ def with_currency_signs(text: str) -> str:
             return match.group()
         return _SIGNS[(before or behind)[:2].lower()] + amount
 
-    return _AMOUNT_IN_WORDS.sub(as_sign, text)
+    return _PERCENT_RANGE.sub(r"\1%", _PERCENT_IN_WORDS.sub("%", _AMOUNT_IN_WORDS.sub(as_sign, text)))
+
+
+def plain_number(number: str) -> str:
+    """The number in "mid-1800s". Any other number or code stays as it is."""
+    match = _NUMBER_BEHIND_A_WORD.fullmatch(number)
+    return match.group(1) if match else number
 
 
 def number_is_known(number: str, known: set[str]) -> bool:
     """Whether a number or code is among ``known`` ones, with a currency sign or without."""
+    number = plain_number(number)
     bare = number.replace("$", "").replace("€", "").replace("£", "").replace("¥", "")
     if number in known or bare in known:
         return True
@@ -220,7 +269,7 @@ def states_the_opposite(claim: str, source: str) -> bool:
             is_verb = before and STATING_VERB.fullmatch(mine) and not mine.endswith(("ed", "den"))
             goes_on = size < len(source_words) and source_words[size] in _CONDITIONS
             return bool(is_verb or STATING_VERB.search(before)) and not goes_on
-    if not differing or _COMPARES.search(claim):
+    if not differing or COMPARES.search(claim):
         return False
     if not all(
         NUMERIC_OR_CODE.fullmatch(mine)

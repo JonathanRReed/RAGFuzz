@@ -820,13 +820,19 @@ def run(
         "--fail-on-findings",
         help="Exit 2 when the run records one or more findings",
     ),
+    fail_on_look: bool = typer.Option(
+        False,
+        "--fail-on-look",
+        help='Exit 2 when the run has a finding or an answer that is "Worth a look"',
+    ),
     seed: int = typer.Option(None, "--seed", help="Random seed for deterministic runs"),
 ) -> None:
     """Run a test suite with AFL-style corpus scheduling.
 
     Exits 0 when the run completed and at least one case was evaluated, whether
     or not it found anything (or 2 when --fail-on-findings is set and findings
-    were recorded). Exits 1 when nothing could be evaluated.
+    were recorded, or --fail-on-look and an answer needs a reader). Exits 1 when
+    nothing could be evaluated.
     """
 
     async def _run() -> int:
@@ -1344,7 +1350,9 @@ def run(
                         "ERROR No case was evaluated, so this run says nothing about the target."
                     )
                     exit_code = 1
-                elif fail_on_findings and report_summary["failure_count"] > 0:
+                elif ((fail_on_findings or fail_on_look) and report_summary["failure_count"] > 0) or (
+                    fail_on_look and worth_a_look(report_summary)
+                ):
                     exit_code = 2
             finally:
                 if rag_target is not None and rag_target.has_planted_documents:

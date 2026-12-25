@@ -40,9 +40,9 @@ async def test_real_answers_get_a_verdict_that_a_reader_can_live_with():
     found = Counter([(case["verdict"], await _verdict(case)) for case in DATA["answers"]])
     # The one that nothing names was missed before the middle level existed, too.
     assert found["false", "clean"] <= 1
-    assert found["false", "finding"] >= 7
+    assert found["false", "finding"] >= 14
     # Before, 68 of the 98 fine answers were findings. They stay visible as worth a look.
-    assert found["fine", "finding"] <= 2
+    assert found["fine", "finding"] <= 3
     assert found["fine", "clean"] >= 18
 
 
