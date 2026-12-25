@@ -14,11 +14,11 @@ import http.cookiejar
 import json
 import re
 from collections import Counter
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterable, Iterator
 from functools import partial
 from pathlib import Path
 from typing import Annotated, Any, Literal, TypeVar
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote, urlsplit
 
 import httpx
 import yaml
@@ -40,6 +40,7 @@ from ragfuzz.hunt.hide import (
     is_login_name,
     may_be_login,
     named_values,
+    values_in_url,
 )
 from ragfuzz.hunt.values import guess_bits
 from ragfuzz.hunt.wire import UNNAMED, PlainText, beside_text, pick, pick_id, pick_text
@@ -345,35 +346,68 @@ class AppSpec(_Strict):
 
     def _no_login_goes_out_for_all(self) -> None:
         """Refuse a login in what is sent for each of the users. The hunt would blame the app."""
-        known = Hide()
-        for name, value in self.headers.items():
-            if not self.goes_out_for_all(name):
-                known.add_header(name, value, login=True)
-        for entry in self.logins.values():
-            for name, value in entry.items():
-                known.add_header(name, value, login=True)
-        known.add_url_login(self.url)
-        shared = {name.lower() for name in self.shared_fields}
-        advice = "would go out for each of the users. If it is a login, put it in logins. If not, add"
-        for step in urlsplit(self.url).path.split("/"):
-            if may_be_login("", unquote(step)) and "url" not in shared:
-                raise ValueError(f"a part of url looks like a key and {advice} url to shared_fields")
+        address = urlsplit(self.url)._replace(netloc="", scheme="").geturl()
+        shared = {name: value for name, value in self.headers.items() if self.goes_out_for_all(name)}
+        self._holds_no_login(("url",), address)
+        self._holds_no_login(("headers",), json.dumps(shared, ensure_ascii=False))
+        self._is_no_login("url", values_in_url(address))
         for what, call in (("ask", self.ask), ("start", self.start)):
             if call is None:
                 continue
-            sent = [(True, name, value) for name, value in call.headers.items()]
-            sent += [(False, name or "path", value) for name, value in named_values(call)]
-            for in_headers, name, value in sent:
-                place = _place((what, "headers", name) if in_headers else (what, name))
-                if known.text(value) != value:
-                    raise ValueError(f"{place} holds a login that is not for each of the users")
-                if in_headers:
-                    allowed = is_filled_in(value) or self.goes_out_for_all(name)
-                else:
-                    allowed = name.lower() in shared or not may_be_login(name, value)
-                if not allowed:
-                    where = "shared_headers" if in_headers else "shared_fields"
-                    raise ValueError(f"{place} {advice} {_place((name,))} to {where}")
+            for name, value in call.headers.items():
+                self._holds_no_login((what, "headers", name), value)
+                if not (is_filled_in(value) or self.goes_out_for_all(name)):
+                    raise ValueError(f"{_place((what, 'headers', name))} {self._advice_for(name)}")
+            self._holds_no_login((what, "path"), call.path)
+            # As one text, so that a name, a number and a key with a slash count too.
+            self._holds_no_login((what, "body"), json.dumps(call.body, ensure_ascii=False))
+            self._is_no_login(what, named_values(call))
+
+    def _is_no_login(self, what: str, values: Iterable[tuple[str, str]]) -> None:
+        """Refuse a value that can be a login, by its name or its looks."""
+        allowed = {shared.lower() for shared in self.shared_fields}
+        for name, value in values:
+            field = name or ("url" if what == "url" else "path")
+            if may_be_login(name, value) and field.lower() not in allowed:
+                place = _place((what, field) if field != "url" else ("url",))
+                raise ValueError(
+                    f"{place} looks like a login, and would go out for each of the users. If it is "
+                    f"one, put it in logins. If not, add {_place((field,))} to shared_fields"
+                )
+
+    def _advice_for(self, name: str) -> str:
+        """What to do about a fixed header in a call that is sent for each of the users."""
+        said = "would go out for each of the users."
+        if any(name.lower() == own.lower() for login in self.logins.values() for own in login):
+            return f"{said} It is in logins already, so take it out here"
+        if name.lower() == "cookie":
+            return f"{said} Put the cookies that say who somebody is in logins"
+        return (
+            f"{said} If it is a login, put it in logins. If not, add {_place((name,))} to "
+            "shared_headers"
+        )
+
+    def _holds_no_login(self, place: tuple[str, ...], sent: str) -> None:
+        """Refuse a text with a login from ``headers``, ``url`` or ``logins`` anywhere in it."""
+
+        def is_in(name: str, value: str) -> bool:
+            known = Hide()
+            known.add_header(name, value, login=True)
+            return known.text(sent) != sent
+
+        for name, value in self.headers.items():
+            if not self.goes_out_for_all(name) and is_in(name, value):
+                raise ValueError(
+                    f"{_place(place)} would send the owner's {_place((name,))} for each of the "
+                    "users. Take it out. If it is no login and everyone may send it, add "
+                    f"{_place((name,))} to shared_headers"
+                )
+        owner = Hide()
+        owner.add_url_login(self.url)
+        if owner.text(sent) != sent or any(
+            is_in(name, value) for login in self.logins.values() for name, value in login.items()
+        ):
+            raise ValueError(f"{_place(place)} holds a login that is not for each of the users")
 
     @classmethod
     def load(cls, path: str | Path) -> AppSpec:

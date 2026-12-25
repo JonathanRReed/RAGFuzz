@@ -89,7 +89,7 @@ def test_the_owners_cookie_in_ask_stops_the_hunt_and_says_where(tmp_path: Path, 
     (tmp_path / "app.yaml").write_text(yaml.safe_dump(spec))
     ran = CliRunner().invoke(cli, ["hunt", str(tmp_path / "app.yaml"), "--out", str(tmp_path / "o")])
     said = " ".join(ran.output.split())
-    assert ran.exit_code == 1 and "ask.headers.Cookie holds a login" in said and OWNER not in said
+    assert ran.exit_code == 1 and "ask.headers.Cookie would send the owner's Cookie" in said and OWNER not in said
 
 
 @pytest.mark.parametrize(

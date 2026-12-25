@@ -128,9 +128,9 @@ A few headers hold no login and go out for everyone: `Accept`, `Accept-Charset`,
 
 What you write in `ask` and `start` goes out for everyone. A key in there would make a healthy app look as if it leaks, so with `logins` RAGFuzz stops when it sees one of these:
 
-- A value from `headers`, `url` or `logins`, wherever it is.
-- A fixed header, unless it's one of those above or in `shared_headers`. `Bearer {user}` and `sid={session}` are filled in for each user, so they're fine. `key=abc; sid={session}` isn't.
-- A field in the path or body with a name such as `api_key`, or any value that looks like a random key. If everyone really shares it, add the name of the field to `shared_fields`. Use `path` or `url` for a step in one of those.
+- A value from `headers` or `logins`, or the name and password in `url`, wherever it is. That includes the rest of `url`.
+- A fixed header, unless it's one of those above or in `shared_headers`. `Bearer {user}` and `sid={session}` are filled in for each user, so they're fine. A cookie such as `lang=en` beside them is too. `key=abc; sid={session}` isn't.
+- A field in the path, the body or `url` with a name such as `api_key`, or any value that looks like a random key. If everyone really shares it, add the name of the field to `shared_fields`. Use `path` or `url` for a step in one of those.
 
 It can't recognise a key that's one plain word, so don't put one there. `recheck` refuses a finding without a user when the app file uses `logins`.
 

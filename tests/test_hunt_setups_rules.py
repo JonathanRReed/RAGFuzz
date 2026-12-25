@@ -71,7 +71,7 @@ def test_a_login_in_the_question_call_is_refused_when_people_have_their_own():
         return AppSpec.model_validate({**SPEC, **LOGINS, "ask": call, **changes})
 
     for name in ("Authorization", "X-Unheard-Of"):
-        with pytest.raises(ValueError, match="put it in logins"):
+        with pytest.raises(ValueError, match="in logins"):
             load({name: "Bearer owner-key"})
     load({"Accept": SSE, "X-Who": "{user}"})
     load({"X-Region": "eu"}, shared_headers=["X-Region"])

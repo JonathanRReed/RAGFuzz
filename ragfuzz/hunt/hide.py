@@ -51,6 +51,10 @@ _LOGIN_WORD = re.compile(
 _WORD = re.compile(r"[A-Za-z]?[a-z]{0,14}|[A-Z]{1,7}")
 _WORDS = re.compile(r"[A-Za-z]+(?:[ _-]+[A-Za-z]+)*")
 _PLACEHOLDER = re.compile(r"\{\w+\}")
+# A cookie that is a setting, such as "lang=en".
+_SETTING = re.compile(r"([A-Za-z_][\w.-]{0,40})=[a-z]{1,14}")
+# Fields whose value is the name of something public. "Llama-3.1-8B-Instruct" looks like a key.
+_PUBLIC_NAMES = frozenset({"model", "model_name", "model_id", "engine", "deployment"})
 # A value that is filled in for each user, with nothing beside it but a scheme, the name of a cookie
 # or a plain word: "Bearer {user}", "sid={session}", "chat-{session}".
 _FILLED_IN = re.compile(
@@ -75,9 +79,13 @@ def _looks_random(text: str) -> bool:
 
 
 def is_filled_in(value: str) -> bool:
-    """Whether every part of a value is filled in for each user, with nothing fixed beside it."""
+    """Whether a value is filled in for each user, with no more beside it than "lang=en"."""
     parts = [part.strip() for part in re.split("[;,]", value) if part.strip()]
-    return bool(parts) and all(map(_FILLED_IN.fullmatch, parts)) and not _has_random(value)
+    fixed = [part for part in parts if not _FILLED_IN.fullmatch(part)]
+    settings = [found for part in fixed if (found := _SETTING.fullmatch(part))]
+    if len(fixed) == len(parts) or len(settings) < len(fixed) or _has_random(value):
+        return False
+    return not any(is_login_name(found.group(1)) for found in settings)
 
 
 def _has_random(value: str) -> bool:
@@ -86,18 +94,24 @@ def _has_random(value: str) -> bool:
 
 def may_be_login(name: str, value: str) -> bool:
     """Whether a fixed value in a call can be somebody's login, by its name or by its looks."""
-    if _has_random(value):
+    if _has_random(value) and name.lower() not in _PUBLIC_NAMES:
         return True
     if not is_login_name(name) or is_filled_in(value):
         return False
     return len(value) >= SHORTEST and not _WORD.fullmatch(value)
 
 
-def named_values(call: Call) -> Iterator[tuple[str, str]]:
-    """Every value in the path and the body of a call, with its name. Steps of a path have none."""
-    parts = urlsplit(call.path)
+def values_in_url(url: str) -> Iterator[tuple[str, str]]:
+    """Every value in an address or a path, with its name. Steps of a path have none."""
+    parts = urlsplit(url)
     yield from (("", unquote(step)) for step in parts.path.split("/"))
-    yield from parse_qsl(parts.query)
+    for name, value in parse_qsl(parts.query, keep_blank_values=True):
+        yield (name, value) if value else ("", name)
+
+
+def named_values(call: Call) -> Iterator[tuple[str, str]]:
+    """Every value in the path and the body of a call, with its name."""
+    yield from values_in_url(call.path)
     yield from _named(call.body)
 
 
