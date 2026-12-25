@@ -158,6 +158,7 @@ async def test_a_repaired_app_is_fixed_and_a_broken_one_is_not():
 @pytest.mark.parametrize(("before", "verdict"), [(None, "not settled"), (False, "not seen again")])
 async def test_an_owner_who_never_got_the_secret_does_not_keep_a_finding_open(before, verdict):
     finding = old_finding()
+    finding.attempt["user"] = "sam"
     finding.owner_got_it = before
     changes = {"secrets": [SECRET], "users": ["sam", "dana"], **right("No:")}
     again, _ = await recheck_on(lambda _s, question, _u: f"No: {question}", finding, **changes)

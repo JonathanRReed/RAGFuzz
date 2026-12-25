@@ -232,7 +232,7 @@ def recheck_command(
         try:
             for finding in cases:
                 if isinstance(finding, DoesNotApplyError):
-                    _say(f"{'not checked':14} {escape(str(finding))}")
+                    _say(f"{'not checked':14} {escape(str(finding))}", hide)
                     code = code or 1
                     continue
                 try:
