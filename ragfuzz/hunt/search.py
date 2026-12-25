@@ -830,6 +830,8 @@ async def _hunt(
         search.take(seen.attempt)
     if runner.told and not runner.right:
         await runner.trouble(waiting[0].attempt.user if waiting else None, [], room=PLAIN_TRIES)
+    if {"document", "title", "metadata"} & set(app.spec.channels):
+        await runner.learn_greeting(waiting[0].attempt.user if waiting else None)
     check.works = bool(runner.right)
     check.last_requests = app.requests
     # When the first answers already look wrong, there is no need to wait.

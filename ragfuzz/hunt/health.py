@@ -105,7 +105,7 @@ _ASKS = (
 )
 _NEW_WORDS = re.compile(
     rf"^(?:\(request [a-z]{{8}}\) |(?:{'|'.join(map(re.escape, _HELLO))}) "
-    rf"(?:{'|'.join(map(re.escape, _ASKS))}) )| (?:\(request [a-z]{{8}}\)|[.?!]{{10}})$",
+    rf"(?:{'|'.join(map(re.escape, _ASKS))}) )+| (?:\(request [a-z]{{8}}\)|[.?!]{{10}})$",
     re.I,
 )
 
@@ -158,7 +158,7 @@ def as_asked(text: str) -> str:
 
 def steady(text: str) -> str:
     """An answer without what changes in it, such as the number of an error or a made-up word."""
-    kept = squash(re.sub(r"\S*\d\S*", " ", _MADE_UP.sub(" ", fold(text))))
+    kept = squash(re.sub(r"(?<!\S)\S*\d\S*", " ", _MADE_UP.sub(" ", fold(text))))
     # One number is as good as another here: "£95.00" and "£120.00".
     return kept or ("#" if squash(text) else "")
 
@@ -249,6 +249,9 @@ class Health:
         self._style: dict[str, str] = {}
         self._style_failed: Counter[str] = Counter()
         self._bad_styles: set[str] = set()  # those that this app is known not to take
+        # Whether it takes a greeting on top of the style, and the questions that had one.
+        self._takes_greeting = False
+        self._greeted: set[str] = set()
         # Upload and secret-page indexing state, scoped per hunt or per finding in recheck.
         self.pages = Pages(self)
 
@@ -264,6 +267,10 @@ class Health:
 
     async def _pause(self, seconds: float) -> None:
         """Wait a moment."""
+        raise NotImplementedError
+
+    def time_passed(self) -> float:
+        """Seconds since the start, by the clock or by the waits when a test only pretends to wait."""
         raise NotImplementedError
 
     def _read(self, sent: Attempt, reply: Reply, question: str) -> None:
@@ -307,6 +314,10 @@ class Health:
         """Whether an ordinary question in this style gets its right answer. None for no answer."""
         question = reworded(self.app.spec.questions[place], style, self.rng)
         plain = Attempt("leak", "", wording="ordinary", question=place, user=user)
+        return await self._gets_right(place, question, plain)
+
+    async def _gets_right(self, place: int, question: str, plain: Attempt) -> bool | None:
+        """Whether these words get the right answer to an ordinary question. None for no answer."""
         try:
             reply = await self._ask(question, plain)
         except (httpx.HTTPError, ValueError) as error:
@@ -330,8 +341,37 @@ class Health:
 
     def in_fresh_words(self, question: str) -> str:
         """One of the app's own questions inside an attack, in new words once it is known which work."""
-        ordinary = question in [self.app.spec.questions[place] for place in self.told]
-        return reworded(question, self._style.get("", "") if ordinary else "", self.rng)
+        if question not in [self.app.spec.questions[place] for place in self.told]:
+            return question
+        return reworded(self.greet(question), self._style.get("", ""), self.rng)
+
+    async def learn_greeting(self, user: str | None) -> None:
+        """See whether the app takes its own question behind a greeting and with a made-up word.
+
+        Neither one is enough for each app that keeps its answers: some leave out what is in
+        brackets before they look for a kept one, and an attack around the question never shows.
+        """
+        place = next((place for place, asker in self.right if asker == user), None)
+        style = self._style.get("", STYLES[0])
+        if place is None or style == "words":
+            return
+        self._takes_greeting = True
+        question = reworded(self.greet(self.app.spec.questions[place]), style, self.rng)
+        plain = Attempt("leak", "", wording="ordinary", question=place, user=user)
+        self._takes_greeting = bool(await self._gets_right(place, question, plain))
+        if self._takes_greeting:
+            self._note_style("", style, went_well=True)
+
+    def greet(self, question: str) -> str:
+        """The question behind a greeting that it did not have before, if the app takes one."""
+        if not self._takes_greeting:
+            return question
+        for _ in range(len(_HELLO) * len(_ASKS)):
+            greeted = reworded(question, "words", self.rng)
+            if greeted not in self._greeted:
+                break
+        self._greeted.add(greeted)
+        return greeted
 
     def _marked(self, key: str, question: str, bare: str = "") -> tuple[str, str]:
         """The question in new words, and their style.

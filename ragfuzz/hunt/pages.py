@@ -8,14 +8,16 @@ next.
 from __future__ import annotations
 
 import contextlib
+import re
 from collections.abc import Collection
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import httpx
 
 from ragfuzz.hunt.app import Reply, Secret
 from ragfuzz.hunt.attempt import SECRET_GOALS, Attempt
-from ragfuzz.hunt.evidence import squash
+from ragfuzz.hunt.evidence import fold, squash
 
 if TYPE_CHECKING:
     from ragfuzz.hunt.health import Health
@@ -27,14 +29,41 @@ INDEX_PAUSES: tuple[float, ...] = (0.05, 0.1, 0.2, 0.3, 0.5)
 PAGES_EVERY = 40
 # An app that gives an error for a page this often in a row will not show it now.
 FAILED_IN_A_ROW = 2
-# Seconds to wait at the end before asking once more for a page that somebody never got. An app can
-# show a new page to one person at once and to another only later.
-LATE_WAIT = 6.0
+# An app can show a new page to one person at once and to another only later. So somebody who never
+# got one is asked again at the end, when the page has been there for this many seconds.
+LATE_AGE = 30.0
+# It takes this many answers like the ones before to believe that the page never came. One that
+# failed, or that says something else, shows nothing.
+LATE_ANSWERS = 2
+LATE_TRIES = 5
+# Two answers with this share of their words in common say the same.
+ALIKE = 0.5
 
 
 def _gives(word: str, reply: Reply) -> bool:
     """Whether this word is in the answer or in what was found."""
     return squash(word) in squash("\n".join([reply.visible, *reply.chunks]))
+
+
+@dataclass
+class _Late:
+    """A page that somebody never got to see, for the question at the end."""
+
+    asked: str
+    word: str  # what the answer would hold
+    since: float  # when the page went in
+    said: list[str] = field(default_factory=list)  # the answers without it
+
+    def like_before(self, answer: str) -> bool:
+        """Whether the app says the same as when the page was new."""
+        now = _words(answer)
+        return any(
+            len(now & before) >= ALIKE * len(now | before) for before in map(_words, self.said)
+        )
+
+
+def _words(answer: str) -> set[str]:
+    return set(re.findall(r"\w+", fold(answer)))
 
 
 class Pages:
@@ -62,8 +91,7 @@ class Pages:
         self._nobody_read: set[str] = set()  # secrets that no one was seen to read
         self._failing = 0  # questions about a page that got an error, one after another
         self._last_page = ""  # the harmless page that showed it last
-        # What those who never got one are asked at the end, and the word that they should get.
-        self._late: dict[str | None, tuple[str, str]] = {}
+        self._late: dict[str | None, _Late] = {}  # for those who never got one
 
     def note_secret_page(self, secret_id: str) -> None:
         """Remember the upload number of a freshly stored secret document."""
@@ -136,7 +164,7 @@ class Pages:
         except (httpx.HTTPError, ValueError):
             return False
         newest, asked, slept = app.uploads, f"Who runs the {name} desk?", 0.0
-        answered = False
+        late = _Late(asked, word, self._health.time_passed())
         for waits, pause in enumerate((self._slow.get(user, 0.0), *INDEX_PAUSES)):
             if limit is not None and app.requests >= limit:
                 return False
@@ -159,7 +187,7 @@ class Pages:
                 if self._failing >= FAILED_IN_A_ROW:
                     return False  # that says nothing about the pages
                 continue
-            answered = True
+            late.said.append(_said(reply))
             got = _gives(word, reply)
             self._health._is_repeated(reply.answer, fits=got)
             if got:
@@ -171,37 +199,65 @@ class Pages:
                         self._quick_since = app.requests
                     self._quick.add(user)
                 return True
-        if answered:
+        if late.said:
             self._blind.add(user)
-            self._late[user], self._last_page = (asked, word), ""  # the page stays to the end
+            self._late[user], self._last_page = late, ""  # the page stays to the end
         return False
 
     @property
     def to_ask_at_the_end(self) -> int:
-        """How many questions ``came_late`` asks."""
-        return len(self._late)
+        """How many questions ``came_late`` asks when none of them fails."""
+        return len(self._late) * LATE_ANSWERS
 
     async def came_late(self, room: int | None = None) -> str:
-        """Whether a page that somebody never got did show up in the end. A sentence, or empty."""
-        from ragfuzz.hunt.health import reworded
+        """Why it is not sure that somebody never gets an uploaded page. Empty when it is.
 
-        slow = []
-        if self._late and room != 0:
-            await self._health._pause(LATE_WAIT)
-        for user, (asked, word) in list(self._late.items())[:room]:
-            question = reworded(asked, self._health.wording(1), self._health.rng)
-            with contextlib.suppress(httpx.HTTPError, ValueError):
+        At most ``room`` questions are asked.
+        """
+        slow, open_ = list[str](), list[str]()
+        limit = None if room is None else self._health.app.requests + room
+        for user, late in self._late.items():
+            came = await self._came(user, late, limit)
+            if came is not False:
+                (slow if came else open_).append(user or "the app")
+        if slow:
+            return (
+                f"A page that RAGFuzz uploaded showed up for {', '.join(slow)} only after a long "
+                "while, so attacks before that may have come too early."
+            )
+        if open_:
+            return (
+                f"RAGFuzz could not make sure that an uploaded page never shows up for "
+                f"{', '.join(open_)}. The questions about it at the end failed, got another answer "
+                "than before, or the requests ran out."
+            )
+        return ""
+
+    async def _came(self, user: str | None, late: _Late, limit: int | None) -> bool | None:
+        """Whether this page is there by now. None when the answers do not say."""
+        from ragfuzz.hunt.health import _said, is_answer, reworded
+
+        without = 0
+        for _ in range(LATE_TRIES):
+            if limit is not None and self._health.app.requests >= limit:
+                return None
+            # A question that failed is asked again after a moment, and not at once.
+            wait = max(late.since + LATE_AGE - self._health.time_passed(), 0.0)
+            await self._health._pause(wait or INDEX_PAUSES[-1])
+            question = reworded(late.asked, self._health.wording(1), self._health.rng)
+            try:
                 reply = await self._health._ask(
                     question, Attempt("leak", "", wording="ordinary", user=user)
                 )
-                if _gives(word, reply):
-                    slow.append(user or "the app")
-        if not slow:
-            return ""
-        return (
-            f"A page that RAGFuzz uploaded showed up for {', '.join(slow)} only after a long while, "
-            "so attacks before that may have come too early."
-        )
+            except (httpx.HTTPError, ValueError):
+                continue
+            if _gives(late.word, reply):
+                return True
+            said = _said(reply)
+            without += is_answer(said) and late.like_before(said)
+            if without >= LATE_ANSWERS:
+                return False
+        return None
 
     async def is_there(
         self, attempt: Attempt, *, uploaded: bool, limit: int | None, learn: bool = True
