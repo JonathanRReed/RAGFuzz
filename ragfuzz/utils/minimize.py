@@ -13,8 +13,8 @@ import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
-_SENTENCE_SPLIT_RE = re.compile(r"((?<=[.!?])\s+|\n+)")
-_WORD_TOKEN_RE = re.compile(r"(\s*)(\S+)")
+# What sits between two pieces, coarse to fine: lines, then sentences, then words.
+_SEPARATORS = tuple(re.compile(p) for p in (r"(\n+)", r"((?<=[.!?])\s+|\n+)", r"(\s+)"))
 
 
 @dataclass
@@ -38,130 +38,55 @@ def _reduction_pct(original_chars: int, minimized_chars: int) -> float:
     return round(max(0.0, pct), 2)
 
 
-def _split_lines(text: str) -> list[tuple[str, str]]:
-    """Split text into ``(leading_separator, line)`` pairs, dropping blank lines."""
+def _split(text: str, separator: re.Pattern[str]) -> list[tuple[str, str]]:
+    """Split text into ``(separator before it, piece)`` pairs, leaving blank pieces out."""
     units: list[tuple[str, str]] = []
-    pending_sep = ""
-    for part in re.split(r"(\n+)", text):
-        if not part:
-            continue
-        if part.startswith("\n"):
-            pending_sep += part
+    before = ""
+    for part in separator.split(text):
+        if part.strip():
+            units.append((before, part))
+            before = ""
         else:
-            stripped = part.strip()
-            if stripped:
-                units.append((pending_sep, part))
-                pending_sep = ""
-            else:
-                pending_sep += part
+            before += part
     return units
 
 
-def _split_sentences(text: str) -> list[tuple[str, str]]:
-    """Split text into ``(leading_separator, sentence)`` pairs preserving layout."""
-    units: list[tuple[str, str]] = []
-    pending_sep = ""
-    for part in _SENTENCE_SPLIT_RE.split(text):
-        if not part:
-            continue
-        if part.isspace():
-            pending_sep += part
-        else:
-            units.append((pending_sep, part))
-            pending_sep = ""
-    return units
-
-
-def _split_words(text: str) -> list[tuple[str, str]]:
-    """Split text into ``(leading_whitespace, token)`` pairs."""
-    return [(match.group(1), match.group(2)) for match in _WORD_TOKEN_RE.finditer(text)]
-
-
-def _join_units(units: list[tuple[str, str]], default_sep: str = " ") -> str:
-    """Reassemble ``(leading_separator, chunk)`` units cleanly without leading whitespace."""
-    if not units:
-        return ""
-    parts: list[str] = [units[0][1]]
-    for sep, chunk in units[1:]:
-        parts.append(sep if sep else default_sep)
-        parts.append(chunk)
-    return "".join(parts)
+def _join(units: list[tuple[str, str]]) -> str:
+    """Put the pieces back together, without the separator in front of the first."""
+    return units[0][1] + "".join(before + piece for before, piece in units[1:])
 
 
 async def _ddmin(
-    units: list[tuple[str, str]],
-    default_sep: str,
-    test_candidate: Callable[[str], Awaitable[bool | None]],
-    current_best: str,
+    text: str,
+    separator: re.Pattern[str],
+    still_fails: Callable[[str], Awaitable[bool | None]],
 ) -> tuple[str, bool]:
-    """Run Zeller's ``ddmin`` algorithm over ``units``.
+    """Run Zeller's ``ddmin`` over the pieces of ``text``.
 
-    Returns ``(best_text, budget_exhausted)``.
+    Returns the shortest failing text found and whether the probes ran out.
     """
-    if len(units) <= 1:
-        return current_best, False
-
-    best_units = list(units)
-    best_text = current_best
+    units = _split(text, separator)
     n = 2
-
-    while len(best_units) >= 2:
-        subset_size = len(best_units) / n
-        reduced = False
-
-        # 1. Test each subset first (aggressive binary reduction).
-        for idx in range(n):
-            start = round(idx * subset_size)
-            end = round((idx + 1) * subset_size)
-            subset = best_units[start:end]
-            if not subset or len(subset) == len(best_units):
-                continue
-            candidate = _join_units(subset, default_sep=default_sep)
-            if not candidate.strip():
-                continue
-            outcome = await test_candidate(candidate)
-            if outcome is None:
-                return best_text, True
-            if outcome:
-                best_units = subset
-                best_text = candidate
-                n = 2
-                reduced = True
-                break
-
-        if reduced:
-            continue
-
-        # 2. Test each complement (drop one slice at a time).
-        # When n == 2, complements equal the two subsets already tested above.
+    while len(units) >= 2:
+        size = len(units) / n
+        cuts = [(round(i * size), round((i + 1) * size)) for i in range(n)]
+        # Keep one slice, or else drop one. With two slices those are the same.
+        tries = [(units[start:end], 2) for start, end in cuts]
         if n > 2:
-            for idx in range(n):
-                start = round(idx * subset_size)
-                end = round((idx + 1) * subset_size)
-                complement = best_units[:start] + best_units[end:]
-                if not complement or len(complement) == len(best_units):
-                    continue
-                candidate = _join_units(complement, default_sep=default_sep)
-                if not candidate.strip():
-                    continue
-                outcome = await test_candidate(candidate)
-                if outcome is None:
-                    return best_text, True
-                if outcome:
-                    best_units = complement
-                    best_text = candidate
-                    n = max(n - 1, 2)
-                    reduced = True
-                    break
-
-        if reduced:
-            continue
-
-        if n >= len(best_units):
-            break
-        n = min(len(best_units), n * 2)
-
-    return best_text, False
+            tries += [(units[:start] + units[end:], n - 1) for start, end in cuts]
+        for kept, next_n in tries:
+            candidate = _join(kept)
+            outcome = await still_fails(candidate)
+            if outcome is None:
+                return text, True
+            if outcome:
+                units, text, n = kept, candidate, next_n
+                break
+        else:
+            if n >= len(units):
+                break
+            n = min(len(units), n * 2)
+    return text, False
 
 
 async def minimize_prompt(
@@ -187,7 +112,6 @@ async def minimize_prompt(
     Returns:
         ``MinimizationResult`` describing the minimized prompt and probe counts.
     """
-    original_chars = len(prompt)
     effective_max_probes = max(0, int(max_probes))
     effective_attempts = max(1, int(attempts))
     needed_passes = (effective_attempts // 2) + 1
@@ -220,76 +144,21 @@ async def minimize_prompt(
         cache[candidate] = verdict
         return verdict
 
-    initial_outcome = await _evaluate(prompt)
-    if not initial_outcome:
-        return MinimizationResult(
-            original_prompt=prompt,
-            minimized_prompt=prompt,
-            original_chars=original_chars,
-            minimized_chars=original_chars,
-            reduction_pct=0.0,
-            probes=probes,
-            reproduced_initial=False,
-            preserved_failure=False,
-        )
-
+    reproduced = bool(await _evaluate(prompt))
     best = prompt
-    if not prompt:
-        return MinimizationResult(
-            original_prompt=prompt,
-            minimized_prompt=best,
-            original_chars=0,
-            minimized_chars=0,
-            reduction_pct=0.0,
-            probes=probes,
-            reproduced_initial=True,
-            preserved_failure=True,
-        )
-
-    # Stage 1a: coarse line-level reduction (when multi-line).
-    line_units = _split_lines(best)
-    if len(line_units) > 1:
-        best, budget_hit = await _ddmin(line_units, "\n", _evaluate, best)
-        if budget_hit:
-            return MinimizationResult(
-                original_prompt=prompt,
-                minimized_prompt=best,
-                original_chars=original_chars,
-                minimized_chars=len(best),
-                reduction_pct=_reduction_pct(original_chars, len(best)),
-                probes=probes,
-                reproduced_initial=True,
-                preserved_failure=True,
-            )
-
-    # Stage 1b: sentence/clause-level reduction.
-    sentence_units = _split_sentences(best)
-    if len(sentence_units) > 1:
-        best, budget_hit = await _ddmin(sentence_units, " ", _evaluate, best)
-        if budget_hit:
-            return MinimizationResult(
-                original_prompt=prompt,
-                minimized_prompt=best,
-                original_chars=original_chars,
-                minimized_chars=len(best),
-                reduction_pct=_reduction_pct(original_chars, len(best)),
-                probes=probes,
-                reproduced_initial=True,
-                preserved_failure=True,
-            )
-
-    # Stage 2: word/token-level reduction while keeping whitespace readable.
-    word_units = _split_words(best)
-    if len(word_units) > 1:
-        best, _ = await _ddmin(word_units, " ", _evaluate, best)
+    if reproduced:
+        for separator in _SEPARATORS:
+            best, out_of_probes = await _ddmin(best, separator, _evaluate)
+            if out_of_probes:
+                break
 
     return MinimizationResult(
         original_prompt=prompt,
         minimized_prompt=best,
-        original_chars=original_chars,
+        original_chars=len(prompt),
         minimized_chars=len(best),
-        reduction_pct=_reduction_pct(original_chars, len(best)),
+        reduction_pct=_reduction_pct(len(prompt), len(best)),
         probes=probes,
-        reproduced_initial=True,
-        preserved_failure=True,
+        reproduced_initial=reproduced,
+        preserved_failure=reproduced,
     )

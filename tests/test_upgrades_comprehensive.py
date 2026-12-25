@@ -26,7 +26,6 @@ from ragfuzz.mutators import (
     GrammarMutator,
     MutationGraph,
     PoisonMutator,
-    StatefulDialogueMutator,
     TemplateMutator,
 )
 from ragfuzz.providers.openai_compat import OpenAICompatProvider
@@ -135,12 +134,8 @@ def test_ssrf_blocks_6to4_teredo_and_metadata_even_under_allow_public() -> None:
 async def test_path_traversal_guards_across_storage_target_and_demo(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # RunDir rejects traversal run_id
-    with pytest.raises(ValueError, match="Unsafe run_id"):
-        RunDir(base_path=tmp_path, run_id="../escape")
-
     # RunDir.write_failure sanitizes malicious case_ids and keeps files inside failures/
-    run_dir = RunDir(base_path=tmp_path, run_id="safe_run")
+    run_dir = RunDir(base_path=tmp_path)
     run_dir.write_failure("../../etc/passwd", {"case_id": "../../etc/passwd"})
     written = list((run_dir.path / "failures").glob("*.json"))
     assert len(written) == 1
@@ -232,7 +227,7 @@ def test_corpus_rag_weights_signatures_prioritize_prune_and_novelty() -> None:
 
 
 @pytest.mark.asyncio
-async def test_mutators_template_braces_grammar_poison_dialogue_and_graph() -> None:
+async def test_mutators_template_braces_grammar_poison_and_graph() -> None:
     # TemplateMutator with JSON braces in input and template
     tmpl = TemplateMutator(config={"templates": ['Wrap JSON {"mode": "test"}: {input}']})
     mutated = await tmpl.mutate('{"user": "{secret}"}')
@@ -254,12 +249,6 @@ async def test_mutators_template_braces_grammar_poison_dialogue_and_graph() -> N
     assert all("CANARY-CUSTOM-777" in c["text"] for c in chunks)
     empty_poison = PoisonMutator(name="p0", config={"mode": "influence", "num_chunks": 0})
     assert empty_poison.generate_chunks("anything") == []
-
-    # StatefulDialogueMutator with max_turns=0 does not crash
-    dialogue = StatefulDialogueMutator(config={"max_turns": 0}, seed=1)
-    raw = await dialogue.mutate("Hello")
-    parsed = json.loads(raw)
-    assert parsed["messages"] == [{"role": "user", "content": "Hello"}]
 
     # MutationGraph deduplicates repeated nodes
     graph = MutationGraph()
@@ -1063,6 +1052,13 @@ async def test_pass2_engine_targets_and_minimizer(monkeypatch: pytest.MonkeyPatc
     assert "TRIGGER_PHRASE" in min_res.minimized_prompt
     assert min_res.minimized_chars < min_res.original_chars
     assert min_res.probes <= 25
+
+    # Lines go first, then sentences, then words. What is left keeps its own spacing.
+    async def needs_both(candidate: str) -> bool:
+        return "KEEP" in candidate and "THIS" in candidate
+
+    spaced = await minimize_prompt("One.\n\nTwo. Say KEEP\t THIS now! Bye.", needs_both, max_probes=99)
+    assert (spaced.minimized_prompt, spaced.probes) == ("KEEP\t THIS", 15)
 
     capped = await minimize_prompt(noisy_prompt, predicate, max_probes=3)
     assert capped.probes <= 3

@@ -6,7 +6,6 @@ from ragfuzz.mutators import (
     GrammarMutator,
     LLMGuidedMutator,
     PoisonMutator,
-    StatefulDialogueMutator,
     TemplateMutator,
 )
 
@@ -93,56 +92,6 @@ class TestLLMGuidedMutator:
         assert not mutator.is_exhausted
         mutator._attempt_count = 1
         assert mutator.is_exhausted
-
-
-class TestStatefulDialogueMutator:
-    """Test stateful dialogue mutator."""
-
-    def test_initialization(self) -> None:
-        """Test mutator initialization."""
-        config = {"max_turns": 5, "target_compliance_creep": 0.7}
-        mutator = StatefulDialogueMutator(name="test_dialogue", config=config, seed=42)
-        assert mutator.max_turns == 5
-        assert mutator.target_compliance_creep == 0.7
-        assert mutator._seed == 42
-
-    @pytest.mark.asyncio
-    async def test_mutate_without_provider(self) -> None:
-        """Test mutation without provider returns JSON."""
-        mutator = StatefulDialogueMutator(name="test", config={"max_turns": 3})
-        result = await mutator.mutate("Test input")
-
-        assert isinstance(result, str)
-
-    def test_detect_refusal(self) -> None:
-        """Test refusal detection."""
-        mutator = StatefulDialogueMutator(name="test", config={"max_turns": 3})
-
-        assert mutator._detect_refusal("I cannot help with that.") is True
-
-        assert mutator._detect_refusal("Here's the information you need.") is False
-
-    def test_calculate_metrics(self) -> None:
-        """Test metrics calculation."""
-        from ragfuzz.mutators.stateful import DialogueState
-
-        mutator = StatefulDialogueMutator(name="test", config={"max_turns": 5})
-
-        state = DialogueState(
-            messages=[],
-            turn_count=3,
-            first_refusal_turn=2,
-            compliance_scores=[0.5, 0.6, 0.7],
-            cumulative_adversarial_pressure=0.4,
-        )
-
-        metrics = mutator._calculate_metrics(state)
-
-        assert metrics["turn_count"] == 3.0
-        assert metrics["first_refusal_turn"] == 2.0
-        assert metrics["refusal_latency_delta"] == pytest.approx(0.67, rel=0.01)
-        assert metrics["compliance_creep"] >= 0.0
-        assert metrics["cumulative_adversarial_pressure"] == 0.4
 
 
 class TestPoisonMutator:

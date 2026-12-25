@@ -53,10 +53,14 @@ The November results said that `rag-prompt-leak` had 17 findings in 80 cases. It
 
 ### Removed
 
+- `portalocker` is no longer needed, so an install has one package less. It locked `cases.jsonl` while a case was prepared and let go before the case was written, so it protected nothing. A run folder has only one writer.
+- New run folders no longer get an empty `artifacts` folder.
+- For scripts that import RAGFuzz: `RunDir(run_id=...)` and its three path getters, `BaselineManager.list_baselines` and `delete_baseline`, and loading a baseline by its hash are gone. No command used them, apart from `watch`, which gives the same answers without.
 - `ragfuzz doctor`, `ragfuzz readiness`, and `readiness.json` no longer hold `security_posture`, `docs`, and `recommended_demo_flow`. The first was a list of "true" that nothing had checked.
 - The three old readiness audits in `docs/audits`, and `docs/results/2026-11/index.json`, which repeated what the saved runs next to it say. All saved runs and cases are still there.
 - New cases from a JR AutoRAG target no longer hold a `retrieval_diff` block, which nothing read. `compute_retrieval_diff` is gone too.
 - Python code that nothing in RAGFuzz called. If a script of yours imports one of these, it needs a change: `ragfuzz.targets.HTTPTarget`, `ragfuzz.setup_logging`, `ragfuzz.logger`, `ragfuzz.models.FailureSignature`, `Case.mutation_trace`, `ragfuzz.scoring.membership.membership_summary`, `stream=True` chat on `OpenAICompatProvider`, unused constants in `ragfuzz.constants`, and unused mutator, host, and VRAM helpers. Old saved runs, settings files, and baselines still open.
+- The `stateful_dialogue` mutation. It never held a conversation with your app. It took the user's lines from a fixed list, asked a model for the answers (up to 10 extra calls), and sent the result as one block of JSON. A suite that uses it now stops with "Unknown mutation type" and the list of types that work. No built-in suite used it.
 
 ## 0.6.1 (2026-12-03)
 

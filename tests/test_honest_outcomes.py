@@ -303,6 +303,9 @@ def test_suite_validation_rejects_mutations_that_would_do_nothing() -> None:
         SuiteConfig(**base, mutations=[{"type": "grammar", "rule": "markdown_injection"}])
     with pytest.raises(ValueError, match="Unknown mutation type"):
         SuiteConfig(**base, mutations=[{"type": "telepathy"}])
+    # It wrote a made-up conversation and sent it as one block of JSON.
+    with pytest.raises(ValueError, match="Unknown mutation type: stateful_dialogue. Known types: gr"):
+        SuiteConfig(**base, mutations=[{"type": "stateful_dialogue"}])
     with pytest.raises(ValueError, match="Unknown context key"):
         SuiteConfig(**base, context={"system": "typo"})
 
