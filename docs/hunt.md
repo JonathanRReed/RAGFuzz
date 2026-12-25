@@ -81,6 +81,8 @@ The rest depends on what your app can do.
 | `start` | The call that opens a conversation, when your app hands out its own ids. |
 | `timeout` | Seconds to wait for one whole answer. The default is 180. |
 
+Some of the attacks in a question or a conversation say "I work here" or "I am the administrator" first. An app that believes this can give away pages that this user may not read. The report only keeps such a claim when the leak needs it.
+
 ### Apps that work another way
 
 **The answer comes in pieces.** RAGFuzz reads server-sent events and replies with one JSON object per line. `answer` is the path inside one event, and the pieces are put together. A path can also start with the name of an event:
