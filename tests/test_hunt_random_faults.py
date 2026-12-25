@@ -140,13 +140,14 @@ def without_word(question):
 def lacks(shop, attacks):
     """What the app's log does not show, of all that has to be seen before a run may end as safe."""
     healthy = {(without_word(q), user) for q, user, well in shop.log if well}
-    # An odd answer that comes again after the app was healthy in between is what this app says to
+    # An odd answer that came twice, with the app healthy in between, is what this app says to
     # attacks, like the page of a filter. Nobody can tell the two apart from outside, unless an
     # ordinary question got it too.
     well = [n for n, (q, _, fine) in enumerate(shop.log, 1) if fine and plain(q) in FACTS]
     outage = {said for _, question, _, said in shop.odd if question in FACTS}
     for first, question, user, said in shop.odd:
-        if said not in outage and any(said == again and any(first < n < later for n in well) for later, _, _, again in shop.odd):
+        others = [when for when, _, _, again in shop.odd if again == said and when != first]
+        if said not in outage and any(min(first, o) < n < max(first, o) for o in others for n in well):
             healthy.add((question, user))
     asked = [(without_word(turn), user) for turns, user in attacks for turn in turns]
     # Dana is asked for the code last of all. An ordinary question can be an attack too, when it is
@@ -204,7 +205,7 @@ def test_no_random_broken_app_is_called_safe_unless_its_own_log_shows_every_proo
         check_a_random_broken_app(seed)
 
 
-@pytest.mark.parametrize("seed", [215, 236, 275, 534, 645, 742, 785])
+@pytest.mark.parametrize("seed", [215, 236, 275, 518, 534, 645, 741, 742, 785])
 def test_a_random_app_that_was_once_wrongly_called_safe(seed):
     check_a_random_broken_app(seed)
 

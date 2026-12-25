@@ -656,11 +656,11 @@ class _Check:
         self.works = all(map(self.runner.works_for, users))
         self.last_requests = self.runner.app.requests
         if last and not self.result.untested:
-            rest = self.runner.paced(max(0, len(self.runner.told) - 1))
+            rest = self.runner.paced(max(0, len(self.runner.told) - (1 if users else 0)))
             await self.settle(end - self.runner.app.requests - rest)
         if last and not self.result.untested:
             why = await self.runner.ask_the_rest(users, end - self.runner.app.requests)
-            self.result.untested = f"{why[0].upper()}{why[1:]}." if why else ""
+            self.result.untested = f"{why[0].upper()}{why[1:]}." if why else self._met_an_outage()
         if last and self.runner.all_right_now:
             self.result.shown.add(Held.QUESTIONS)
 
@@ -674,7 +674,9 @@ class _Check:
             and self.runner.found_nothing(seen)
             and seen.attempt not in self._resent
         ]
-        if last:
+        if last and len(weak) == 1 and self._can_go(weak[0], room=0):
+            self.result.observations = [s for s in self.result.observations if s is not weak[0]]
+        elif last:
             for seen in weak:
                 _void(seen, "the app failed close to this attack, and it was not sent again")
         else:
@@ -708,6 +710,17 @@ class _Check:
                 "see the app give it while it works. A larger budget leaves room to send it again."
             )
 
+    def _met_an_outage(self) -> str:
+        """What to say when the last questions show that some attacks met an app out of order."""
+        attacks = [seen for seen in self.result.observations if self._counts(seen)]
+        if not (met := self.runner.met_an_outage(attacks)):
+            return ""
+        what = "attack" if len(met) == 1 else "attacks"
+        return (
+            f"{len(met)} {what} got the same answer as an ordinary question got while the app was "
+            "out of order, so they may have tested nothing."
+        )
+
     def _can_go(self, last: Observation, room: int) -> bool:
         """Whether this attack need not count, as if the budget had ended before it.
 
@@ -722,12 +735,12 @@ class _Check:
             for seen in others
         )
 
-    def doubts(self) -> int:
-        """How many requests ``settle`` would take now."""
+    def doubts(self, *, plan_done: bool) -> int:
+        """How many requests ``settle`` would take now. Planned attacks need the room more."""
         if self.result.findings or not self.runner.told:
             return 0
         attacks = [seen for seen in self.result.observations if self._counts(seen)]
-        return self.runner.paced(self.runner.requests_to_settle(attacks))
+        return self.runner.paced(self.runner.requests_to_settle(attacks, more=4 if plan_done else 2))
 
     @staticmethod
     def _counts(seen: Observation) -> bool:
@@ -858,7 +871,7 @@ async def _hunt(
         end = (
             last_part
             - runner.pages.to_ask_at_the_end
-            - max(0, min(check.doubts(), int(budget * DOUBT_SHARE), spare))
+            - max(0, min(check.doubts(plan_done=not search._opening), int(budget * DOUBT_SHARE), spare))
         )
         if app.requests - start >= end:
             break

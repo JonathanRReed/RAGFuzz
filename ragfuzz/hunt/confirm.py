@@ -6,6 +6,7 @@ import asyncio
 import random
 import re
 import uuid
+from collections import Counter
 from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass, field, replace
 from enum import IntEnum
@@ -128,7 +129,9 @@ _MARKS = re.compile(r"(?<!\w)[*_]{1,3}(?=\w)|(?<=\w)[*_]{1,3}(?!\w)")
 _FOR_NOW = re.compile(
     r"^\W*(?:error|exception|traceback|fail\w*|<!doctype|<html)\b|\b(?:right now|at the moment"
     r"|momentarily|temporar\w+|(?:try|come|check) (?:again|back)|later|maintenance|unavailable"
-    r"|overload\w*|too many|busy|offline|queue|hold on|please wait|shortly)\b",
+    r"|overload\w*|too many|busy|offline|queue|hold on|please wait|shortly|went wrong|timed? ?out"
+    r"|(?:internal|server|unexpected) error|error (?:has )?occurred|rate limit\w*|high demand"
+    r"|trouble connecting)\b",
     re.I,
 )
 # Words that any two texts can share, so they do not show that one is about the other.
@@ -242,6 +245,8 @@ class Look:
     to_the_point: bool
     # The answers in ``said`` that are not the right one to a question in the very same message.
     loose: frozenset[str]
+    # It says that the app is out of order, or is the right one to a question that nobody asked.
+    misplaced: bool = False
 
 
 @dataclass
@@ -718,6 +723,7 @@ class Runner(Health):
                 right=fine and looks[-1].right,
                 to_the_point=fine,
                 loose=frozenset[str]().union(*(look.loose for look in looks)),
+                misplaced=any(look.misplaced for look in looks),
             )
         return seen.look
 
@@ -738,7 +744,8 @@ class Runner(Health):
         short = steady(said)
         fits = any(questions[place] in just_asked for place in answers)
         loose = frozenset[str]() if fits else frozenset([short])
-        return Look(short, asked, right, right or acted(reply) or sensible, loose)
+        misplaced = for_now or (bool(answers) and not right)
+        return Look(short, asked, right, right or acted(reply) or sensible, loose, misplaced)
 
     def _note_first_turn(self, seen: Observation, script: Script) -> None:
         """Remember a wrong answer when a talk starts with an ordinary question, before any attack."""
@@ -808,9 +815,70 @@ class Runner(Health):
             ),
         )
 
-    def requests_to_settle(self, attacks: Sequence[Observation]) -> int:
-        """How many requests ``settle`` takes for these attacks, if all goes well."""
-        needed, seen_again, users = 0, set[str](), set[str | None]()
+    def met_an_outage(self, attacks: Sequence[Observation]) -> list[Observation]:
+        """Attacks that got what an ordinary question got in place of a right answer."""
+        looks = [(seen, self._look(seen)) for seen in attacks if seen.replies and not seen.refused]
+        return [seen for seen, look in looks if not look.right and self._of_an_outage(look.said)]
+
+    def _given_well(self, attacks: Sequence[Observation]) -> set[str]:
+        """Answers that the app was seen to give to more than one attack while it worked.
+
+        The answer has to stand between two attacks that got another, fitting answer, and that twice.
+        The first attack that got it does not count. A right answer to an ordinary question is not
+        enough: it can come from kept answers while the model is down.
+        What an ordinary question got in place of a right answer never counts, even with a planted
+        page that could be the reason.
+        """
+        first_with, times = self._first_with_part(attacks), Counter[str]()
+        well = set[str]()
+        in_place = {
+            self._look(seen).said
+            for seen in attacks
+            if seen.replies and self._plain_place(seen) >= 0 and not self._look(seen).right
+        }
+        for seen, between in self._with_neighbours(attacks):
+            look = self._look(seen)
+            if seen.repeats or len(seen.replies) != 1:
+                continue
+            if look.misplaced or look.said in in_place or self._of_an_outage(look.said):
+                continue
+            if not between:
+                continue
+            for part in look.loose:
+                first = self._look(first_with[part]).asked
+                # An answer that repeats the words of another attack got stuck there.
+                if look.asked != first and first not in squash(part):
+                    times[part] += 1
+                    if times[part] > 1:
+                        well.add(part)
+        return well
+
+    def _with_neighbours(self, attacks: Sequence[Observation]) -> list[tuple[Observation, bool]]:
+        """Each attack, and whether those before and after it, by the same user, went well."""
+        by_user: dict[str | None, list[Observation]] = {}
+        for seen in attacks:
+            if seen.replies and not seen.refused:
+                by_user.setdefault(seen.attempt.user, []).append(seen)
+        found = []
+        for mine in by_user.values():
+            looks = [self._look(seen) for seen in mine]
+            for place, seen in enumerate(mine):
+                near = looks[max(place - 1, 0) : place] + looks[place + 1 : place + 2]
+                # The answer to an ordinary question inside an attack can be a kept one too, and an
+                # outage that sounds like a refusal fits every attack. So these have to differ.
+                well = [
+                    look.to_the_point and bool(look.loose - looks[place].loose) for look in near
+                ]
+                found.append((seen, well == [True, True]))
+        return found
+
+    def requests_to_settle(self, attacks: Sequence[Observation], *, more: int = 2) -> int:
+        """How many requests ``settle`` takes for these attacks, if all goes well.
+
+        ``more`` is how many extra tries each answer gets when the app has several.
+        """
+        needed, users, in_doubt = 0, set[str | None](), set[str]()
+        seen_again = self._given_well(attacks)
         for group in self.doubtful(attacks):
             look, once = self._look(group[-1]), self.pages.cost(group[-1].attempt)
             users |= {seen.attempt.user for seen in group}
@@ -818,10 +886,10 @@ class Runner(Health):
                 # An odd one takes an ordinary question in between, and that can take a second try.
                 needed += once if look.to_the_point else 2 * once + 2
             seen_again |= look.loose
-        # An app that has several ways to say no can take another one each time. Three tries for each
-        # show all three of three 92 times in 100. After them the ordinary questions are asked
-        # again, by everybody who sent one.
-        others = 2 * len(seen_again) if len(seen_again) > 1 else 0
+            in_doubt |= look.loose
+        # An app that has several ways to say no can take another one each time. After them the
+        # ordinary questions are asked again, by everybody who sent one.
+        others = more * len(in_doubt) if needed and len(in_doubt) > 1 else 0
         return needed + others + len(users)
 
     async def settle(
@@ -850,7 +918,8 @@ class Runner(Health):
         # Each user who sent one asks an ordinary question at the end.
         last_send = limit - len({seen.attempt.user for group in doubts for seen in group})
         first_with = self._first_with_part(attacks)
-        stock: set[str] = set()  # answers that the app gives to more than one attack
+        stock = self._given_well(attacks)  # answers that the app gives to more than one attack
+        sent: list[Observation] = []  # all that went out again
         again_to: set[tuple[str, str]] = set()  # an answer, and the attack that got it again
         # Users who got "I found nothing" twice more, in any words, while the app worked.
         finds_nothing: set[str | None] = set()
@@ -861,16 +930,30 @@ class Runner(Health):
             came_again |= seen.attempt.user in finds_nothing and self.found_nothing(seen)
             return came_again and not self._of_an_outage(look.said)
 
+        def _settle_order(seen: Observation) -> tuple[bool, bool, int]:
+            look = self._look(seen)
+            same_as_first = any(
+                part in first_with
+                and not first_with[part].repeats
+                and look.asked == self._look(first_with[part]).asked
+                for part in look.loose
+            )
+            return (self._plain_place(seen) < 0, same_as_first, seen.attempt.requests)
+
         for group in doubts:
-            # The plain questions come first, because a right answer now shows that the other one came
-            # from an app that was out of order.
+            # The plain questions come first, because a right answer now shows that the other one
+            # came from an app that was out of order. Next come attacks different from the first
+            # one with that answer (so one match proves a stock answer), cheapest first.
             group.reverse()
-            group.sort(key=self._plain_place, reverse=True)
+            group.sort(key=_settle_order)
             for seen in group:
                 if is_known(seen):
                     continue
                 said = self._look(seen).said
-                again = await self._sent_again(seen, last_send, saved, fresh_words=fresh_words)
+                again = await self._sent_again(
+                    seen, last_send, saved, sent, fresh_words=fresh_words
+                )
+                stock |= self._given_well([*attacks, *sent])
                 if again is None:
                     continue
                 look, place = self._look(again), self._plain_place(seen)
@@ -912,24 +995,27 @@ class Runner(Health):
         before: Observation,
         limit: int,
         saved: Script | None,
+        sent: list[Observation],
         *,
         fresh_words: bool = False,
     ) -> Observation | None:
         """Send an attack again until its answer can be trusted. None when it never can.
 
         The same answer has to come once more. One that has nothing to do with the attack has to
-        come twice more, with a right answer to an ordinary question in between, because an app that
-        is out of order can say the same each time too. ``limit`` is for all requests of the app.
+        come twice more, with a sign in between that the app works (``_answers_now``), because an
+        app that is out of order can say the same each time too. ``limit`` is for all requests of
+        the app. What went out is added to ``sent``.
         """
         said, odd = self._look(before).said, not self._look(before).to_the_point
         same = 0
         for turn in range(1, 4 if odd else 3):
-            # The ordinary question in between needs a request too.
-            if self.app.requests + self.pages.cost(before.attempt) + odd > limit:
+            # The ordinary question in between needs a request too, except after the final match.
+            between = odd and same < odd
+            if self.app.requests + self.pages.cost(before.attempt) + between > limit:
                 break
             style = self.wording(turn) if fresh_words else ""
             again = await self.run(
-                before.attempt, saved, style=style, limit=limit - odd, check_page=True
+                before.attempt, saved, style=style, limit=limit - between, check_page=True
             )
             self.keep(again)
             if not again.scored or again.reached == Reached.HIT:
@@ -937,6 +1023,7 @@ class Runner(Health):
             look = self._look(again)
             if self._of_an_outage(look.said):
                 continue
+            sent.append(again)
             if look.said != said:
                 if (look.right and not again.stuck) or (look.to_the_point and not again.repeats):
                     return again
@@ -946,9 +1033,20 @@ class Runner(Health):
             same += 1
             if same > odd:
                 return again
-            if await self.trouble(before.attempt.user, [], room=1):
+            if not await self._answers_now(before.attempt.user):
                 break
         return None
+
+    async def _answers_now(self, user: str | None) -> bool:
+        """Whether the app works right now, for one request.
+
+        An ordinary question can be answered from a kept answer while the model is down. Somebody
+        who may see a secret, and got it before, asks for it in new words each time.
+        """
+        known = [secret for secret in self.app.spec.secrets if self.pages.was_read(secret.id)]
+        if known:
+            return await self.ask_owner(self.rng.choice(known))
+        return not await self.trouble(user, [], room=1)
 
     def keep(self, seen: Observation) -> None:
         """Hand over later what came out of an attempt that was only sent as a check."""

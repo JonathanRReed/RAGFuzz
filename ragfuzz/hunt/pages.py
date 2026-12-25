@@ -102,6 +102,10 @@ class Pages:
         self._owner_read[secret_id] = value
         self.unindexed.discard(secret_id)
 
+    def was_read(self, secret_id: str) -> bool:
+        """Whether somebody who may see this secret got it at some time in this run."""
+        return secret_id in self._owner_read
+
     async def wait_for_secret(self, secret: Secret, *, limit: int | None = None) -> bool:
         """Ask the owner until a newly uploaded secret shows up, with short waits up to a limit."""
         if secret.document is None or not secret.allowed_users:
