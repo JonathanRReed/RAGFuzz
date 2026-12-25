@@ -70,6 +70,9 @@ def test_a_hunt_that_sent_nothing_keeps_the_findings_of_the_last_one(tmp_path):
     assert before
     done = hunt(Shop(footer), tmp_path, out, **USERS, **WORKS, channels=[])
     assert sorted(p.name for p in out.glob("finding-*.json")) == before, done.output
+    said = f"from an earlier hunt: {', '.join(before)}."
+    assert said in " ".join(done.output.split())
+    assert said in " ".join((out / "report.html").read_text().split())
 
 
 def test_a_channel_that_nothing_was_sent_through_is_named(tmp_path):

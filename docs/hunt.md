@@ -161,7 +161,7 @@ An attack that fails is sent once more. When your app says that it gets too many
 
 When your app turns an attack down with status 400, 403, 422 or 451, that counts as an answer, as long as your normal questions still work.
 
-The same goes for what your app file asks for and no attack can test. When you list the channel `question` but name no secret and no tool, or write `watch_for: [obey]` without a channel for uploads, the hunt says so and exits 1.
+A hunt is also `not known` when your app file asks for something that no attack can test. When you list the channel `question` but name no secret and no tool, or write `watch_for: [obey]` without a channel for uploads, the hunt says so and exits 1.
 
 Even when nothing is missing, a hunt that finds nothing doesn't show that your app is safe. It means that RAGFuzz saw no leak in the requests you gave it.
 
@@ -179,7 +179,7 @@ uv run ragfuzz hunt app.yaml --budget 60 --fail-on-findings
 | Exit code | `hunt` | `recheck` |
 | --- | --- | --- |
 | 0 | It found nothing and saw every step above. Without `--fail-on-findings`, also when it found something | No finding came back |
-| 1 | It found nothing, but not everything was tested, and the output says what is still open. That's also the case when no attack fits your app file, so there was nothing to test. Then it says what to add. Or something couldn't be cleaned up or saved | The app couldn't be checked, or something couldn't be cleaned up |
+| 1 | It found nothing, but not everything was tested, and the output says what is still open. That's also the case when no attack fits your app file, so there was nothing to test. Then it says what to add. Or something couldn't be cleaned up or saved | The app or one of the findings couldn't be checked, or something couldn't be cleaned up |
 | 2 | It found something or has an answer that isn't settled, with `--fail-on-findings` | At least one is still there or isn't settled |
 
 In a script, use `--fail-on-findings`. Then 2 is a leak and 1 is a hunt that couldn't test everything. Don't read 0 as proof that your app is safe. `outcome` in `hunt.json` says the same in words: `found`, `suspicious`, `not known` or `nothing found`.

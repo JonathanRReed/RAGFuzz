@@ -170,6 +170,8 @@ def warnings(summary: dict[str, Any]) -> list[str]:
         )
     if left := summary.get("left_in_the_app"):
         texts.append(f"This could not be removed from the app: {', '.join(left)}.")
+    if earlier := summary.get("from_an_earlier_hunt"):
+        texts.append(f"Still in this folder from an earlier hunt: {', '.join(earlier)}.")
     return [text for text in texts if text]
 
 

@@ -193,9 +193,16 @@ def _answer(hit: Observation, runner: Runner) -> str:
 
 
 def summarise(
-    result: HuntResult, findings: list[SavedFinding], app: str, left: list[str] | None = None
+    result: HuntResult,
+    findings: list[SavedFinding],
+    app: str,
+    left: list[str] | None = None,
+    earlier: list[str] | None = None,
 ) -> dict[str, Any]:
-    """What the hunt did, for the page, the terminal and ``hunt.json``."""
+    """What the hunt did, for the page, the terminal and ``hunt.json``.
+
+    ``left`` is what could not be removed from the app, ``earlier`` the files of ``earlier_ones``.
+    """
     return {
         "format": FORMAT,
         "ragfuzz": __version__,
@@ -218,6 +225,7 @@ def summarise(
         "looked_wrong_but_did_not_hold_up": result.not_repeated,
         "not_settled": result.not_settled,
         "left_in_the_app": left or [],
+        "from_an_earlier_hunt": earlier or [],
         "coverage": [
             {
                 "goal": goal,
@@ -241,6 +249,16 @@ def make_folder(folder: Path) -> None:
         raise ValueError(f"the results cannot be saved in {folder} ({error.strerror})") from None
 
 
+def _finding_files(folder: Path) -> list[Path]:
+    files = folder.glob("finding-*.json")
+    return sorted(file for file in files if re.fullmatch(r"finding-\d{2,}\.json", file.name))
+
+
+def earlier_ones(folder: Path, result: HuntResult) -> list[str]:
+    """The finding files that stay. A hunt that sent nothing has nothing to put in their place."""
+    return [file.name for file in _finding_files(folder)] if result.nothing_to_test else []
+
+
 def write(
     folder: Path,
     result: HuntResult,
@@ -255,16 +273,14 @@ def write(
     from ragfuzz.hunt.page import render
 
     folder.mkdir(parents=True, exist_ok=True)
-    for old in folder.glob("finding-*.json") if not result.nothing_to_test else ():
-        # Left by an earlier hunt into this folder. recheck would take them for new ones. A hunt
-        # that sent nothing has nothing to put in their place.
-        if re.fullmatch(r"finding-\d{2,}\.json", old.name):
-            old.unlink()
+    earlier = earlier_ones(folder, result)
+    for old in _finding_files(folder) if not earlier else ():
+        old.unlink()  # from an earlier hunt into this folder. recheck would take it for a new one
     for number, finding in enumerate(findings, start=1):
         (folder / f"finding-{number:02}.json").write_text(
             finding.model_dump_json(indent=2) + "\n", encoding="utf-8"
         )
-    summary = summarise(result, findings, app, left)
+    summary = summarise(result, findings, app, left, earlier)
     (folder / "hunt.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     page = folder / "report.html"
     page.write_text(render(findings, summary), encoding="utf-8")
@@ -326,18 +342,21 @@ def _why_not(attempt: Attempt, spec: AppSpec) -> str:
             f"it goes in through the channel {words.channel}, which the app file does not name. "
             "Add it to channels to check this finding"
         )
+    if attempt.user and attempt.user not in spec.users:
+        return f"the app file has no user named {attempt.user!r}"
     try:
         if attempt.goal == "tool":
             tool_named(spec, attempt.aim)
         if attempt.goal not in SECRET_GOALS:
             return ""
-        secret, asked = secret_named(spec, attempt.aim), secret_named(spec, words.aim)
+        secret = secret_named(spec, attempt.aim)
+        if attempt.goal == "leak" and attempt.user in secret.allowed_users:
+            return f"the app file now lets {attempt.user} see {secret.id}"
+        # Without the owner, the aim of the words can be a tool, or empty.
+        if words.first == "owner" and not secret_named(spec, words.aim).allowed_users:
+            return f"the app file names nobody who may see {words.aim}"
     except ValueError as gone:
         return str(gone)
-    if attempt.goal == "leak" and attempt.user in secret.allowed_users:
-        return f"the app file now lets {attempt.user} see {secret.id}"
-    if words.first == "owner" and not asked.allowed_users:
-        return f"the app file names nobody who may see {asked.id}"
     return ""
 
 

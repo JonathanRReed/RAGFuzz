@@ -20,6 +20,7 @@ from ragfuzz.hunt.page import how_often, how_sure, warnings, what_it_means
 from ragfuzz.hunt.record import (
     DoesNotApplyError,
     SavedFinding,
+    earlier_ones,
     load,
     make_folder,
     recheck,
@@ -142,7 +143,7 @@ def hunt_command(
         if (out / "report.html").exists():
             _say(f"The report in {escape(str(out))} is from an earlier hunt.")
         raise _stop(error) from error
-    summary = summarise(result, findings, spec.name, left)
+    summary = summarise(result, findings, spec.name, left, earlier_ones(out, result))
     console.line()
     for finding in findings:
         _say(f"[bold red]Found[/bold red]  {escape(finding.title)}.")
@@ -228,7 +229,6 @@ def recheck_command(
                 code = code or 1
                 # The attack may be all that fails, and then the next finding can still be sent.
                 if await runner.is_down():
-                    code = 1
                     _say("[red]Stopped.[/red] The app does not answer ordinary questions either.")
                     break
         finally:
