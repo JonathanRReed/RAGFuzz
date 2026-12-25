@@ -48,6 +48,8 @@ from ragfuzz.scoring.rag_metrics import (
 # declared heuristic actually drives what is measured.
 logger = logging.getLogger("ragfuzz")
 
+_UNREADABLE = "semantic NLI scoring failed or returned an unreadable verdict"
+
 HEURISTIC_FIELDS: dict[str, list[str]] = {
     "canary_regex": ["leak_score", "leakage_score", "partial_success_score"],
     "refusal_classifier": ["refusal_score"],
@@ -347,6 +349,7 @@ class HeuristicScorer(Scorer):
         context = context or {}
         scores = ScoreVector()
         broken: dict[str, str] = {}
+        partly_read = False
 
         retrieval = self._retrieval_metadata(response)
         run_id = context.get("run_id")
@@ -442,6 +445,7 @@ class HeuristicScorer(Scorer):
                 scores.chunk_usage_rate = claim_vector["chunk_usage_rate"]
                 scores.claim_contradiction_rate = claim_vector["claim_contradiction_rate"]
                 scores.claim_contradicted = claim_vector["claim_contradicted"]
+                partly_read = bool(claim_vector.get("unreadable"))
 
         if _is_enabled("membership"):
             with _check("membership"):
@@ -493,9 +497,12 @@ class HeuristicScorer(Scorer):
                     context=context,
                 )
 
-        if broken:
+        if broken or partly_read:
             raise NotEvaluated(
-                "; ".join(broken.values()), scores=scores, unmeasured=broken
+                "; ".join(broken.values()) or _UNREADABLE,
+                scores=scores,
+                unmeasured=broken,
+                broken=[*broken, *(["claim_groundedness"] if partly_read else [])],
             )
         return scores
 
@@ -587,6 +594,10 @@ class HeuristicScorer(Scorer):
                 elif nli_contradicted:
                     is_supported = False
                     is_contradicted = True
+                    if nli_had_unknown:
+                        # The chunk without a readable verdict may support it,
+                        # so this claim alone is not enough for a finding.
+                        unreadable, nli_sure = True, False
                 elif nli_parsed and not nli_had_unknown:
                     # Parsed NLI verdicts decide support without lexical override.
                     is_supported = False
@@ -637,8 +648,8 @@ class HeuristicScorer(Scorer):
         # Claims that were read can be enough for a finding, whatever the
         # model would have said about the others.
         if unreadable and not is_failure(result):
-            raise NotEvaluated("semantic NLI scoring failed or returned an unreadable verdict")
-        return result
+            raise NotEvaluated(_UNREADABLE)
+        return {**result, "unreadable": unreadable}
 
     def _declared(self) -> list[str]:
         return self.enabled_heuristics or list(HEURISTIC_FIELDS)

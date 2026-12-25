@@ -108,28 +108,24 @@ def case_prompt_key(case: Mapping[str, Any]) -> str | None:
     return None
 
 
-def summaries_to_compare(
-    before: list[dict[str, Any]], after: list[dict[str, Any]]
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Summaries whose rates can be held against each other.
+def broken_checks_message(*sides: tuple[str, list[dict[str, Any]]]) -> str | None:
+    """Why two case sets can't be compared, when a check broke down in either one.
 
-    When a check breaks down, cases drop out of one side, and what is left can
-    have another rate for the same answers. So when the sides scored a
-    different share of their cases, only prompts that both scored count.
+    A check whose model was down can miss what it finds in the other run, for
+    the same answers. No rate or count shows whether the app changed then.
     """
-    sides = summarize_cases(before), summarize_cases(after)
-    first, second = (
-        side["evaluated_cases"] / side["total_cases"] if side["total_cases"] else 0.0
-        for side in sides
+    parts = []
+    for label, cases in sides:
+        hit = [case for case in cases if case.get("broken_checks")]
+        if hit:
+            names = sorted({str(name) for case in hit for name in case["broken_checks"]})
+            parts.append(f"{label} has {len(hit)} of {len(cases)} cases where {', '.join(names)}")
+    if not parts:
+        return None
+    return (
+        f"{' and '.join(parts)} broke down, for example because the model behind it gave no "
+        "readable answer; rerun before comparing."
     )
-    if first == second:
-        return sides
-    scored = scored_cases(before), scored_cases(after)
-    shared = {case_prompt_key(case) for case in scored[0]} & {
-        case_prompt_key(case) for case in scored[1]
-    }
-    one, two = ([case for case in side if case_prompt_key(case) in shared] for side in scored)
-    return summarize_cases(one), summarize_cases(two)
 
 
 def repeated_prompts_message(*sides: tuple[str, Mapping[str, Any]]) -> str | None:

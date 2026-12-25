@@ -95,6 +95,10 @@ class Case(BaseModel):
     outcome_reason: str | None = None
     # Declared heuristic name -> why it had no evidence for this case.
     unmeasured: dict[str, str] = Field(default_factory=dict)
+    # Declared heuristics that broke down here, for example because the model
+    # behind them gave no readable answer. Another run can score this case
+    # differently for the same answer.
+    broken_checks: list[str] = Field(default_factory=list)
     # What the scorer was given, so a saved case can be rescored on replay.
     scoring_context: dict[str, Any] = Field(default_factory=dict)
     # Extra request fields the provider sent with this case (for example
