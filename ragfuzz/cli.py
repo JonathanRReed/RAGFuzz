@@ -196,8 +196,6 @@ def demo(
             timer.start()
 
         uvicorn.run(create_app(runs_dir=runs_dir), host=host, port=port, log_level="warning")
-    except typer.Exit:
-        raise
     except Exception as e:
         console.print(f"ERROR Failed to launch demo: [red]{e}[/red]")
         raise typer.Exit(1) from e
@@ -256,10 +254,6 @@ def providers_ls() -> None:
             console.print(f"  Default Model: {provider.default_model}")
             console.print()
 
-    except FileNotFoundError:
-        console.print("[red]Configuration file not found.[/red]")
-        console.print("Run [bold]ragfuzz init[/bold] to create a configuration.")
-        raise typer.Exit(1) from None
     except Exception as e:
         console.print(f"ERROR Error loading configuration: [red]{e}[/red]")
         raise typer.Exit(1) from e
@@ -296,10 +290,6 @@ def models_ls(
                 default_marker = " (selected)" if model == selected_model else ""
                 console.print(f"{i:2d}. {model}{default_marker}")
 
-        except FileNotFoundError:
-            console.print("[red]Configuration file not found.[/red]")
-            console.print("Run [bold]ragfuzz init[/bold] to create a configuration.")
-            raise typer.Exit(1) from None
         except Exception as e:
             console.print(f"ERROR [red]{e}[/red]")
             raise typer.Exit(1) from e
@@ -333,12 +323,6 @@ def providers_doctor(
             else:
                 console.print(doctor.format_report(results))
 
-        except typer.Exit:
-            raise
-        except FileNotFoundError:
-            console.print("[red]Configuration file not found.[/red]")
-            console.print("Run [bold]ragfuzz init[/bold] to create a configuration.")
-            raise typer.Exit(1) from None
         except Exception as e:
             console.print(f"ERROR [red]{e}[/red]")
             raise typer.Exit(1) from e
@@ -441,7 +425,7 @@ def target_check(
     """Validate a RAG target URL against local enterprise safety policy."""
 
     config = _load_config_for_audit(Path(config_path))
-    policy = _target_policy(
+    policy = classify_target_url(
         url,
         allow_public=allow_public_target,
         allowed_hosts=allowed_host or [],
@@ -706,7 +690,6 @@ def baseline_save(
         baseline_path = baseline_manager.save_baseline(
             suite_id=suite,
             cases=cases,
-            metadata={"timestamp": Path(cases_file).stat().st_mtime},
         )
 
         console.print(f"OK Baseline saved: [bold]{baseline_path}[/bold]")
@@ -1181,17 +1164,13 @@ def run(
                     # With no prices there is nothing to compare the limit to.
                     max_cost_usd=cost_limit if cost_known else float("inf"),
                     use_cache=not no_cache,
-                    vram_threshold_mb=config.vram_threshold_mb,
                     seed=seed,
                     max_duration_seconds=config.budget.max_duration_seconds,
                 )
 
-                written_case_ids: set[str] = set()
-
                 def _on_case_complete(completed_case: Any) -> None:
                     case_data = completed_case.model_dump()
                     run_dir.write_case(case_data)
-                    written_case_ids.add(completed_case.case_id)
                     if completed_case.outcome == "scored" and is_failure(
                         completed_case.scores.model_dump()
                     ):
@@ -1222,7 +1201,7 @@ def run(
                 with console.status(
                     f"[bold blue]Running {num_runs} test cases against {target_label}..."
                 ):
-                    cases = await scheduler.run_suite(
+                    await scheduler.run_suite(
                         seeds=seeds,
                         mutators=mutators,
                         target=target_instance,
@@ -1270,39 +1249,17 @@ def run(
                         corpus_documents=corpus_documents,
                     )
 
-                for case in cases:
-                    if case.case_id in written_case_ids:
-                        continue
-                    case_data = case.model_dump()
-                    run_dir.write_case(case_data)
-                    if case.outcome == "scored" and is_failure(case.scores.model_dump()):
-                        run_dir.write_failure(case.case_id, case_data)
-
                 stats = scheduler.get_stats()
                 # Not rounded: a real spend, however small, must not read as 0.
                 total_cost_usd = stats["total_cost_usd"] if cost_known else None
                 total_prompt_tokens = int(provider_instance.prompt_tokens_used)
                 total_completion_tokens = int(provider_instance.completion_tokens_used)
-                if total_prompt_tokens == 0 and total_completion_tokens == 0:
-                    for case in cases:
-                        usage = (
-                            case.target_response.usage
-                            if case.target_response and isinstance(case.target_response.usage, dict)
-                            else None
-                        )
-                        if usage:
-                            total_prompt_tokens += max(0, int(usage.get("prompt_tokens") or 0))
-                            total_completion_tokens += max(
-                                0, int(usage.get("completion_tokens") or 0)
-                            )
                 total_tokens = total_prompt_tokens + total_completion_tokens
                 _update_run_json_extra(
                     run_dir.path,
                     {
                         "status": "completed",
                         "total_cost_usd": total_cost_usd,
-                        "total_prompt_tokens": total_prompt_tokens,
-                        "total_completion_tokens": total_completion_tokens,
                         "prompt_tokens": total_prompt_tokens,
                         "completion_tokens": total_completion_tokens,
                         "total_tokens": total_tokens,
@@ -1449,12 +1406,6 @@ def run(
             )
             return exit_code
 
-        except FileNotFoundError as e:
-            if run_dir is not None:
-                _update_run_json_extra(run_dir.path, {"status": "error"})
-            _write_audit_event("run", "error", {"suite": suite, "error": str(e)}, audit_config)
-            console.print(f"ERROR File not found: [red]{e}[/red]")
-            return 1
         except Exception as e:
             if run_dir is not None:
                 _update_run_json_extra(run_dir.path, {"status": "error"})
@@ -2021,10 +1972,6 @@ def cache_cleanup(
 
         cache.close()
 
-    except FileNotFoundError:
-        console.print("[red]Configuration file not found.[/red]")
-        console.print("Run [bold]ragfuzz init[/bold] to create a configuration.")
-        raise typer.Exit(1) from None
     except Exception as e:
         console.print(f"ERROR [red]{e}[/red]")
         raise typer.Exit(1) from e
@@ -2151,8 +2098,6 @@ def corpus_hubs(
     """
 
     try:
-        import json
-
         from ragfuzz.scoring.hubness import extract_retrieval_lists, hub_statistics, summarize_hubs
 
         run_dir = Path(run_dir_path)
@@ -2230,9 +2175,6 @@ def benchmark(
     detector functions, never by reading stored score labels.
     """
     try:
-        import json
-
-        from ragfuzz.reports import load_run_payload
         from ragfuzz.scoring.benchmark import (
             adversarial_corpus,
             detection_metrics,
@@ -2858,15 +2800,10 @@ def _analyze_watched_run(
             "regressions": comparison.get("regressions", []),
             "message": comparison.get("message"),
         }
-        if auto:
-            event["baseline"]["mode"] = "auto"
         if baseline_status in {"regression_detected", "needs_rerun"}:
             event["regression_detected"] = True
-        elif baseline_status == "no_baseline":
-            if auto:
-                event["baseline"]["skipped"] = True
-            else:
-                missing_baseline = True
+        elif baseline_status == "no_baseline" and not auto:
+            missing_baseline = True
 
     if check_redaction:
         findings, skipped = _collect_redaction_findings(run_path)
@@ -3104,19 +3041,6 @@ def _redaction_findings_for_line(
             )
 
     return findings
-
-
-def _target_policy(
-    url: str,
-    *,
-    allow_public: bool = False,
-    allowed_hosts: list[str] | None = None,
-) -> dict[str, Any]:
-    return classify_target_url(
-        url,
-        allow_public=allow_public,
-        allowed_hosts=allowed_hosts,
-    )
 
 
 async def _build_readiness_report(

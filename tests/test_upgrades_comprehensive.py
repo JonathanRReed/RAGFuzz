@@ -816,9 +816,9 @@ def test_cli_run_streaming_cost_persistence_and_fail_on_findings(
     extra = run_meta["extra"]
     assert extra["status"] == "completed"
     assert extra["total_cost_usd"] == 0.0
-    assert extra["total_prompt_tokens"] >= 15
-    assert extra["total_completion_tokens"] >= 10
-    assert extra["total_tokens"] == extra["total_prompt_tokens"] + extra["total_completion_tokens"]
+    assert extra["prompt_tokens"] >= 15
+    assert extra["completion_tokens"] >= 10
+    assert extra["total_tokens"] == extra["prompt_tokens"] + extra["completion_tokens"]
 
 
 # ---------------------------------------------------------------------------
