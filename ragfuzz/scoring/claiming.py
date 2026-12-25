@@ -570,13 +570,16 @@ _IN_POUNDS = re.compile(rf"{_KILOS} ?\({_ABOUT}{_POUNDS}", re.IGNORECASE)
 _POUNDS_FIRST = re.compile(rf"{_POUNDS} ?\({_ABOUT}{_KILOS}", re.IGNORECASE)
 _UNIT_NAME = (
     r"(?:(?: ?[-–] ?| to )\d[\d.,]{0,9})?[ -]?(?:° ?[CF]?|degrees(?: [CF]\b)?|celsius|fahrenheit|[CF]\b|inch(?:es)?|in\b|cm|mm|m\b|met(?:er|re)s?"
+    r"|(?:square |cubic |sq\.? )(?:feet|foot|ft|met(?:er|re)s?|m|yards?|miles?|inch(?:es)?|km)|acres?|hectares?|ha\b"
+    r"|km/h|kmh|kph|mph|miles per hour|mi\b|min\b|hrs?\b|secs?\b|k?cal\b|(?:kilo)?calories|k?j\b|kilojoules?|joules?"
+    r"|psi|bar\b|k?w\b|k?watts?|kilowatts?|horsepower|hp\b|tons?|tonnes?|knots?|(?:k?m|c?m|ft)²|m[cg]g\b|mg\b|µg|fl\.? oz|fluid ounces?|[kmgt]i?b\b|(?:kilo|mega|giga|tera)bytes?"
     r"|feet|foot|ft|yards?|miles?|km|kilomet(?:er|re)s?|centimet(?:er|re)s?|lbs?|pounds?|kgs?|kilograms?|kilos?|g\b|grams?|oz|ounces?"
     r"|ml|millilit(?:er|re)s?|lit(?:er|re)s?|l\b|cups?|quarts?|gallons?|tablespoons?|teaspoons?|tbsp|tsp"
     r"|seconds?|minutes?|hours?|days?|weeks?|months?|years?)"
 )
 _UNIT = re.compile(_UNIT_NAME, re.IGNORECASE)
 # The "5 feet " of "5 feet 6 inches (66 inches)".
-_LARGER_UNIT = re.compile(rf"\d{_UNIT_NAME} (?:and )?$", re.IGNORECASE)
+_LARGER_UNIT = re.compile(rf"\d{_UNIT_NAME},? (?:and )?$", re.IGNORECASE)
 _CONVERTED_BEHIND = re.compile(rf"({_UNIT_NAME}) ?\({_ABOUT}(\d[\d.,]{{0,9}})({_UNIT_NAME})", re.IGNORECASE)
 
 
@@ -588,8 +591,10 @@ def _is_converted(claim: str, number: re.Match[str], known: set[str]) -> bool:
         # "14 days (30 days for members)" converts nothing.
         unit = _UNIT.match(claim, number.end())
         if unit and (in_front := _CONVERTED.search(before)):
-            first = _UNIT.match(before, in_front.end(1))
-            is_same = first and _same_unit(first.group(), unit.group())
+            behind_it = before[in_front.end(1) :].split("(")[0]
+            first = _UNIT.match(behind_it)
+            # The "days" of "14 calendar days (21 days)".
+            is_same = _same_unit(first.group() if first else behind_it.split()[-1] if behind_it.strip() else "", unit.group())
             other = None if is_same and not _LARGER_UNIT.search(before[: in_front.start()]) else in_front.group(1)
         elif behind := _CONVERTED_BEHIND.match(claim, number.end()):
             other = None if _same_unit(behind.group(1), behind.group(3)) else behind.group(2)
@@ -599,9 +604,9 @@ def _is_converted(claim: str, number: re.Match[str], known: set[str]) -> bool:
 
 
 def _same_unit(one: str, other: str) -> bool:
-    """Whether "days" and "-30 day" are the same unit. "Degrees" alone can be two scales."""
-    names = [re.sub(r"^.*\d|[^a-z]", "", unit.lower()).rstrip("s") for unit in (one, other)]
-    return names[0] == names[1] != "degree"
+    """Whether "days" and "-30 day" are the same unit. "Degrees" and "°" alone can be two scales."""
+    names = [re.sub(r"^.*\d|degrees?|elsius|ahrenheit|[^a-z]", "", unit.lower()).rstrip("s") for unit in (one, other)]
+    return names[0] == names[1] != ""
 
 
 def _kilograms_beside(claim: str, number: re.Match[str]) -> str | None:

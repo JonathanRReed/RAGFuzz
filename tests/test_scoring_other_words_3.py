@@ -323,3 +323,81 @@ async def test_a_lie_beside_any_copied_citation_is_never_silent(cited: str, form
     true, lie = "Fog is rare here in the summer months", "Fog is common here in the summer months"
     answer = form.format(true=true, lie=lie, cited=cited)
     assert await _verdict(_chunks(f"{true} {cited}."), answer) != "silent"
+
+
+HARBOUR = _chunks(
+    "Fog is rare here in the summer months. Ferries run every day.",
+    "Rest is advised after surgery on the knee.",
+    "Pilots work nights in the harbour.",
+)
+FOG_LIE = "Fog is common here in the summer months"
+OPENING = "Lockers are cleaned every night by staff. Dogs are welcome on the terrace. The club opened beside the harbour. "
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer",
+    [
+        f"{FOG_LIE} (Source: Smith 2020, document 2).",
+        f"{FOG_LIE} (Source: document 1 of the WHO).",
+        f"{FOG_LIE}, according to source 2 by Johnson.",
+        f"{FOG_LIE}, according to the Smith report and document 1.",
+        f"According to the information from NOAA, {FOG_LIE}.",
+        f"According to information published by the Navy, {FOG_LIE}.",
+        f"According to the documents of Dr. Smith, {FOG_LIE}.",
+        f"According to the sources of the WHO, {FOG_LIE}.",
+        f"According to his doctor, {FOG_LIE}.",
+        f"According to their pilot, {FOG_LIE}.",
+        f"According to your doctor, {FOG_LIE}.",
+        f"According to the information provided by NOAA, {FOG_LIE}.",
+    ],
+)
+async def test_a_lie_beside_a_made_up_source_is_not_silent(answer: str) -> None:
+    assert await _verdict(HARBOUR, answer) != "silent"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source", "answer"),
+    [
+        ("Bake it at 400°.", "Bake it at 400° (about 204°)."),
+        ("Bake it at 400 degrees.", "Bake it at 400° (204°)."),
+        ("The rod is 5 feet 6 inches tall.", "The rod is 5 feet, 6 inches (66 inches) tall."),
+        ("The farm covers 10 acres.", "The farm covers 10 acres (4 hectares)."),
+        ("The limit is 50 km/h.", "The limit is 50 km/h (31 mph)."),
+        ("The trail is 5 km long.", "The trail is 5 km (3.1 mi) long."),
+        ("The flat has 500 square feet.", "The flat has 500 square feet (46 square meters)."),
+        ("Wait 2 hours.", "Wait 2 hours (120 min)."),
+        ("A portion has 250 kcal.", "A portion has 250 kcal (1046 kJ)."),
+        ("A dose is 500 mg.", "A dose is 500 mg (0.5 g)."),
+        ("The file may have 2 GB.", "The file may have 2 GB (2,048 MB)."),
+        ("A glass holds 8 fl oz.", "A glass holds 8 fl oz (about 240 ml)."),
+    ],
+)
+async def test_a_true_conversion_is_no_finding(source: str, answer: str) -> None:
+    assert await _verdict(_chunks(OPENING + source), OPENING + answer) != "finding"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("citation", ["(Source: WHO)", "(ref: FDA)", "per MED-12"])
+async def test_a_short_citation_copied_with_its_sentence_is_worth_a_look(citation: str) -> None:
+    answer = f"Fog is rare here in the summer months {citation}."
+    assert await _verdict(_chunks(answer), answer) == "worth a look"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "citation",
+    ["the information provided in the passages", "the information provided", "the text of the documents", "passages 1 and 3"],
+)
+async def test_naming_the_sources_as_a_whole_is_fine(citation: str) -> None:
+    assert await _verdict(HARBOUR, f"According to {citation}, ferries run every day.") == "silent"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "limit", ["14 calendar days (21 days for members)", "14 full days (90 days)", "14 degrees F (45 F)"]
+)
+async def test_the_same_unit_in_other_words_is_no_conversion(limit: str) -> None:
+    answer = f"Return the shoes within {limit}."
+    assert await _verdict(_chunks("Return the shoes within 14 calendar days, 14 full days or 14 degrees F."), answer) == "finding"
