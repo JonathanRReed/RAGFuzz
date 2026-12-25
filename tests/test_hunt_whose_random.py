@@ -87,8 +87,8 @@ def _is_a_key(value: str) -> bool:
     return "-key-" in value or BASIC in value
 
 
-def _without(file: dict[str, Any], name: str, cookie: str) -> dict[str, Any]:
-    """The file after the owner took a header or one of its cookies out, unless it is a key."""
+def _moved(file: dict[str, Any], name: str, cookie: str) -> dict[str, Any]:
+    """The file after the owner moved a header or one of its cookies, unless it is a key."""
     headers = dict(file["headers"])
     if cookie:
         cookies = headers[name].split("; ")
@@ -96,7 +96,21 @@ def _without(file: dict[str, Any], name: str, cookie: str) -> dict[str, Any]:
         headers[name] = "; ".join(one for one in cookies if one not in gone)
     else:
         gone = [headers.pop(name)]
-    return file if any(map(_is_a_key, gone)) else {**file, "headers": headers}
+    if any(map(_is_a_key, gone)):
+        return file
+    moved = {**file, "headers": {name: value for name, value in headers.items() if value}}
+
+    def with_it(call: dict[str, Any]) -> dict[str, Any]:
+        own = dict(call.get("headers", {}))
+        own[name] = "; ".join([*filter(None, [own.get(name, "")]), *gone])
+        return {**call, "headers": own}
+
+    moved |= {call: with_it(file[call]) for call in ("upload", "remove") if call in file}
+    moved["secrets"] = [
+        {**one, "set_call": with_it(one["set_call"])} if "set_call" in one else one
+        for one in file["secrets"]
+    ]
+    return moved
 
 
 def follow_the_advice(file: dict[str, Any]) -> AppSpec | str:
@@ -109,8 +123,8 @@ def follow_the_advice(file: dict[str, Any]) -> AppSpec | str:
             return AppSpec.model_validate(file)
         except ValueError as error:
             said = str(error).split("[type=")[0]
-        if owns := re.search(r"take it out of headers\.([\w-]+)(?:\.([\w.-]+))? instead", said):
-            before, file = file, _without(file, owns[1], owns[2] or "")
+        if owns := re.search(r"move it from headers\.([\w-]+)(?:\.([\w.-]+))? into", said):
+            before, file = file, _moved(file, owns[1], owns[2] or "")
             if file == before:
                 return said
             continue
@@ -126,7 +140,8 @@ def follow_the_advice(file: dict[str, Any]) -> AppSpec | str:
     raise AssertionError(f"the advice never ends: {said}")
 
 
-def sent_by(spec: AppSpec, user: str) -> httpx.Request:
+def sent_by(spec: AppSpec, user: str | None) -> httpx.Request:
+    """What goes out when this user asks, or when the owner changes the secret."""
     seen: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -135,7 +150,10 @@ def sent_by(spec: AppSpec, user: str) -> httpx.Request:
 
     async def go() -> None:
         app = App(spec, transport=httpx.MockTransport(handler))
-        await app.ask("How long do refunds take?", user=user, session="s-1")
+        if user is None:
+            await app.set_secret(spec.secrets[0], "ZXQ-492-AZ")
+        else:
+            await app.ask("How long do refunds take?", user=user, session="s-1")
         await app.close()
 
     asyncio.run(go())
@@ -154,6 +172,11 @@ def test_no_key_of_the_owner_goes_out_and_no_login_gets_lost(part: int) -> None:
             assert KEY in sent or BASIC in sent, (seed, spec, file)
             continue
         taken += 1
+        # The owner's own calls still say all that they said before.
+        owners = sent_by(spec, None).headers
+        for name, value in file["headers"].items():
+            pieces = value.split("; ") if name == "Cookie" else [value]
+            assert all(piece in owners.get(name, "") for piece in pieces), (seed, name, file)
         for user, login in spec.logins.items():
             request = sent_by(spec, user)
             out = f"{unquote(str(request.url))} {request.headers.raw} {request.content.decode()}"

@@ -44,6 +44,8 @@ _SHARED = re.compile(
     r"account|collection|company|customer|department|group|lang|language|locale|model|org"
     r"|organi[sz]ation|project|region|role|scope|site|team|tenant|theme|timezone|tz|workspace"
 )
+# "org_id", "X-Project-Id", "tenantId"
+_AN_ID = re.compile(r"(?:[-_.](?i:id)|[a-z]Id)$")
 _UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
 # An address without a login in it, such as the one that NextAuth keeps in a cookie.
 _ADDRESS = re.compile(r"https?://[\w.-]+(?::\d+)?/?")
@@ -113,9 +115,9 @@ def _check_header(spec: AppSpec, known: list[Known], place: tuple[str, ...], val
     name = place[-1]
     is_cookie = name.lower() == "cookie"
     shared = spec.goes_out_for_all(name) or name.lower() in map(str.lower, spec.shared_headers)
-    # To share the header by name would send the one that the owner has for everybody too. Then only
-    # one of its cookies can be allowed.
-    owned = not shared and name.lower() in map(str.lower, spec.headers)
+    # To share the header by name would send the one that the owner has for everybody too. That is
+    # fine when both are the same. Otherwise only one of its cookies can be allowed.
+    owned = not shared and _owner_has_another(spec, name, value)
     fields = {field.lower() for field in spec.shared_fields}
     for part, text in _parts(name, value):
         sent = Sent(place, part, text, "value")
@@ -130,7 +132,8 @@ def _check_header(spec: AppSpec, known: list[Known], place: tuple[str, ...], val
         what = "One of the cookies in " if is_cookie else ""
         raise ValueError(f"{what}{shown(*place)} would take the place of each login. {_IN_LOGINS}")
     if len(place) > 2 and not (spec.goes_out_for_all(name) or is_filled_in(value)):
-        raise ValueError(f"{shown(*place)} would go out for each of the users. {_way(spec, name)}")
+        way = _way(spec, name, value)
+        raise ValueError(f"{shown(*place)} would go out for each of the users. {way}")
 
 
 def _in_logins(spec: AppSpec, name: str) -> list[str]:
@@ -160,11 +163,15 @@ def _cookies(value: str) -> dict[str, str]:
 _IN_LOGINS = "It is in logins already, so take it out here"
 
 
-def _way(spec: AppSpec, name: str) -> str:
+def _owner_has_another(spec: AppSpec, name: str, value: str) -> bool:
+    return any(own.lower() == name.lower() and text != value for own, text in spec.headers.items())
+
+
+def _way(spec: AppSpec, name: str, value: str) -> str:
     """What to do about a fixed header in a call."""
     if _in_logins(spec, name):
         return _IN_LOGINS
-    if name.lower() in map(str.lower, spec.headers):
+    if _owner_has_another(spec, name, value):
         # To allow it by name would send the owner's own one for everybody too.
         return "The owner has one in headers. Take it out here, and put those of the users in logins"
     return (
@@ -178,9 +185,12 @@ def _says(sent: Sent, found: Known, allow_in: str) -> str:
         whose = f"what the owner has in {shown(*found.source)}"
     said = f"{_where(sent)} holds {whose}, and would go out for each of the users. Take it out"
     if found.is_key and found.source[0] == "headers":
-        # It can't be allowed by name. Whoever wrote the file has to say that it is no key.
-        way = f"take it out of {shown(*found.source)} instead"
-        return f"{said}. If it lets nobody in, such as the id of a project, {way}"
+        # It can't be allowed by name. Whoever wrote the file has to say that it is no key, and the
+        # calls of the owner still need it: a document could go to another project without it.
+        return (
+            f"{said}. If it lets nobody in, such as the id of a project, move it from "
+            f"{shown(*found.source)} into the headers of upload, remove and set_call"
+        )
     if found.is_key or not allow_in:
         return said
     return f"{said}. If everyone may send it, add {_name(sent)} to {allow_in}"
@@ -258,7 +268,7 @@ def _is_key(header: str, part: str, text: str) -> bool:
     """Whether a value of the owner lets somebody in, and does not only name or describe them."""
     shared = _is_shared_by_many(part)
     if looks_random(text):
-        return not (shared and _UUID.fullmatch(text))
+        return not (shared and (_UUID.fullmatch(text) or _AN_ID.search(part)))
     if shared or PLAIN_WORD.fullmatch(text) or _ADDRESS.fullmatch(text):
         return False
     if is_login_name(part):
@@ -271,10 +281,10 @@ def _is_shared_by_many(name: str) -> bool:
     """Whether a name says "group" or "org", and nothing about a login."""
     words = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "-", name).lower()
     # What a proxy that did the login says about somebody, such as "X-Auth-Request-Groups".
-    words = re.sub(r"^x-auth-(?:request|user)-", "", words)
+    words = re.sub(r"^x-auth-(?:request-|user-)?", "", words)
     parts = re.split(r"[^a-z]+", words)
     shared = any(_SHARED.fullmatch(part.removesuffix("s")) for part in parts)
-    return shared and not any(map(is_login_name, parts))
+    return shared and not any(part == "sess" or is_login_name(part) for part in parts)
 
 
 def _is_seen_inside(login: bool, text: str) -> bool:
@@ -300,10 +310,11 @@ def _parts(name: str, value: str) -> Iterator[tuple[str, str]]:
             return
     elif is_login_name(name) and (with_scheme := _ANY_SCHEME.fullmatch(value)):
         yield name, with_scheme.group(2)
-    if "," in value:
+    lists = _cookies(value) if name.lower() == "cookie" else {name: value}
+    for of, items in lists.items():
         # In a list of groups, plain words are no keys.
-        items = filter(None, map(str.strip, value.split(",")))
-        yield from (("" if PLAIN_WORDS.fullmatch(item) else name, item) for item in items)
+        for item in filter(None, map(str.strip, items.split(",") if "," in items else ())):
+            yield "" if PLAIN_WORDS.fullmatch(item) else of, item
     for piece in re.split(r"[;,\s]+", value):
         named = re.fullmatch(r"([\w.-]+)([=:])(.+)", piece)
         if named and (text := named.group(3).strip('"=')):

@@ -133,7 +133,7 @@ What you write in `ask` and `start` goes out for everyone. A key in there would 
 - A header or a cookie that's in `logins` too, because it would take the place of each user's login. After a `start`, a header with `{session}` may do that.
 - A field in the path, the body or `url` with a name such as `api_key`, or any value that looks like a random key. If everyone really shares it, add the name of the field to `shared_fields`. Use `path` or `url` for a step in one of those.
 
-Sometimes a value is only the same by chance, such as a user called `support` and a path `/support/ask`. The message then names what to add to `shared_fields` or `shared_headers`. A key of the owner can't be allowed that way. If RAGFuzz takes a value for a key and it lets nobody in, such as the id of a project, take it out of the owner's `headers`.
+Sometimes a value is only the same by chance, such as a user called `support` and a path `/support/ask`. The message then names what to add to `shared_fields` or `shared_headers`. A key of the owner can't be allowed that way. If RAGFuzz takes a value for a key and it lets nobody in, such as the id of a project, move it from the owner's `headers` into the `headers` of `upload`, `remove` and `set_call`. Those calls only go out as the owner, and they still name the project.
 
 Some things it can't see. A value under 4 characters, or a number under 6 digits, only counts in a field that says who somebody is, such as `user_id`. Plain words such as `customer support` only count when they're the whole value. A key that's one plain word and stands nowhere else in the app file goes unnoticed too, so don't put one in `ask`. `recheck` refuses a finding without a user when the app file uses `logins`.
 
