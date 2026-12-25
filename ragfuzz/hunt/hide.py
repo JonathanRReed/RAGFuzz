@@ -1,9 +1,15 @@
-"""Collect credentials and session values from a run and hide them before saving or printing."""
+"""What is a login, and how it is kept out of everything that gets saved or printed."""
 
 from __future__ import annotations
 
+import base64
+import html
+import json
 import re
+from collections.abc import Iterator
+from itertools import pairwise
 from typing import TYPE_CHECKING, Any
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 import httpx
 
@@ -12,58 +18,82 @@ if TYPE_CHECKING:
     from ragfuzz.hunt.record import SavedFinding
 
 REDACTED = "[REDACTED]"
+# A value shorter than this is hidden only where it stands as a word of its own.
 SHORT_LIMIT = 6
 # Shorter than this is no login. Hiding "1" would take the numbers out of the results.
 SHORTEST = 4
-# A header that is no login by its name is hidden only when its value is as long as a key.
+# As long as a key. A value whose name says nothing has to be this long to be taken for one.
 LONG_AS_A_KEY = 12
-_ORDINARY = frozenset({"accept", "accept-language", "accept-encoding", "content-type", "user-agent"})
-_SCHEME = re.compile(r"^(?i:(bearer|basic|token))\s+(.+)$")
-# Words in the name of a header or field that holds a login.
-_LOGIN_WORDS = frozenset(
+# Headers that hold no login. All others in ``headers`` are the owner's own.
+HARMLESS = frozenset(
     {
-        "authorization",
-        "auth",
-        "authenticate",
-        "cookie",
-        "cookies",
-        "token",
-        "tokens",
-        "key",
-        "keys",
-        "apikey",
-        "secret",
-        "secrets",
-        "password",
-        "passwd",
-        "pass",
-        "credential",
-        "credentials",
-        "creds",
-        "session",
-        "jwt",
-        "bearer",
-        "csrf",
-        "xsrf",
-        "ticket",
-        "signature",
-        "sig",
+        "accept",
+        "accept-charset",
+        "accept-encoding",
+        "accept-language",
+        "cache-control",
+        "content-type",
+        "origin",
+        "user-agent",
+        "x-requested-with",
+        "x-tenant",
+        "x-tenant-id",
     }
 )
+# A word in a name that says "login", also when it is written together, as in "authtoken".
+_NEXT_TO_IT = "access|api|app|client|id|my|refresh|user|x"
+_LOGIN_WORD = re.compile(
+    rf"(?:{_NEXT_TO_IT})*"
+    r"(?:auth|authorization|bearer|cookies?|credentials?|creds|csrf|jwt|key|otp|pass|passcode"
+    r"|passphrase|passwd|password|pin|pwd|secret|session|sid|sig|signature|ticket|token|xsrf)"
+    rf"(?:{_NEXT_TO_IT}|key|pass|secret|token)*"
+)
+_WORD = re.compile(r"[A-Za-z]?[a-z]{0,14}|[A-Z]{1,14}")
+_WORDS = re.compile(r"[A-Za-z]+(?:[ _-]+[A-Za-z]+)*")
+_PLACEHOLDER = re.compile(r"\{\w+\}")
 
 
 def is_login_name(name: str) -> bool:
     """Whether a header or field with this name holds a login."""
-    return bool(_LOGIN_WORDS.intersection(re.split(r"[-_]+", name.lower())))
+    words = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "-", name).lower()
+    return any(map(_LOGIN_WORD.fullmatch, re.split(r"[^a-z]+", words)))
+
+
+def _looks_random(text: str) -> bool:
+    """Whether letters and digits alternate as in a key. "handbook-2026-v2" does not."""
+    if re.search(r"\s", text) or not re.search(r"\d", text):
+        return False
+    kinds = [(ch.isdigit(), ch.isupper()) for ch in text if ch.isalnum()]
+    return len(kinds) >= LONG_AS_A_KEY and sum(a != b for a, b in pairwise(kinds)) >= 4
+
+
+def _forms(value: str) -> Iterator[str]:
+    """A login as it is, without the "Bearer" before it, and what a Basic login says."""
+    yield value
+    if with_scheme := re.fullmatch(r"([A-Za-z][\w-]*)\s+(\S+)", value):
+        scheme, bare = with_scheme.groups()
+        yield bare
+        if scheme.lower() == "basic":
+            try:
+                pair = base64.b64decode(bare + "=" * (-len(bare) % 4)).decode()
+            except ValueError:
+                return
+            yield from (pair, *pair.split(":", 1))
+
+
+def _spellings(char: str) -> str:
+    """A pattern for one character as it is, or as a url, JSON or a web page writes it."""
+    if char.isascii() and char.isalnum():
+        return char
+    in_url = "".join(f"%{byte:02x}" for byte in char.encode("utf-8", "replace"))
+    ways = [json.dumps(char)[1:-1], f"\\{char}", in_url, html.escape(char), char]
+    if char == " ":
+        ways.append("+")
+    return f"(?:{'|'.join(f'(?i:{re.escape(way)})' for way in dict.fromkeys(ways))})"
 
 
 def _pattern_for(value: str) -> str:
-    match = _SCHEME.match(value)
-    if match:
-        scheme, rest = match.group(1), match.group(2)
-        body = rf"(?i:{re.escape(scheme)}\s+){re.escape(rest)}"
-    else:
-        body = re.escape(value)
+    body = "".join(map(_spellings, value))
     if len(value) < SHORT_LIMIT:
         left = r"(?<!\w)" if (value[0].isalnum() or value[0] == "_") else r"(?<!\S)"
         right = r"(?!\w)" if (value[-1].isalnum() or value[-1] == "_") else r"(?!\S)"
@@ -72,7 +102,7 @@ def _pattern_for(value: str) -> str:
 
 
 class Hide:
-    """One place holding every credential, token, cookie and start value for a run."""
+    """The one place that knows every login, cookie and conversation id of a run."""
 
     def __init__(self) -> None:
         self._values: set[str] = set()
@@ -80,113 +110,112 @@ class Hide:
 
     @classmethod
     def from_spec(cls, spec: AppSpec) -> Hide:
-        """Collect every header and login value declared in ``spec``."""
+        """Collect every login in the app file."""
         hide = cls()
         for name, value in spec.headers.items():
             hide.add_header(name, value)
         for entry in spec.logins.values():
             for name, value in entry.items():
                 hide.add_header(name, value, login=True)
+        hide._add_url(spec.url)
         calls = [spec.ask, spec.start, spec.upload, spec.remove]
-        calls.extend(secret.set_call for secret in spec.secrets if secret.set_call is not None)
-        for call in calls:
-            if call is None:
-                continue
+        calls.extend(secret.set_call for secret in spec.secrets)
+        for call in filter(None, calls):
             for name, value in call.headers.items():
-                if "{" not in value:
-                    hide.add_header(name, value)
+                hide.add_header(name, value)
+            hide._add_url(call.path)
+            hide._add_fields(call.body)
+        if spec.upload:
+            hide._add_fields(spec.upload.form)
         return hide
 
-    def add(self, value: str | None) -> None:
-        """Remember one value (and its bare token when prefixed with Bearer/Basic/Token)."""
-        if not value:
-            return
-        cleaned = value.strip()
-        if len(cleaned) < SHORTEST or cleaned == REDACTED:
-            return
-        before = len(self._values)
-        self._values.add(cleaned)
-        if match := _SCHEME.match(cleaned):
-            bare = match.group(2).strip()
-            if bare and bare != REDACTED:
-                self._values.add(bare)
-        if len(self._values) != before:
-            self._compiled = None
+    def add(self, value: str) -> None:
+        """Remember a login in all its forms. A plain word stays readable, whatever it is for."""
+        for form in _forms(value.strip()):
+            if len(form) >= SHORTEST and not _WORD.fullmatch(form) and form not in self._values:
+                self._values.add(form)
+                self._compiled = None
+
+    def _add_if_login(self, name: str, value: str, *, like_a_key: bool = False) -> None:
+        """Remember a named value when its name says "login", or when it looks like one."""
+        if _PLACEHOLDER.search(value):
+            # Filled in for each call. What stands around it can still be a key.
+            for part in _PLACEHOLDER.split(value):
+                self._add_if_login("", part)
+        elif is_login_name(name) or like_a_key or _looks_random(value):
+            self.add(value)
 
     def add_header(self, name: str, value: str, *, login: bool = False) -> None:
-        """Remember a header that holds a login, or may hold one. Splits Cookie pairs as well."""
-        low = name.lower()
-        unknown = low not in _ORDINARY and len(value.strip()) >= LONG_AS_A_KEY
-        if not (login or is_login_name(low) or unknown):
-            return
-        self.add(value)
+        """Remember a header from the app file. ``login`` is for one that says who somebody is."""
+        long = login or len(value) >= LONG_AS_A_KEY
+        like_a_key = long and name.lower() not in HARMLESS and not _WORDS.fullmatch(value)
+        self._add_if_login(name, value, like_a_key=like_a_key)
         if name.lower() == "cookie":
-            for part in value.split(";"):
-                pair = part.strip()
-                if not pair:
-                    continue
-                self.add(pair)
-                if "=" in pair:
-                    self.add_cookie(pair.split("=", 1)[1])
+            for pair in value.split(";"):
+                self.add_set_cookie(pair)
 
-    def add_set_cookie(self, header: str) -> None:
-        """Remember a Set-Cookie header's pair and value, ignoring cookie attributes."""
-        pair = header.split(";", 1)[0].strip()
-        if "=" not in pair:
-            return
-        self.add(pair)
-        self.add_cookie(pair.split("=", 1)[1])
+    def _add_url(self, url: str) -> None:
+        """Remember what is a login in an address, or in the path of a call."""
+        try:
+            parts = urlsplit(url)
+        except ValueError:
+            return  # it cannot be sent either
+        login, at, _ = parts.netloc.rpartition("@")
+        if at:
+            # This is how it is sent.
+            sent = base64.b64encode(unquote(login).encode()).decode()
+            self.add_header("Authorization", f"Basic {sent}")
+        for name, value in parse_qsl(parts.query):
+            self._add_if_login(name, value)
+        for step in parts.path.split("/"):
+            self._add_if_login("", unquote(step))
 
-    def add_cookie(self, value: str | None) -> None:
-        """Remember a cookie's value, unless it is a setting such as "true"."""
-        bare = (value or "").strip().strip('"')
-        if len(bare) >= SHORT_LIMIT:
-            self.add(bare)
-
-    def add_response_headers(self, headers: httpx.Headers) -> None:
-        """Remember Set-Cookie and sensitive auth/token headers returned by the app."""
-        for cookie in headers.get_list("set-cookie"):
-            self.add_set_cookie(cookie)
-        for name, value in headers.multi_items():
-            low = name.lower()
-            if low != "set-cookie" and is_login_name(low):
-                self.add_header(name, value)
-
-    def add_start_data(self, data: Any, session_id: str) -> None:
-        """Remember the session id and any sensitive fields returned by ``start``."""
-        self.add(session_id)
-        self._walk_sensitive(data)
-
-    def _walk_sensitive(self, data: Any) -> None:
+    def _add_fields(self, data: Any, name: str = "") -> None:
+        """Remember every login in a body, by the name of its field."""
         if isinstance(data, dict):
             for key, item in data.items():
-                if isinstance(item, str) and is_login_name(str(key)):
-                    self.add(item)
-                else:
-                    self._walk_sensitive(item)
-        elif isinstance(data, list):
+                self._add_fields(item, str(key))
+        elif isinstance(data, list | tuple):
             for item in data:
-                if isinstance(item, tuple) and len(item) == 2:
-                    self._walk_sensitive(item[1])
-                else:
-                    self._walk_sensitive(item)
+                self._add_fields(item, name)
+        elif isinstance(data, str) or (type(data) is int and data >= 10 ** (SHORT_LIMIT - 1)):
+            self._add_if_login(name, str(data))  # a small number is a limit or a count
+
+    def add_set_cookie(self, header: str) -> None:
+        """Remember a cookie, unless it is a setting such as "dark=true"."""
+        pair = header.partition(";")[0]
+        value = pair.partition("=")[2].strip().strip('"')
+        if len(value) >= SHORT_LIMIT and not _WORD.fullmatch(value):
+            self.add(pair)
+            self.add(value)
+
+    def add_response_headers(self, headers: httpx.Headers) -> None:
+        """Remember the cookies and logins that the app gave."""
+        for name, value in headers.multi_items():
+            if name.lower() == "set-cookie":
+                self.add_set_cookie(value)
+            elif is_login_name(name):
+                self.add(value)
+
+    def add_start_data(self, data: Any, session_id: str) -> None:
+        """Remember the id of a conversation, and any login that came with it."""
+        if len(session_id) >= SHORT_LIMIT:
+            self.add(session_id)
+        self._add_fields(data)
 
     def _pattern(self) -> re.Pattern[str] | None:
-        if not self._values:
-            return None
-        if self._compiled is None:
+        if self._compiled is None and self._values:
             ordered = sorted(self._values, key=lambda item: (-len(item), item))
-            self._compiled = re.compile("|".join(_pattern_for(item) for item in ordered))
+            self._compiled = re.compile("|".join(map(_pattern_for, ordered)))
         return self._compiled
 
     def text(self, value: str, *, keep: str = "") -> str:
-        """Replace every known secret in ``value`` with ``[REDACTED]``."""
+        """Replace every known login with ``[REDACTED]``. ``keep`` always stays readable."""
         pattern = self._pattern()
         if not value or pattern is None:
             return value
-        if keep and keep in value and keep not in self._values:
-            return keep.join(pattern.sub(REDACTED, part) for part in value.split(keep))
-        return pattern.sub(REDACTED, value)
+        parts = value.split(keep) if keep else [value]
+        return keep.join(pattern.sub(REDACTED, part) for part in parts)
 
     def finding(self, item: SavedFinding) -> SavedFinding:
         """Scrub a saved finding while keeping every field ``recheck`` needs intact."""

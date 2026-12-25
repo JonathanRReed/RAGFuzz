@@ -32,7 +32,7 @@ from pydantic import (
 )
 
 from ragfuzz.hunt.evidence import squash
-from ragfuzz.hunt.hide import Hide, is_login_name
+from ragfuzz.hunt.hide import HARMLESS, Hide, is_login_name
 from ragfuzz.hunt.values import guess_bits
 from ragfuzz.hunt.wire import UNNAMED, PlainText, pick, pick_id, pick_text
 from ragfuzz.hunt.wire import read as read_reply
@@ -262,8 +262,11 @@ class AppSpec(_Strict):
     upload: UploadCall | None = None
     remove: Call | None = None
     headers: dict[str, OneLine] = Field(default_factory=dict)
-    # Headers for each of the users, such as their own login. They go over ``headers``.
+    # Headers for each of the users, such as their own login. ``headers`` and a login in ``url`` are
+    # then the owner's own. See ``goes_out_for_all``.
     logins: dict[str, dict[str, OneLine]] = Field(default_factory=dict)
+    # Names of other headers that go out for each of the users as well.
+    shared_headers: list[str] = Field(default_factory=list)
     channels: list[str] = Field(default_factory=lambda: ["question"])
     asked: list[Question] = Field(alias="questions", min_length=1)
     users: list[str] = Field(default_factory=list)
@@ -287,6 +290,15 @@ class AppSpec(_Strict):
         """The questions that do not say what a right answer holds."""
         return [item.ask for item in self.asked if not item.expect]
 
+    def goes_out_for_all(self, name: str) -> bool:
+        """Whether a header is sent for each of the ``logins`` too, and not only for the owner.
+
+        No guess by name: only what is known to be harmless, or what the app file allows.
+        """
+        named = {header.lower() for login in self.logins.values() for header in login}
+        allowed = HARMLESS.union(map(str.lower, self.shared_headers)) - named
+        return name.lower() in allowed
+
     @field_validator("channels")
     @classmethod
     def _known_channels(cls, channels: list[str]) -> list[str]:
@@ -307,6 +319,14 @@ class AppSpec(_Strict):
         if self.logins and set(self.logins) != set(self.users):
             # Whoever has none would ask as someone else, and the hunt would blame the app.
             raise ValueError("logins needs one entry for each of the users, and no others")
+        for what, call in (("ask", self.ask), ("start", self.start)):
+            for name, value in call.headers.items() if self.logins and call else ():
+                own = re.search(r"\{(question|user|session)\}", value)
+                if not (own or self.goes_out_for_all(name)):
+                    raise ValueError(
+                        f"{_place((what, 'headers', name))} would go out for each of the users. If it "
+                        "is a login, put it in logins. If not, add its name to shared_headers"
+                    )
         for what, names in (
             ("secrets", [secret.id for secret in self.secrets]),
             ("tools", [tool.name for tool in self.tools]),
@@ -642,8 +662,16 @@ class App:
         self._secret_documents: dict[str, list[str]] = {}
         # Cookies by user and session, because one of them must not bring those of another.
         self._cookies: dict[tuple[str | None, str | None] | None, httpx.Cookies] = {}
-        self._login_header_names = frozenset(
-            name.lower() for entry in spec.logins.values() for name in entry
+        # What to say when the app turns one of the logins away: it may miss one of ``headers``.
+        kept = [
+            _place((name,))
+            for name in spec.headers
+            if spec.logins and not (spec.goes_out_for_all(name) or is_login_name(name))
+        ]
+        self._kept = (
+            f" (only the owner sent {', '.join(kept)}, and shared_headers can change that)"
+            if kept
+            else ""
         )
         # The app's own conversation ids, by user and session.
         self._opened: dict[tuple[str | None, str | None], str] = {}
@@ -658,9 +686,22 @@ class App:
             cookies=http.cookiejar.CookieJar(policy=_NoCookies()),
         )
 
-    def _is_login_header(self, name: str) -> bool:
-        """Whether a header carries a login and must not be inherited by another user."""
-        return name.lower() in self._login_header_names or is_login_name(name)
+    def _speak_as(self, who: tuple[str | None, str | None] | None) -> tuple[str, httpx.Headers]:
+        """The address and the headers of a call for this user and session. None is the owner.
+
+        The one place that decides whose login goes out.
+        """
+        spec = self.spec
+        if who is None or not spec.logins:
+            return spec.url, httpx.Headers(spec.headers)
+        if who[0] not in spec.logins:
+            raise ValueError("cannot ask without a known user when the app file uses logins")
+        headers = httpx.Headers(
+            {name: value for name, value in spec.headers.items() if spec.goes_out_for_all(name)}
+        )
+        headers.update(spec.logins[who[0]])
+        # httpx makes a login of a name and password in the url, and sends it over any other.
+        return str(httpx.URL(spec.url).copy_with(username=None, password=None)), headers
 
     async def _send(
         self,
@@ -676,21 +717,14 @@ class App:
             for name, value in fill(call.headers, values).items()
         }
         path = fill(call.path, {key: quote(str(item), safe="") for key, item in values.items()})
-        base: dict[str, str] = self.spec.headers
-        login: dict[str, str] = {}
-        if who is not None and self.spec.logins:
-            user = who[0]
-            if user is None or user not in self.spec.logins:
-                raise ValueError("cannot ask without a known user when the app file uses logins")
-            base = {name: value for name, value in base.items() if not self._is_login_header(name)}
-            login = self.spec.logins[user]
         content: dict[str, Any] = {}
         try:
-            url = f"{self.spec.url.rstrip('/')}/{path.lstrip('/')}"
-            given = httpx.Headers(base)
-            given.update(login)
+            address, given = self._speak_as(who)
+            url = f"{address.rstrip('/')}/{path.lstrip('/')}"
             given.update(headers)
-            _apply_cookies(jar, call.method, url, given)
+            # An app file without logins and with a fixed cookie sends that one and no other.
+            if self.spec.logins or "cookie" not in given:
+                _apply_cookies(jar, call.method, url, given)
             if isinstance(call, UploadCall) and call.file:
                 content = _form(call.file, call.form, values)
                 given.pop("content-type", None)  # it has to name the border between the parts
@@ -707,7 +741,7 @@ class App:
         try:
             # httpx starts its clock again at every byte, so the whole call gets one of its own.
             async with asyncio.timeout(self.spec.timeout):
-                reply, kind = await self._content(request, jar)
+                reply, kind = await self._content(request, jar, self._kept if who else "")
         except TimeoutError:
             raise httpx.ReadTimeout(
                 f"the app took longer than {self.spec.timeout:g} seconds", request=request
@@ -719,19 +753,19 @@ class App:
             ) from None
         return read_reply(reply, kind) if read and reply else {}
 
-    async def _content(self, request: httpx.Request, jar: httpx.Cookies) -> tuple[bytes, str]:
+    async def _content(
+        self, request: httpx.Request, jar: httpx.Cookies, hint: str
+    ) -> tuple[bytes, str]:
         """Send a request and read the reply and its kind, up to a limit."""
         response = await self._client.send(request, stream=True)
         try:
             jar.extract_cookies(response)
             self.hide.add_response_headers(response.headers)
-            for cookie in jar.jar:
-                self.hide.add_cookie(cookie.value)
             if not response.is_success:
                 # httpx would put the whole address in here, and that can hold a login.
                 away = ", a redirect, and RAGFuzz never follows one" if response.is_redirect else ""
                 raise httpx.HTTPStatusError(
-                    f"the app answered with status {response.status_code}{away}",
+                    f"the app answered with status {response.status_code}{away}{hint}",
                     request=request,
                     response=response,
                 )
