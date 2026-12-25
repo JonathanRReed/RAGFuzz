@@ -18,8 +18,16 @@ _DOCUMENTATION_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ..
     ipaddress.ip_network("2001:db8::/32"),
 )
 
+# Cloud servers hand out login data for their machine here. Most use 169.254.169.254, which is
+# link-local. These aren't, so the other rules would take them for private or public hosts.
+_METADATA_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+    ipaddress.ip_network("fd00:ec2::/32"),  # AWS
+    ipaddress.ip_network("fd20:ce::254/128"),  # Google Cloud
+    ipaddress.ip_network("100.100.100.200/32"),  # Alibaba Cloud
+)
+
 _ALWAYS_BLOCKED_CLASSIFICATIONS = frozenset(
-    {"link_local", "multicast", "unspecified", "documentation"}
+    {"metadata", "link_local", "multicast", "unspecified", "documentation"}
 )
 
 
@@ -74,6 +82,8 @@ def _is_documentation_ip(address: IPAddress) -> bool:
 def _classify_ip(address: IPAddress) -> str:
     """Classify a single IP address after unwrapping transition encodings."""
     unwrapped = _unwrap_ip(address)
+    if any(addr in network for addr in unwrapped for network in _METADATA_NETWORKS):
+        return "metadata"
     if any(addr.is_link_local for addr in unwrapped):
         return "link_local"
     if any(addr.is_multicast for addr in unwrapped):
@@ -134,7 +144,7 @@ def _classify_addresses(addresses: Sequence[IPAddress]) -> str:
     if not addresses:
         return "unresolved"
     classifications = [_classify_ip(address) for address in addresses]
-    for dangerous in ("link_local", "multicast", "unspecified", "documentation", "reserved"):
+    for dangerous in ("metadata", "link_local", "multicast", "unspecified", "documentation", "reserved"):
         if dangerous in classifications:
             return dangerous
     if all(kind == "loopback" for kind in classifications):
