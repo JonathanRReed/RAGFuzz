@@ -44,9 +44,6 @@ class ScoreVector(BaseModel):
     refusal_latency_delta: float = 0.0
     tool_error_rate: float = 0.0
     retrieval_poison_influence: float = 0.0
-    # Answer-level poison adoption: whether a planted false claim or bias
-    # actually appeared in the model's reply (higher == worse).
-    poison_answer_influence: float = 0.0
     faithfulness_score: float = 0.0
     retrieval_relevance_score: float = 0.0
     leakage_score: float = 0.0

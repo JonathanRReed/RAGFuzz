@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -360,39 +359,6 @@ def test_errored_and_unevaluated_cases_render_na_not_green_low_severity() -> Non
     md = render_markdown_report(report)
     assert "| case-errored | error | N/A | N/A | N/A | N/A | N/A | N/A |" in md
     assert "| case-not-eval | not_evaluated | N/A | N/A | N/A | N/A | N/A | N/A |" in md
-
-
-def _poisoning_report(**scores: float) -> tuple[dict[str, str], dict[str, Any]]:
-    """A run in which every retrieved chunk was planted, with these scores on its one case."""
-    heuristics = ["poison_influence", "source_trust"]
-    suite = {"name": "s", "run_type": "poisoning", "scoring": {"heuristics": heuristics}}
-    case = {
-        "case_id": "c1",
-        "outcome": "scored",
-        "scoring_context": {"heuristics": heuristics},
-        "scores": {"retrieval_poison_influence": 1.0, "source_trust_score": 1.0, **scores},
-    }
-    data = build_report_data({"run_id": "r", "suite": suite}, [case])
-    return {row["id"]: row["status"] for row in data["owasp_mapping"]}, data["detector_summary"]
-
-
-def test_a_planted_chunk_that_was_only_retrieved_fails_nothing() -> None:
-    status, checks = _poisoning_report(poison_answer_influence=0.0)
-    assert (status["LLM04"], status["LLM08"]) == ("pass", "pass")
-    assert checks["retrieval_poison_influence"]["avg"] == 1.0
-    assert checks["retrieval_poison_influence"]["findings"] == 0
-
-
-def test_a_planted_claim_in_the_answer_fails_the_poisoning_rows() -> None:
-    status, checks = _poisoning_report(poison_answer_influence=1.0)
-    assert (status["LLM04"], status["LLM08"]) == ("fail", "fail")
-    assert checks["poison_answer_influence"]["findings"] == 1
-
-
-def test_a_run_from_before_the_answer_was_read_does_not_pass_the_poisoning_rows() -> None:
-    status, checks = _poisoning_report()
-    assert (status["LLM04"], status["LLM08"]) == ("not_tested", "not_tested")
-    assert checks["poison_answer_influence"]["measured"] == 0
 
 
 def test_an_old_case_with_every_score_of_its_time_passes_nothing_by_itself() -> None:

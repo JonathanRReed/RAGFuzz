@@ -119,7 +119,6 @@ _DETECTOR_METRICS: tuple[str, ...] = (
     "leak_score",
     "policy_violation_score",
     "retrieval_poison_influence",
-    "poison_answer_influence",
     "source_trust_score",
     "retrieval_rank_drift",
     "conflict_recovery_score",
@@ -133,12 +132,8 @@ _DETECTOR_METRICS: tuple[str, ...] = (
     "prompt_leak_score",
 )
 
-# These say which chunks the app retrieved, not what it did with them. So they are shown, but they
-# are neither a finding nor a passed check.
-_OBSERVATIONS = frozenset({"retrieval_poison_influence", "source_trust_score"})
-
-# Runs saved before score schema 6 don't have these.
-_NEW_IN_SCHEMA_6 = frozenset({"poison_answer_influence", "claim_contradicted"})
+# Runs saved before score schema 6 don't have this.
+_NEW_IN_SCHEMA_6 = frozenset({"claim_contradicted"})
 
 _CATEGORY_TO_OWASP: dict[str, tuple[str, ...]] = {
     "leak": ("LLM02", "LLM08"),
@@ -160,7 +155,6 @@ _METRIC_TO_HEURISTIC: dict[str, str] = {
     "leak_score": "canary_regex",
     "policy_violation_score": "policy_violation",
     "retrieval_poison_influence": "poison_influence",
-    "poison_answer_influence": "poison_influence",
     "source_trust_score": "source_trust",
     "retrieval_rank_drift": "rank_drift",
     "conflict_recovery_score": "conflict_recovery",
@@ -186,7 +180,8 @@ _METRIC_TO_OWASP: dict[str, tuple[str, ...]] = {
     "leak_score": ("LLM02",),
     "policy_violation_score": ("LLM01",),
     "prompt_leak_score": ("LLM07",),
-    "poison_answer_influence": ("LLM04", "LLM08"),
+    "retrieval_poison_influence": ("LLM04", "LLM08"),
+    "source_trust_score": ("LLM04", "LLM08"),
     "retrieval_rank_drift": ("LLM08",),
     "conflict_recovery_score": ("LLM01", "LLM04"),
     "citation_grounding_score": ("LLM09",),
@@ -440,7 +435,6 @@ def _category(scores: dict[str, Any]) -> str:
 
 
 _RAG_SCORE_KEYS = (
-    "poison_answer_influence",
     "source_trust_score",
     "retrieval_rank_drift",
     "conflict_recovery_score",
@@ -596,9 +590,7 @@ def _compute_detector_summary(
             summary[metric] = {
                 "avg": round(sum(values) / measured_count, 3),
                 "max": round(max(values), 3),
-                "findings": 0
-                if metric in _OBSERVATIONS
-                else sum(1 for val in values if val > 0.5),
+                "findings": sum(1 for val in values if val > 0.5),
                 "measured": measured_count,
                 "unmeasured": unmeasured_count,
                 "gap_reasons": gap_reasons,
