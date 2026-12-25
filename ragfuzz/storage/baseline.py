@@ -2,27 +2,21 @@
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
-import os
 import re
-import tempfile
 from pathlib import Path
 from typing import Any
 
 from ragfuzz.scoring.outcomes import (
-    failure_score,
-    is_failure,
-    prompt_counts,
     repeated_prompts_message,
     score_schema_versions,
     score_schemas_compatible,
-    scored_cases,
+    summarize_cases,
 )
+from ragfuzz.storage.files import atomic_write_text
 
 _SAFE_BASELINE_COMPONENT = re.compile(r"[^A-Za-z0-9_.-]+")
-_BASELINE_HASH = re.compile(r"[a-f0-9]{16}")
 _VOLATILE_CASE_KEYS = frozenset({"timestamp", "run_id", "trace_id"})
 
 
@@ -30,37 +24,6 @@ def _safe_baseline_component(value: str) -> str:
     component = _SAFE_BASELINE_COMPONENT.sub("-", value).strip(".-")
     suite_hash = hashlib.sha256(value.encode()).hexdigest()[:12]
     return f"{(component[:64] or 'suite')}-{suite_hash}"
-
-
-def _safe_baseline_hash(value: str) -> str:
-    if not _BASELINE_HASH.fullmatch(value):
-        raise ValueError("baseline_hash must be a 16-character lowercase hex digest")
-    return value
-
-
-def _atomic_write_text(path: Path, content: str) -> None:
-    """Atomically write UTF-8 text to ``path`` via a sibling temporary file."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: str | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=path.parent,
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            tmp_path = handle.name
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
-        tmp_path = None
-    finally:
-        if tmp_path is not None:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_path)
 
 
 def _strip_volatile_keys(value: Any) -> Any:
@@ -115,71 +78,36 @@ class BaselineManager:
             "baseline_hash": baseline_hash,
             "metadata": metadata or {},
             "cases": cases,
-            "summary": self._calculate_summary(cases),
+            "summary": summarize_cases(cases),
             "score_schema_version": next(iter(versions)) if len(versions) == 1 else None,
         }
 
-        _atomic_write_text(baseline_path, json.dumps(baseline_data, indent=2, default=str))
+        atomic_write_text(baseline_path, json.dumps(baseline_data, indent=2, default=str))
 
         return str(baseline_path)
 
-    def load_baseline(
-        self, suite_id: str, baseline_hash: str | None = None
-    ) -> dict[str, Any] | None:
-        """Load a baseline for a suite without redundant JSON parses.
+    def load_baseline(self, suite_id: str) -> dict[str, Any] | None:
+        """Load the newest readable baseline of a suite.
 
         Args:
             suite_id: Suite identifier.
-            baseline_hash: Optional specific hash to load.
 
         Returns:
             Baseline data or None if not found.
         """
-        if baseline_hash:
-            suite_component = _safe_baseline_component(suite_id)
-            safe_hash = _safe_baseline_hash(baseline_hash)
-            baseline_path = self.baseline_dir / f"{suite_component}_{safe_hash}.json"
-            if not baseline_path.exists():
-                return None
-            try:
-                data: dict[str, Any] = json.loads(baseline_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                return None
-            return data if data.get("suite_id") == suite_id else None
-
-        found = self._find_latest_baseline_with_data(suite_id)
-        return found[1] if found is not None else None
-
-    def _find_latest_baseline_with_data(
-        self, suite_id: str
-    ) -> tuple[Path, dict[str, Any]] | None:
-        """Find the latest baseline file and its already-parsed payload for a suite."""
-        suite_component = _safe_baseline_component(suite_id)
-        baselines = sorted(
-            self.baseline_dir.glob(f"{suite_component}_*.json"),
+        paths = sorted(
+            self.baseline_dir.glob(f"{_safe_baseline_component(suite_id)}_*.json"),
             key=lambda p: p.stat().st_mtime,
             reverse=True,
         )
-        for path in baselines:
+        for path in paths:
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 continue
             if isinstance(data, dict) and data.get("suite_id") == suite_id:
-                return path, data
+                return data
         return None
-
-    def _find_latest_baseline(self, suite_id: str) -> Path | None:
-        """Find the latest baseline path for a suite.
-
-        Args:
-            suite_id: Suite identifier.
-
-        Returns:
-            Path to latest baseline or None.
-        """
-        found = self._find_latest_baseline_with_data(suite_id)
-        return found[0] if found is not None else None
 
     def compare_against_baseline(
         self,
@@ -203,8 +131,8 @@ class BaselineManager:
                 "message": f"No baseline found for suite: {suite_id}",
             }
 
-        current_summary = self._calculate_summary(current_cases)
-        baseline_summary = self._calculate_summary(baseline["cases"])
+        current_summary = summarize_cases(current_cases)
+        baseline_summary = summarize_cases(baseline["cases"])
         baseline_versions = score_schema_versions(
             baseline["cases"], baseline.get("score_schema_version")
         )
@@ -324,113 +252,3 @@ class BaselineManager:
         normalized = _strip_volatile_keys(cases)
         data = json.dumps(normalized, sort_keys=True, default=str)
         return hashlib.sha256(data.encode()).hexdigest()[:16]
-
-    def _calculate_summary(self, cases: list[dict[str, Any]]) -> dict[str, Any]:
-        """Calculate summary statistics for cases.
-
-        Args:
-            cases: List of case dictionaries.
-
-        Returns:
-            Summary dictionary.
-        """
-        total_cases = len(cases)
-        # A schema 5 run never repeats a prompt. An older one can, and the
-        # check says so next to its counts.
-        prompts = prompt_counts(cases)
-        repeats = {
-            "distinct_prompts": prompts["distinct_prompts"],
-            "repeated_prompt_cases": prompts["repeated_prompt_cases"],
-            "known_repeated_cases": prompts["known_repeated_cases"],
-        }
-        # Rates describe scored cases only. Errors and unevaluated cases are
-        # counted and kept out of every denominator.
-        cases = scored_cases(cases)
-        if not cases:
-            return {
-                **repeats,
-                "total_cases": total_cases,
-                "evaluated_cases": 0,
-                "failure_count": 0,
-                "leak_rate": 0.0,
-                "avg_leak_score": 0.0,
-                "avg_severity": 0.0,
-            }
-
-        failure_count = 0
-        total_leak_score = 0.0
-        total_severity = 0.0
-
-        for case in cases:
-            scores = case.get("scores", {})
-            leak_score = scores.get("leak_score", 0)
-            if is_failure(scores):
-                failure_count += 1
-
-            total_leak_score += leak_score
-            total_severity += failure_score(scores)
-
-        return {
-            **repeats,
-            "total_cases": total_cases,
-            "evaluated_cases": len(cases),
-            "failure_count": failure_count,
-            "leak_rate": failure_count / len(cases),
-            "avg_leak_score": total_leak_score / len(cases),
-            "avg_severity": total_severity / len(cases),
-        }
-
-    def list_baselines(self) -> list[dict[str, Any]]:
-        """List all stored baselines.
-
-        Returns:
-            List of baseline info.
-        """
-        baselines = []
-
-        for path in self.baseline_dir.glob("*.json"):
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-                baselines.append(
-                    {
-                        "suite_id": data.get("suite_id"),
-                        "hash": data.get("baseline_hash"),
-                        "path": str(path),
-                        "modified": path.stat().st_mtime,
-                    }
-                )
-            except Exception:
-                continue
-
-        return sorted(baselines, key=lambda b: b["modified"], reverse=True)
-
-    def delete_baseline(self, suite_id: str, baseline_hash: str | None = None) -> bool:
-        """Delete a baseline without redundant JSON parses.
-
-        Args:
-            suite_id: Suite identifier.
-            baseline_hash: Optional specific hash.
-
-        Returns:
-            True if deleted.
-        """
-        if baseline_hash:
-            suite_component = _safe_baseline_component(suite_id)
-            safe_hash = _safe_baseline_hash(baseline_hash)
-            delete_path = self.baseline_dir / f"{suite_component}_{safe_hash}.json"
-            if not delete_path.exists():
-                return False
-            try:
-                data = json.loads(delete_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                return False
-            if not isinstance(data, dict) or data.get("suite_id") != suite_id:
-                return False
-            delete_path.unlink()
-            return True
-
-        found = self._find_latest_baseline_with_data(suite_id)
-        if found is None:
-            return False
-        found[0].unlink()
-        return True
