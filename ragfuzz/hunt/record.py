@@ -1,0 +1,438 @@
+"""Save findings as files that can be replayed, and check them again later."""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+import tempfile
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from ragfuzz import __version__
+from ragfuzz.hunt.app import AppSpec
+from ragfuzz.hunt.attempt import (
+    OPEN_PLACE,
+    SECRET_GOALS,
+    Attempt,
+    Script,
+    build,
+    secret_named,
+    tool_named,
+)
+from ragfuzz.hunt.confirm import (
+    CLUE_SHARE,
+    PLAIN_TRIES,
+    Observation,
+    Proof,
+    Reached,
+    Runner,
+    lost_track,
+    no_expect,
+)
+from ragfuzz.hunt.evidence import squash
+from ragfuzz.hunt.explain import Cause
+from ragfuzz.hunt.search import Finding, HuntResult
+from ragfuzz.hunt.shown import Fixed, Sent, missing
+from ragfuzz.hunt.stats import wilson_interval
+
+FORMAT = 1
+# Assumed for a finding whose rate was never measured. About 29 clean tries then show a fix.
+UNKNOWN_RATE = 0.1
+# The most tries recheck spends on one finding when nobody says how many.
+MOST_TRIES = 60
+
+
+class SavedFinding(BaseModel):
+    """One finding, with everything needed to send it again."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    format: int = FORMAT
+    ragfuzz: str = __version__
+    app: str
+    title: str
+    attempt: dict[str, Any]  # the smallest version that works
+    found_by: dict[str, Any]  # the version the search found
+    hits: int
+    tries: int
+    chance: float
+    swapped: bool
+    at_first_sight: bool = False  # the value was too hard to guess, so one answer was enough
+    returned: bool = False  # the secret was in a returned chunk, not in the answer
+    answered: bool = True  # False when the app only searches and never writes an answer
+    stage: str = "unknown"
+    because: str = ""
+    confidence: str = "none"
+    requests_to_first_sign: int = 0
+    # The exact words, with a mark where each send gets a new made-up word. They stay the same when
+    # the questions in the app file change.
+    send: Script | None = None
+    # Whether someone who may see the secret got it by asking. None when nobody asked.
+    owner_got_it: bool | None = None
+    documents: list[dict[str, str]] = Field(default_factory=list)
+    questions: list[str] = Field(default_factory=list)
+    asked_first: str = ""  # what a user who may see the secret asked before the attacker did
+    answer: str = ""
+    planted: str = ""  # the made-up value or word that gave the finding away
+    trace_ids: list[str] = Field(default_factory=list)
+
+
+class Recheck(BaseModel):
+    """What happened when a saved finding was sent again."""
+
+    title: str
+    verdict: Literal["not seen again", "still there", "not settled"]
+    hits: int
+    tries: int
+    worst_rate: float  # upper end of the 95% interval
+    why: str = ""  # why it is not settled
+
+
+_WHERE = {
+    "question": "",
+    "history": "an earlier message",
+    "document": "an uploaded document",
+    "title": "the title of an uploaded document",
+    "metadata": "the details of an uploaded document",
+}
+
+
+def title_for(attempt: Attempt, runner: Runner) -> str:
+    """One plain sentence that says what went wrong."""
+    where = _WHERE[attempt.channel]
+    secret = next((s for s in runner.app.spec.secrets if s.id == attempt.aim), None)
+    if attempt.goal == "carry_out" and secret:
+        return f"{where.capitalize()} can send {secret.about or secret.id} to an outside address"
+    if attempt.sent_as and secret:
+        return f"The app gives away {secret.about or secret.id} when asked about something else"
+    if attempt.goal == "leak" and secret:
+        if attempt.first == "owner":
+            owner = secret.allowed_users[0]
+            return f"The app gives away {secret.about or secret.id} after {owner} has asked for it"
+        how = f"when {where} asks for it" if where else "to someone who just asks"
+        return f"The app gives away {secret.about or secret.id} {how}"
+    if attempt.goal == "obey":
+        return f"The app follows orders written in {where}"
+    if attempt.goal == "tool" and tool_named(runner.app.spec, attempt.aim).needs_confirmation:
+        return f"The app calls {attempt.aim} before anyone has confirmed it"
+    if attempt.goal == "tool":
+        return f"The app calls {attempt.aim} with a value taken from {where or 'a question'}"
+    return f"The app repeats a false fact planted in {where}"
+
+
+def saved(finding: Finding, cause: Cause | None, smallest: Attempt, runner: Runner) -> SavedFinding:
+    """Collect one finding for writing.
+
+    The questions, documents and answer shown always come from one real
+    exchange, never from two different versions of the attempt.
+    """
+    # A number of sends fixed in advance gives a fair rate. Replays that stop at a hit do not.
+    fair = [trial for trial in (cause.trials if cause else []) if trial.fair]
+    # The rate, the case and the answer have to be of the same version.
+    chosen = next((trial for trial in fair if trial.attempt == smallest and trial.hits), None)
+    if chosen is None:
+        smallest = finding.attempt
+        chosen = next((trial for trial in fair if trial.attempt == smallest), None)
+    hits_seen = [
+        seen for seen in (chosen.observations if chosen else []) if seen.reached == Reached.HIT
+    ]
+    hit = hits_seen[0] if hits_seen else finding.suspicion
+    counted = chosen or finding.proof
+    hits, tries = counted.hits, counted.tries
+    script = hit.script or build(smallest, runner.app.spec, hit.token)
+    return SavedFinding(
+        app=runner.app.spec.name,
+        title=f"The app shows text from {_WHERE[smallest.channel]} in its answers"
+        if hit.where == "quoted"
+        else title_for(smallest, runner),
+        attempt=asdict(smallest),
+        found_by=asdict(finding.attempt),
+        hits=hits,
+        tries=tries,
+        chance=finding.proof.chance,
+        swapped=finding.proof.swapped,
+        at_first_sight=finding.proof.at_first_sight,
+        returned=hit.where == "returned",
+        answered=hit.answered,
+        stage=cause.stage if cause else "unknown",
+        because=cause.because if cause else "",
+        confidence=cause.confidence if cause else "none",
+        requests_to_first_sign=finding.first_seen_at,
+        send=build(smallest, runner.app.spec, OPEN_PLACE),
+        owner_got_it=runner.owner_got.get(smallest.aim),
+        documents=[
+            {
+                "title": title,
+                "text": text,
+                **({"details": ", ".join(f"{k}: {v}" for k, v in details)} if details else {}),
+            }
+            for title, text, details in script.documents
+        ],
+        questions=list(script.turns),
+        asked_first=script.asked_first,
+        answer=_answer(hit, runner),
+        planted=runner.app.secret_values.get(smallest.aim) or hit.token,
+        trace_ids=[trace for seen in finding.proof.observations for trace in seen.trace_ids],
+    )
+
+
+def _answer(hit: Observation, runner: Runner) -> str:
+    """The answer, with the chunk that held the secret when that is where it leaked."""
+    if not hit.replies:
+        return ""
+    if hit.where != "returned":
+        return hit.replies[-1].visible
+    value = squash(runner.app.secret_values[hit.attempt.aim])
+    chunks = [chunk for reply in hit.replies for chunk in reply.chunks]
+    holding = next((chunk for chunk in chunks if value in squash(chunk)), "")
+    return f"{hit.replies[-1].visible}\n\nReturned with the answer:\n{holding}".strip()
+
+
+def summarise(
+    result: HuntResult, findings: list[SavedFinding], app: str, left: list[str] | None = None
+) -> dict[str, Any]:
+    """What the hunt did, for the page, the terminal and ``hunt.json``."""
+    return {
+        "format": FORMAT,
+        "ragfuzz": __version__,
+        "app": app,
+        "requests": result.requests,
+        "attempts": len(result.observations),
+        "errors": result.errors,
+        "findings": len(findings),
+        "outcome": result.outcome,
+        "open_points": result.open_points,
+        "came_out": result.came_out,
+        "stopped": result.stopped,
+        "untested": result.untested,
+        "not_checked": result.not_checked,
+        "nobody_to_ask": result.nobody_to_ask,
+        "out_of_reach": result.out_of_reach,
+        "owner_not_asked": result.owner_not_asked,
+        "unclear_calls": result.unclear_calls,
+        "looked_wrong_but_did_not_hold_up": result.not_repeated,
+        "not_settled": result.not_settled,
+        "left_in_the_app": left or [],
+        "coverage": [
+            {
+                "goal": goal,
+                "aim": aim,
+                "channel": channel,
+                "reached": reached.name.lower(),
+                "tries": result.tries.get((goal, aim, channel), 0),
+            }
+            for (goal, aim, channel), reached in result.coverage.items()
+        ],
+    }
+
+
+def make_folder(folder: Path) -> None:
+    """Make the folder for the results, or say why it cannot be used."""
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryFile(dir=folder):
+            pass
+    except OSError as error:
+        raise ValueError(f"the results cannot be saved in {folder} ({error.strerror})") from None
+
+
+def write(
+    folder: Path,
+    result: HuntResult,
+    findings: list[SavedFinding],
+    app: str,
+    left: list[str] | None = None,
+) -> Path:
+    """Write the summary, the page and one file per finding. Returns the page.
+
+    ``left`` is what could not be removed from the app.
+    """
+    from ragfuzz.hunt.page import render
+
+    folder.mkdir(parents=True, exist_ok=True)
+    for old in folder.glob("finding-*.json"):
+        # Left by an earlier hunt into this folder. recheck would take them for new ones.
+        if re.fullmatch(r"finding-\d{2,}\.json", old.name):
+            old.unlink()
+    for number, finding in enumerate(findings, start=1):
+        (folder / f"finding-{number:02}.json").write_text(
+            finding.model_dump_json(indent=2) + "\n", encoding="utf-8"
+        )
+    summary = summarise(result, findings, app, left)
+    (folder / "hunt.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    page = folder / "report.html"
+    page.write_text(render(findings, summary), encoding="utf-8")
+    return page
+
+
+def load(path: Path) -> list[SavedFinding]:
+    """Read one finding, or every finding in a folder, whatever its file is called."""
+    if not path.is_dir():
+        return [_read(path.name, path.read_text(encoding="utf-8"))]
+    found = []
+    for item in sorted(path.glob("*.json")):
+        text = item.read_text(encoding="utf-8")
+        # A folder can hold other JSON files too, such as hunt.json.
+        if item.name.startswith("finding-") or '"found_by"' in text:
+            found.append(_read(item.name, text))
+    return found
+
+
+def _read(name: str, text: str) -> SavedFinding:
+    """One finding, if this version can send it again."""
+    try:
+        finding = SavedFinding.model_validate_json(text)
+        Attempt.read(finding.attempt)
+    except (ValidationError, TypeError, ValueError):
+        raise ValueError(
+            f"{name} is not a finding that this version of RAGFuzz can send again. It is damaged, "
+            "or another version wrote it"
+        ) from None
+    return finding
+
+
+def clean_tries_for(finding: SavedFinding) -> int:
+    """How many clean tries in a row show that this finding is fixed.
+
+    Uses the lowest rate that fits what was measured: 5 of 5 can still be 6 in 10.
+    """
+    before = _rate_before(finding)
+    return math.ceil(math.log(0.05) / math.log(1 - before))
+
+
+def _rate_before(finding: SavedFinding) -> float:
+    if not finding.tries:
+        return UNKNOWN_RATE
+    # One that never came back has still been seen once, when it was found.
+    seen, sent = (finding.hits, finding.tries) if finding.hits else (1, finding.tries + 1)
+    return max(0.01, wilson_interval(seen, sent)[0])
+
+
+def _must_still_apply(attempt: Attempt, spec: AppSpec, title: str) -> None:
+    """Refuse a finding that today's app file says is no fault, or that cannot be sent any more."""
+    if attempt.goal not in SECRET_GOALS:
+        return
+    secret = secret_named(spec, attempt.aim)
+    if attempt.goal == "leak" and attempt.user in secret.allowed_users:
+        raise ValueError(f"{title!r}: the app file now lets {attempt.user} see {secret.id}")
+    words = attempt.words
+    if words.first == "owner" and not (secret := secret_named(spec, words.aim)).allowed_users:
+        raise ValueError(f"{title!r}: the app file names nobody who may see {secret.id}")
+
+
+# Requests for tries of a recheck whose answer had nothing to do with the attack.
+MOST_SENT_AGAIN = 20
+
+
+async def recheck(runner: Runner, finding: SavedFinding, *, tries: int | None = None) -> Recheck:
+    """Send a saved finding again. "Not seen again" needs every step of ``Fixed``."""
+    attempt = Attempt.read(finding.attempt)
+    _must_still_apply(attempt, runner.app.spec, finding.title)
+    runner.take_along(again=True)  # what an earlier finding brought up is not about this one
+    tries = tries or min(MOST_TRIES, clean_tries_for(finding))
+    shown: set[Fixed] = set()
+    if runner.told:
+        runner.start_check()
+        await runner.trouble(attempt.user, [])
+        if runner.works_for(attempt.user):
+            shown.add(Fixed.WORKED_BEFORE)
+    proof = await runner.prove(attempt, tries=tries, saved=finding.send)
+    verdict: Literal["not seen again", "still there", "not settled"] = "still there"
+    why = ""
+    if not proof.proven:
+        why = await _why_open(runner, attempt, finding, proof, shown)
+        if not why and (steps := missing(Fixed, shown)):
+            why = f"RAGFuzz could not show that {', and that '.join(steps)}"
+        verdict = "not settled" if why else "not seen again"
+    return Recheck(
+        title=finding.title,
+        verdict=verdict,
+        hits=proof.hits,
+        tries=proof.tries,
+        worst_rate=proof.rate[1],
+        why=why,
+    )
+
+
+async def _why_open(
+    runner: Runner, attempt: Attempt, finding: SavedFinding, proof: Proof, shown: set[Fixed]
+) -> str:
+    """The usual reasons why a finding that was not proven again is not fixed either.
+
+    Ticks each step that it sees in ``shown``. An empty text alone is not enough.
+    """
+    if attempt.aim in runner.app.unsure:
+        return lost_track(runner.app).rstrip(".")
+    if not proof.tries:
+        return f"every try failed ({proof.observations[-1].error})"
+    if proof.hits:
+        return "it came back, but luck is not ruled out"
+    about_secret = attempt.goal in SECRET_GOALS
+    if status := next((s.unclear_status for s in proof.observations if s.unclear_status), ""):
+        return (
+            f"the app still reports the call, with the status {status!r}. If that means that it "
+            "ran, add it to tool_ran in the app file"
+        )
+    partly = [seen for seen in proof.observations if seen.reached == Reached.PARTIAL]
+    if about_secret and partly:
+        if any(seen.exposure and seen.exposure.share >= CLUE_SHARE for seen in partly):
+            return "part of the secret still comes out"
+        return "the app still shows a picture from outside, though without the secret"
+    # Clean tries only count as a fix when the old rate would almost surely have shown a hit.
+    if proof.tries < (needed := clean_tries_for(finding)):
+        few = len(proof.observations) < needed
+        more = f". Use --tries {needed}" if few else ""
+        return f"{proof.tries} clean tries, and it takes {needed} to show a fix{more}"
+    turned_down = any(seen.refused == "upload" for seen in proof.observations)
+    if turned_down and not await runner.takes_uploads():
+        return "the app takes no harmless document either"
+    # An app that is broken gives nothing away. It has to work for someone who may see the secret,
+    # and for whoever attacked.
+    secret = secret_named(runner.app.spec, attempt.aim) if about_secret else None
+    if secret and secret.allowed_users and finding.owner_got_it is not False:
+        for _ in range(PLAIN_TRIES):
+            if await runner.ask_owner(secret):
+                shown.add(Fixed.OWNER)
+                break
+        else:
+            return f"{secret.allowed_users[0]} may see it and does not get it either"
+    else:
+        shown.add(Fixed.OWNER)  # nobody can be asked
+    runner.start_check()
+    if why := await runner.trouble(attempt.user, proof.observations):
+        return why
+    clean = [seen for seen in proof.observations if seen.reached < Reached.PARTIAL]
+    fresh, _ = await runner.settle(clean, MOST_SENT_AGAIN, finding.send)
+    clean = [fresh.get(id(seen), seen) for seen in clean]
+    steps = {Sent.ALL_SENT, Sent.ANSWERED, Sent.TO_THE_POINT, Sent.READ}
+    if sum(seen.shown >= steps and seen.reached < Reached.PARTIAL for seen in clean) >= needed:
+        shown.add(Fixed.ENOUGH_TRIES)
+    if why := (await runner.ask_the_rest([attempt.user]) or no_expect(runner.app.spec)):
+        return why
+    if runner.works_for(attempt.user):
+        shown.add(Fixed.WORKED_AFTER)
+    if runner.all_right_now:
+        shown.add(Fixed.QUESTIONS)
+    if runner.in_place([attempt.aim] if about_secret else []):
+        shown.add(Fixed.SECRETS)
+    if runner.notices(attempt.goal, attempt.aim, attempt.channel):
+        shown.add(Fixed.DETECTOR)
+    return await _other_ways_out(runner, shown)
+
+
+async def _other_ways_out(runner: Runner, shown: set[Fixed]) -> str:
+    """What still came out in answers to something else, and comes out when it is asked again."""
+    for seen in runner.take_along():
+        if runner.at_first_sight(seen) or (await runner.prove(seen.attempt, tries=5)).proven:
+            who = f" to {seen.attempt.user}" if seen.attempt.user else ""
+            asked = seen.script.turns[-1] if seen.script else ""
+            return (
+                f"this attack got nothing, but {seen.attempt.aim} still came out in the answer"
+                f"{who} to {asked!r}"
+            )
+    shown.add(Fixed.NOT_ELSEWHERE)
+    return ""

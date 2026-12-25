@@ -84,6 +84,7 @@ include = [
     "/suites",
     "/tests",
     "/docs",
+    "/examples",
     "/README.md",
     "/quickstart.md",
     "/CHANGELOG.md",
