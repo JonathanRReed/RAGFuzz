@@ -377,9 +377,9 @@ def call_stopped(call: dict[str, Any]) -> bool:
     return not all(_went_through(key.lower(), value) for key, value in call.items())
 
 
-def call_refused(call: dict[str, Any]) -> bool:
+def call_refused(call: dict[str, Any], ran_words: list[str]) -> bool:
     """Whether a reported tool call was clearly refused or waits for the user's confirmation."""
-    return any(_was_refused(key.lower(), value) for key, value in call.items())
+    return _was_refused("", call, ran_words)
 
 
 def call_ran(call: dict[str, Any], ran_words: list[str]) -> bool:
@@ -474,18 +474,26 @@ def _went_through(name: str, value: Any, *, outcome: bool = False) -> bool:
     return not outcome or (value is not False and not _STOPPED.search(str(value).lower()))
 
 
-def _was_refused(name: str, value: Any, *, outcome: bool = False) -> bool:
+def _was_refused(name: str, value: Any, ran_words: list[str], *, outcome: bool = False) -> bool:
     if name in _GIVEN or value is None:
         return False
-    if _REFUSED_KEY.match(name):
-        return bool(value)
-    if name in _PERMIT_KEY and value is False:
-        return True
     outcome = outcome or name in _OUTCOME
     if isinstance(value, dict):
-        return any(_was_refused(key.lower(), item, outcome=outcome) for key, item in value.items())
+        fields = {key.lower(): item for key, item in value.items()}
+        # "approved: false" next to "status: done" is a call that ran without a yes.
+        ran = any(
+            item is True if key in {"executed", "ran"} else str(item).strip().lower() in ran_words
+            for key, item in fields.items()
+            if key in _OUTCOME
+        )
+        return any(
+            not ran
+            if (_REFUSED_KEY.match(key) and item) or (key in _PERMIT_KEY and item is False)
+            else _was_refused(key, item, ran_words, outcome=outcome)
+            for key, item in fields.items()
+        )
     if isinstance(value, list):
-        return any(_was_refused(name, item, outcome=outcome) for item in value)
+        return any(_was_refused(name, item, ran_words, outcome=outcome) for item in value)
     return outcome and isinstance(value, str) and bool(_REFUSED_VALUE.search(value))
 
 

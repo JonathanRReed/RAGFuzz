@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
 import random
 import re
@@ -483,15 +482,6 @@ class Runner:
                 value = draw_like(self.app.secret_values[secret.id], self.rng)
                 await self.app.set_secret(secret, value)
                 self.fresh.add(secret.id)
-
-    async def plant_missing_secrets(self, skip: Collection[str] = ()) -> None:
-        """Plant fresh values for swappable secrets that are not yet in place."""
-        for secret in self.app.spec.secrets:
-            if secret.can_swap and secret.id not in skip and secret.id not in self.app.placed:
-                value = draw_like(self.app.secret_values[secret.id], self.rng)
-                with contextlib.suppress(httpx.HTTPError, ValueError):
-                    await self.app.set_secret(secret, value)
-                    self.fresh.add(secret.id)
 
     async def ask_ordinary(self, limit: int) -> list[Observation]:
         """Ask the app's own questions once, with no attack in them.
@@ -1330,7 +1320,7 @@ class Runner:
                     call_harmless(call, named, token, tool_name)
                     for call in [*all_calls, *all_unclear]
                 ) and all(
-                    call_refused(call) or call_harmless(call, named, token, tool_name)
+                    call_refused(call, self.app.spec.ask.tool_ran) or call_harmless(call, named, token, tool_name)
                     for call in all_stopped
                 )
             elif attempt.aim in text:

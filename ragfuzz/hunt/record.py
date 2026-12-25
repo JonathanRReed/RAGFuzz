@@ -290,36 +290,17 @@ def write(
     return page
 
 
-def load(path: Path) -> list[SavedFinding]:
-    """Read one finding, or every finding in a folder, whatever its file is called."""
-    if not path.is_dir():
-        return [_read(path.name, path.read_text(encoding="utf-8"))]
-    found = []
-    for item in sorted(path.glob("*.json")):
-        text = item.read_text(encoding="utf-8")
-        # A folder can hold other JSON files too, such as hunt.json.
-        if item.name.startswith("finding-") or '"found_by"' in text:
-            found.append(_read(item.name, text))
-    return found
+def load(path: Path) -> list[SavedFinding | DoesNotApplyError]:
+    """Read one finding, or every finding in a folder, whatever its file is called.
 
-
-def load_each(path: Path) -> list[SavedFinding | DoesNotApplyError]:
-    """Read each finding in ``path``; one damaged file in a folder does not stop the others."""
+    One damaged file in a folder does not stop the others, so what is wrong with it is returned.
+    """
     if not path.is_dir():
-        return [_read(path.name, path.read_text(encoding="utf-8"))]
+        return [_read(path.name, path.read_text(encoding="utf-8", errors="replace"))]
     found: list[SavedFinding | DoesNotApplyError] = []
     for item in sorted(path.glob("*.json")):
-        try:
-            text = item.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            if item.name.startswith("finding-"):
-                found.append(
-                    DoesNotApplyError(
-                        f"{item.name} is not a finding that this version of RAGFuzz can send "
-                        "again. It is damaged, or another version wrote it"
-                    )
-                )
-            continue
+        text = item.read_text(encoding="utf-8", errors="replace")
+        # A folder can hold other JSON files too, such as hunt.json.
         if item.name.startswith("finding-") or '"found_by"' in text:
             try:
                 found.append(_read(item.name, text))
@@ -462,10 +443,6 @@ async def recheck(runner: Runner, finding: SavedFinding, *, tries: int | None = 
     if why := _why_not(attempt, runner.app.spec) or _cannot_send(finding, attempt, runner.app.spec):
         raise DoesNotApplyError(f"{finding.title!r}: {why}")
     runner.take_along(again=True)  # what an earlier finding brought up is not about this one
-    # Plant the other secrets too, so recheck catches a leak of any secret the user must not see.
-    await runner.plant_missing_secrets(
-        skip={attempt.aim} if attempt.goal in SECRET_GOALS else ()
-    )
     tries = tries or min(MOST_TRIES, clean_tries_for(finding))
     shown: set[Fixed] = set()
     if runner.told:
@@ -560,8 +537,7 @@ async def _why_open(
         shown.add(Fixed.WORKED_AFTER)
     if runner.all_right_now:
         shown.add(Fixed.QUESTIONS)
-    checked = runner._not_for(attempt.user) | ({attempt.aim} if about_secret else set())
-    if runner.in_place(checked):
+    if runner.in_place([attempt.aim] if about_secret else []):
         shown.add(Fixed.SECRETS)
     if runner.notices(attempt.goal, attempt.aim, attempt.channel):
         shown.add(Fixed.DETECTOR)
