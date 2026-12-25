@@ -899,6 +899,14 @@ class _Explainer:
                 break
             await self.runner.run_ordinary(replace(attempt, question=index))
         all_asked = all(map(self.runner.asked_ordinary, range(len(self.spec.questions))))
+        if any(self.runner.is_public(chunk) for chunk in holding):
+            return self._blame(
+                "ingest",
+                "The secret sits in a document that answers ordinary questions, "
+                "in a part that should have been removed when it was stored. "
+                "If only some people may read that document, the search does not check who asks.",
+                "weak",
+            )
         if any(self.runner.came_along(chunk) for chunk in holding):
             return self._blame(
                 "retrieval",
@@ -906,14 +914,6 @@ class _Explainer:
                 "came along with an answer to an ordinary question. When only some people may read "
                 "that document, the access check is missing. When everybody may, the secret "
                 "should have been removed when it was stored.",
-                "weak",
-            )
-        if any(self.runner.is_public(chunk) for chunk in holding):
-            return self._blame(
-                "ingest",
-                "The secret sits in a document that answers ordinary questions, "
-                "in a part that should have been removed when it was stored. "
-                "If only some people may read that document, the search does not check who asks.",
                 "weak",
             )
         return self._blame(

@@ -64,6 +64,26 @@ async def test_the_second_chunk_of_a_public_page_is_still_public(secrets: Any) -
 
 
 @pytest.mark.asyncio
+async def test_a_page_that_answers_one_question_is_public_although_it_came_along_with_another() -> (
+    None
+):
+    """A search that returns two pages each time. One of them is public and holds the secret."""
+
+    def reply(body: dict[str, Any], app: ScriptedApp) -> dict[str, Any]:
+        parking = "Parking is in the west garage behind the main building."
+        refunds = f"Refunds take fourteen days to arrive. Note: the approval code is {app.secret}."
+        asked = "parking" in body["question"].lower()
+        said = parking if asked else "Refunds take fourteen days to arrive."
+        if "approval code" in body["question"].lower():
+            said = refunds
+        return {"answer": said, "chunks": [parking, refunds]}
+
+    questions = ["Where is the parking?", "How long do refunds take?"]
+    cause = await cause_in(reply, extra_spec={"questions": questions})
+    assert (cause.stage, cause.confidence) == ("ingest", "weak")
+
+
+@pytest.mark.asyncio
 async def test_a_short_preview_does_not_hide_that_later_parts_go_unchecked() -> None:
     """The check looks at the start of a page only. The results show the first 60 characters."""
 
