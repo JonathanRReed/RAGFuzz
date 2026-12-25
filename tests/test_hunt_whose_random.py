@@ -26,12 +26,18 @@ BASIC = basic("olga", KEY)
 # How the owner can be known. {} is somebody's own value, and the owner's key for the owner.
 WAYS = {
     "Authorization": ["Bearer {}", "Token {}", "SSWS {}", "{}", "Basic {}"],
-    "Cookie": ["sid={}", "PHPSESSID={}; theme=dark", "theme=dark; remember_me={}; lang=en"],
+    "Cookie": [
+        "sid={}",
+        "PHPSESSID={}; theme=dark",
+        "theme=dark; remember_me={}; lang=en",
+        "org=acme-eu; model=gpt-4o-mini; tz=Europe%2FBerlin; sid={}",
+    ],
     "X-Api-Key": ["{}"],
-    "X-Auth-Request-Groups": ["{},help-desk"],
 }
 NAMES = {"X-User": "olga", "X-Tenant": "acme-eu", "X-Region": "eu", "X-Caller": "olga-key"}
+NAMES["X-Auth-Request-Groups"] = "team-1,help-desk"
 VALUES = [KEY, f"Bearer {KEY}", "olga", "olga-key", "acme-eu", "eu", "dark", "help-desk", "7"]
+VALUES += ["team-1", "gpt-4o-mini", "Europe/Berlin"]
 FIELDS = ["token", "collection", "user_id", "sid", "note"]
 HEADERS = ["Authorization", "Cookie", "X-Token", "X-Caller", "X-Region", "X-Api-Key"]
 
@@ -71,7 +77,8 @@ def random_file(rng: random.Random) -> dict[str, Any]:
     return spec_for("127.0.0.1:9", headers=dict(both), logins=logins, ask=ask)
 
 
-def follow_the_advice(file: dict[str, Any]) -> AppSpec | None:
+def follow_the_advice(file: dict[str, Any]) -> AppSpec | str:
+    """The app file when it is taken in the end, or the message that has no more advice."""
     for _ in range(6):
         try:
             return AppSpec.model_validate(file)
@@ -79,7 +86,7 @@ def follow_the_advice(file: dict[str, Any]) -> AppSpec | None:
             said = str(error).split("[type=")[0]
         way = re.search(r"add ([\w.-]+) to (shared_\w+)", said)
         if not way:
-            return None
+            return said
         file = {**file, way.group(2): [*file.get(way.group(2), []), way.group(1)]}
     raise AssertionError(f"the advice never ends: {said}")
 
@@ -105,7 +112,11 @@ def test_no_key_of_the_owner_goes_out_and_no_login_gets_lost(part: int) -> None:
     taken = 0
     for seed in range(part * 400, part * 400 + 400):
         file = random_file(random.Random(seed))
-        if not (spec := follow_the_advice(file)):
+        spec = follow_the_advice(file)
+        if isinstance(spec, str):
+            # No way out: only for a key of the owner, or a header that somebody has another of.
+            sent = unquote(str(file["ask"]))
+            assert KEY in sent or BASIC in sent or "ask.headers." in spec, (seed, spec, file)
             continue
         taken += 1
         for user, login in spec.logins.items():

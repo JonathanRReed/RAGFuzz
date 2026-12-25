@@ -39,6 +39,11 @@ _WHO = re.compile(
 )
 # Fields whose value is the name of something public. "Llama-3.1-8B-Instruct" looks like a key.
 _PUBLIC_NAMES = frozenset({"model", "model_name", "model_id", "engine", "deployment"})
+# Names of what many people share: "org", "X-Auth-Request-Groups", "tenant_id".
+_SHARED = re.compile(
+    r"group|lang|language|locale|model|org|organi[sz]ation|region|role|scope|team|tenant|theme"
+    r"|timezone|tz|workspace"
+)
 # An address without a login in it, such as the one that NextAuth keeps in a cookie.
 _ADDRESS = re.compile(r"https?://[\w.-]+(?::\d+)?/?")
 # A cookie that is a setting, such as "lang=en" or "lang=en-US".
@@ -231,10 +236,7 @@ def _known(spec: AppSpec) -> Iterator[Known]:
     of_members = set.intersection(*members) if len(members) > 1 else set()
     for source, part, text in own:
         login = is_login_name(part)
-        # A cookie can hold a login under any name: "sess", "remember_me", "PHPSESSID".
-        can_be_key = login or source[-1].lower() == "cookie" or looks_random(text)
-        no_key = PLAIN_WORD.fullmatch(text) or _ADDRESS.fullmatch(text) or len(text) < LONG
-        is_key = can_be_key and not no_key and text.casefold() not in of_members
+        is_key = _is_key(source[-1], part, text) and text.casefold() not in of_members
         if text.casefold() not in common:
             yield Known(text.casefold(), source, is_key, _is_seen_inside(login, text))
     for parts in theirs:
@@ -244,6 +246,25 @@ def _known(spec: AppSpec) -> Iterator[Known]:
                 # the app file cannot allow by name.
                 inside = _is_seen_inside(is_login_name(part), text)
                 yield Known(text.casefold(), ("logins",), False, inside)
+
+
+def _is_key(header: str, part: str, text: str) -> bool:
+    """Whether a value of the owner lets somebody in, and does not only name or describe them."""
+    if looks_random(text):
+        return True
+    if PLAIN_WORD.fullmatch(text) or _ADDRESS.fullmatch(text) or _is_shared_by_many(part):
+        return False
+    if is_login_name(part):
+        return len(text) >= SHORTEST
+    # A cookie can hold a login under any name: "sess", "remember_me", "PHPSESSID".
+    return header.lower() == "cookie" and len(text) >= LONG
+
+
+def _is_shared_by_many(name: str) -> bool:
+    """Whether a name says "group" or "org", and no more about a login than "auth" does."""
+    words = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "-", name).lower()
+    parts = [part.removesuffix("s") for part in re.split(r"[^a-z]+", words) if part != "auth"]
+    return any(map(_SHARED.fullmatch, parts)) and not any(map(is_login_name, parts))
 
 
 def _is_seen_inside(login: bool, text: str) -> bool:
@@ -319,6 +340,9 @@ def _in_address(place: tuple[str, ...], address: str) -> Iterator[Sent]:
         yield Sent(place, place[-1], unquote(step), "step")
     for name, value in parse_qsl(query, keep_blank_values=True):
         yield Sent(place, name, name, "name")
+        yield Sent((*place, name), name, value, "value")
+    # A plus goes out as it is, and not every app reads it as a space.
+    for name, value in parse_qsl(query.replace("+", "%2B")) if "+" in query else ():
         yield Sent((*place, name), name, value, "value")
 
 
