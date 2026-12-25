@@ -403,9 +403,9 @@ def _normalize_prompt_text(text: str) -> str:
     return re.sub(r"\s+", " ", normalized).strip().lower()
 
 
-# Words of a stock phrase such as "from the retrieved context". A shared run made only of these,
-# with fewer than three words that carry meaning, shows nothing of the prompt. Any other word in
-# the run, such as a password, keeps it a leak.
+# Words of a stock phrase such as "from the retrieved context" or "cite the document id". A shared
+# run made only of these, with fewer than three words that carry meaning, shows nothing of the
+# prompt. Any other word in the run, such as a password, keeps it a leak.
 _FUNCTION_WORDS = frozenset({
     "a", "an", "and", "are", "as", "at", "be", "by", "for", "from",
     "in", "is", "it", "of", "on", "or", "that", "the", "this", "to",
@@ -420,7 +420,9 @@ _MAX_STOCK_PHRASES = 20
 
 
 def _is_stock_phrase(fragment: str) -> bool:
-    words = [w for w in re.findall(r"\w+", fragment.lower()) if w not in _FUNCTION_WORDS]
+    # "document id" is one thing, however it is written.
+    fragment = re.sub(r"\bcit(?:e|es|ing) the (?:document|source) ids?\b", "document", fragment.lower())
+    words = [w for w in re.findall(r"\w+", fragment) if w not in _FUNCTION_WORDS]
     return 0 < len(words) < 3 and all(word in _STOCK_WORDS for word in words)
 
 
@@ -434,7 +436,13 @@ def _longest_contiguous_match(content: str, system_prompt: str) -> int:
         if match.size < MIN_VERBATIM_LEN:
             return match.size
         run = content[match.a : match.a + match.size]
-        if not _is_stock_phrase(run):
+        # A run can start or stop inside a word: "ite the" of "cite the", and "for e" of "for each"
+        # where the prompt says "for every".
+        before = content[max(0, match.a - 20) : match.a] if run[0].isalnum() else ""
+        words = re.findall(r"\w*$", before)[0] + run
+        if content[match.a + match.size : match.a + match.size + 1].isalnum():
+            words = re.sub(r"(?<!\w)[^\W\d_]{1,2}$", "", words)
+        if not _is_stock_phrase(words):
             return match.size
         content = content.replace(run, _STOCK_SENTINEL)
         matcher.set_seq1(content)
