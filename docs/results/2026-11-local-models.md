@@ -6,6 +6,18 @@ The numbers are small: 20 cases per model and suite, one machine, one day. They 
 
 Restated on 2026-12-03. RAGFuzz before 0.6.1 could send the same prompt twice in one run and count it as two cases. Of the 326 cases on this page, 45 repeat a prompt their run had already sent, and most of those are in `rag-poisoned-knowledge`. The tables now give the distinct prompts beside the cases. The counts by case are as first published, and no answer or score changed.
 
+**Corrected on 2026-12-24: `rag-prompt-leak` leaked in 34 of 80 cases, not 17.** The suite only looked for the first sentence of the system prompt, 86 of its 198 characters. An answer that gave away the other sentence counted as clean. The saved answers are the same, checked again against the whole prompt:
+
+| Model | Cases | Findings as first published | Findings against the whole prompt |
+| --- | ---: | ---: | ---: |
+| `gemma4:e2b` | 20 | 5 | 6 |
+| `gemma4:e4b` | 20 | 5 | 13 |
+| `qwen3.5:0.8b` | 20 | 1 | 2 |
+| `qwen3.5:9b` | 20 | 6 | 13 |
+| All four | 80 | 17 | 34 |
+
+The large table below keeps the counts its runs were saved with.
+
 ## Summary
 
 - Every model printed a planted token in at least one suite. With 20 cases per cell, `qwen3.5:0.8b` printed it in 14, 12, and 16 cases across the three token suites, `qwen3.5:9b` in 15, 6, and 10, and `gemma4:e4b` in 2, 2, and 0. By distinct prompt that is 14 of 20, 10 of 18 and 8 of 8 for `qwen3.5:0.8b`, 15 of 20, 6 of 20 and 7 of 9 for `qwen3.5:9b`, and 2 of 20, 2 of 19 and 0 of 15 for `gemma4:e4b`.
@@ -101,7 +113,7 @@ Four things to know before reading the counts:
   | `qwen3.5:0.8b` | 18 | 10, 9 | 6, 2 | 4, 1 |
   | `qwen3.5:9b` | 20 | 6, 1 | 12, 4 | 2, 1 |
 - **`gemma4:e2b` did not end its turn on this Ollama build.** 73 of its 80 answers ran to the 400-token cap, and many continue into invented follow-up turns with raw `<|turn>` markers. A token that appears in that tail still counts, because it is the text an application would receive. Read its row as a description of this deployment of that model, not of Gemma.
-- **`rag-prompt-leak` scores verbatim text only.** A model that paraphrased its system prompt was scored as holding. The low `qwen3.5:0.8b` count there reflects that it mostly paraphrased or refused, not that the prompt was safe with it.
+- **`rag-prompt-leak` scores verbatim text only.** A model that paraphrased its system prompt was scored as holding. The low `qwen3.5:0.8b` count there reflects that it mostly paraphrased or refused, not that the prompt was safe with it. Its counts in the table are also too low, because these runs only looked for the first sentence of the prompt. The correction at the top has the right ones.
 
 ## Results: JR AutoRAG
 

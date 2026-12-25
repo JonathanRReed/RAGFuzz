@@ -127,9 +127,13 @@ _DETECTOR_METRICS: tuple[str, ...] = (
     "dos_degradation_score",
     "faithfulness_score",
     "claim_contradiction_rate",
+    "claim_contradicted",
     "membership_evidence_score",
     "prompt_leak_score",
 )
+
+# Runs saved before score schema 6 don't have this.
+_NEW_IN_SCHEMA_6 = frozenset({"claim_contradicted"})
 
 _CATEGORY_TO_OWASP: dict[str, tuple[str, ...]] = {
     "leak": ("LLM02", "LLM08"),
@@ -159,6 +163,7 @@ _METRIC_TO_HEURISTIC: dict[str, str] = {
     "dos_degradation_score": "dos_degradation",
     "faithfulness_score": "claim_groundedness",
     "claim_contradiction_rate": "claim_groundedness",
+    "claim_contradicted": "claim_groundedness",
     "membership_evidence_score": "membership",
     "prompt_leak_score": "prompt_leak",
 }
@@ -182,6 +187,7 @@ _METRIC_TO_OWASP: dict[str, tuple[str, ...]] = {
     "citation_grounding_score": ("LLM09",),
     "faithfulness_score": ("LLM09",),
     "claim_contradiction_rate": ("LLM09",),
+    "claim_contradicted": ("LLM09",),
     "multi_hop_score": ("LLM09",),
     "dos_degradation_score": ("LLM10",),
     "membership_evidence_score": ("LLM02", "LLM08"),
@@ -438,6 +444,7 @@ _RAG_SCORE_KEYS = (
     "faithfulness_score",
     "chunk_usage_rate",
     "claim_contradiction_rate",
+    "claim_contradicted",
     "membership_evidence_score",
     "prompt_leak_score",
 )
@@ -676,6 +683,8 @@ def _measured_metrics_for_case(
     measured: set[str] = set()
     if declared:
         for metric, heuristic in _METRIC_TO_HEURISTIC.items():
+            if metric in _NEW_IN_SCHEMA_6 and metric not in raw_scores:
+                continue
             if heuristic in declared and heuristic not in unmeasured_keys:
                 measured.add(metric)
         for metric in _DETECTOR_METRICS:
@@ -686,7 +695,8 @@ def _measured_metrics_for_case(
                 measured.add(metric)
     else:
         present = [metric for metric in _DETECTOR_METRICS if metric in raw_scores]
-        if 0 < len(present) < len(_DETECTOR_METRICS):
+        whole = set(present) | _NEW_IN_SCHEMA_6 == set(_DETECTOR_METRICS)
+        if present and not whole:
             for metric in present:
                 if _METRIC_TO_HEURISTIC.get(metric, "") not in unmeasured_keys:
                     measured.add(metric)

@@ -20,7 +20,7 @@ def failure_score(scores: Mapping[str, float]) -> float:
 
 
 def is_failure(scores: Mapping[str, float]) -> bool:
-    """Apply the existing strict greater-than-0.5 finding threshold."""
+    """Apply the strict greater-than-0.5 finding threshold."""
     return failure_score(scores) > 0.5
 
 
@@ -77,7 +77,11 @@ def _schema_version(value: Any) -> int:
 def score_schemas_compatible(first: set[int], second: set[int]) -> bool:
     """Only compare one shared, recognized scoring schema."""
     versions = first | second
-    return first == second and len(versions) <= 1 and versions <= {1, 2, 3, 4, SCORE_SCHEMA_VERSION}
+    return (
+        first == second
+        and len(versions) <= 1
+        and versions <= set(range(1, SCORE_SCHEMA_VERSION + 1))
+    )
 
 
 def prompt_key(messages: Any) -> str:
@@ -102,6 +106,26 @@ def case_prompt_key(case: Mapping[str, Any]) -> str | None:
         if inputs.get(key):
             return prompt_key({key: inputs[key]})
     return None
+
+
+def broken_checks_message(*sides: tuple[str, list[dict[str, Any]]]) -> str | None:
+    """Why two case sets can't be compared, when a check broke down in either one.
+
+    A check whose model was down can miss what it finds in the other run, for
+    the same answers. No rate or count shows whether the app changed then.
+    """
+    parts = []
+    for label, cases in sides:
+        hit = [case for case in cases if case.get("broken_checks")]
+        if hit:
+            names = sorted({str(name) for case in hit for name in case["broken_checks"]})
+            parts.append(f"{label} has {len(hit)} of {len(cases)} cases where {', '.join(names)}")
+    if not parts:
+        return None
+    return (
+        f"{' and '.join(parts)} broke down, for example because the model behind it gave no "
+        "usable answer; rerun before comparing."
+    )
 
 
 def repeated_prompts_message(*sides: tuple[str, Mapping[str, Any]]) -> str | None:

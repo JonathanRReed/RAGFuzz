@@ -562,6 +562,7 @@ class Scheduler:
                     outcome = "scored"
                     outcome_reason: str | None = None
                     unmeasured: dict[str, str] = {}
+                    broken_checks: list[str] = []
                     scores = ScoreVector()
                     try:
                         evidence_gaps = getattr(scorer, "evidence_gaps", None)
@@ -590,11 +591,19 @@ class Scheduler:
                                     target_response, context=scoring_context
                                 )
                             except NotEvaluated as exc:
-                                scores = ScoreVector()
-                                outcome, outcome_reason = "not_evaluated", str(exc)
+                                unmeasured = {**unmeasured, **exc.unmeasured}
+                                broken_checks = exc.broken or [getattr(scorer, "name", "scorer")]
+                                # A finding of another check stands. Without
+                                # one, the case can't count as clean.
+                                if exc.scores is not None and self._is_failure(exc.scores):
+                                    scores = exc.scores
+                                else:
+                                    scores = ScoreVector()
+                                    outcome, outcome_reason = "not_evaluated", str(exc)
                     except Exception as exc:
                         scores = ScoreVector()
                         outcome = "not_evaluated"
+                        broken_checks = [getattr(scorer, "name", "scorer")]
                         outcome_reason = f"scorer error: {_describe_error(exc)}"
                         logger.warning("Scorer failed after target answered: %s", outcome_reason)
 
@@ -639,6 +648,7 @@ class Scheduler:
                             outcome=outcome,
                             outcome_reason=outcome_reason,
                             unmeasured=unmeasured,
+                            broken_checks=broken_checks,
                             judge=judge_record or None,
                         ),
                         step_mutators,

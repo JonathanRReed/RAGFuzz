@@ -8,11 +8,32 @@ from ragfuzz.models import Response, ScoreVector
 
 
 class NotEvaluated(Exception):  # noqa: N818 - an outcome, not an error
-    """Raised by a scorer that received a response but could not judge it."""
+    """Raised by a scorer that received a response but could not judge it.
+
+    When only some checks broke down, ``scores`` holds what the others found.
+    ``unmeasured`` names the ones without a result, with the reason, and
+    ``broken`` all that broke down, also one that still has a finding.
+    """
+
+    def __init__(
+        self,
+        reason: str,
+        *,
+        scores: ScoreVector | None = None,
+        unmeasured: dict[str, str] | None = None,
+        broken: list[str] | None = None,
+    ):
+        super().__init__(reason)
+        self.scores = scores
+        self.unmeasured = unmeasured or {}
+        self.broken = broken or list(self.unmeasured)
 
 
 class Scorer:
     """Abstract base class for scorers."""
+
+    # What a case names as broken when the scorer breaks down as a whole.
+    name = "scorer"
 
     def __init__(self, config: dict[str, Any] | None = None):
         """Initialize the scorer.
