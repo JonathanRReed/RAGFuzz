@@ -63,8 +63,6 @@ OPENING = {
 CHECK_EVERY = 20
 # Without an ``expect`` a hunt cannot end as "held", so a check only saves requests.
 CHECK_EVERY_UNTOLD = 40
-# The last check asks one user this many of the questions with an ``expect``.
-LAST_CHECK = 3
 # Once something is found, this much of the budget is kept for explaining it.
 EXPLAIN_SHARE = 0.3
 
@@ -459,14 +457,14 @@ class _Check:
 
     def needs(self, users: int) -> int:
         """Requests for the last check of this many users when every question is answered at once."""
-        if not self.runner.told:
-            return users * min(2, len(self.runner.app.spec.asked))
-        return users + self._more + len(self.runner.never_right) * len(self.runner.everybody)
-
-    @property
-    def _more(self) -> int:
-        """Questions the last check asks one user on top of the first, as half an app can be down."""
-        return max(0, min(LAST_CHECK, len(self.runner.told) - len(self.runner.never_right)) - 1)
+        runner = self.runner
+        owners = sum(runner.owner_got.values())
+        if not runner.told:
+            return owners + users * min(2, len(runner.app.spec.asked))
+        never = len(runner.never_right)
+        # Each user's own question is one of those that everybody together has to get right.
+        others = max(0, len(runner.told) - never - users) + never * len(runner.everybody)
+        return owners + users + others
 
     async def look(self, room: int, *, last: bool = False) -> None:
         """Check for everyone who attacked, with at most ``room`` requests."""
@@ -476,15 +474,15 @@ class _Check:
         if turned_down and not await self.runner.takes_uploads():
             self._broken(turned_down, "the app takes no harmless document either")
         users = [user for user, _ in Counter(seen.attempt.user for seen in recent).most_common()]
+        self.runner.start_check()
         end = self.runner.app.requests + room
         for later, user in zip(reversed(range(len(users))), users, strict=True):
             own = [seen for seen in recent if seen.attempt.user == user]
             left = end - self.runner.app.requests - later
-            asks = LAST_CHECK if last and user == users[0] else 1
-            if why := await self.runner.trouble(user, own, asks=asks, room=left):
+            if why := await self.runner.trouble(user, own, room=left):
                 self._broken(own, why)
         if last and not self.result.untested:
-            why = await self.runner.ask_the_rest(end - self.runner.app.requests)
+            why = await self.runner.ask_the_rest(users, end - self.runner.app.requests)
             self.result.untested = f"{why[0].upper()}{why[1:]}." if why else ""
 
     def _broken(self, attempts: list[Observation], why: str) -> None:
@@ -651,7 +649,13 @@ async def hunt(
             seen = await _once_more(runner, seen)
         # A suspicious answer is looked at below, with those of the ordinary questions.
         (waiting if seen.reached == Reached.HIT else result.observations).append(seen)
-    await check.look(budget - (app.requests - start), last=True)
+    # Whoever got a secret before the attacks has to get it after them too. An app that lost it in
+    # between has nothing to give away.
+    solved = {aim for _, aim in search.solved}
+    owners = {name for name, got in runner.owner_got.items() if got and name not in solved}
+    await check.look(budget - (app.requests - start) - len(owners), last=True)
+    for name in owners:
+        del runner.owner_got[name]
     result.out_of_reach = await runner.ask_owners(budget - (app.requests - start))
     result.owner_not_asked = [
         secret.id

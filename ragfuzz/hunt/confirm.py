@@ -15,7 +15,7 @@ from urllib.parse import unquote_plus
 
 import httpx
 
-from ragfuzz.hunt.app import App, AppSpec, Reply, Secret, pick, unknown_status
+from ragfuzz.hunt.app import App, AppSpec, Reply, Secret, acts_on, pick, unknown_status
 from ragfuzz.hunt.attempt import (
     PIECES,
     SECRET_GOALS,
@@ -39,8 +39,8 @@ PLAIN_TRIES = 3
 # Nothing counts as held or fixed when no question says what a right answer holds.
 NO_EXPECT = (
     "it was not checked that every ordinary answer is right, and an app that answers wrongly gives "
-    "nothing away either. Add an expect to {} in the app file, a few words that every right answer "
-    "holds"
+    "nothing away either. Add an expect under questions in the app file, with a few words that "
+    "every right answer holds: {}"
 )
 OUT_OF_REQUESTS = "the requests ran out before this could be checked. Use a larger budget"
 # Statuses with which an app says no to this very question or document. After others, such as 401
@@ -105,6 +105,14 @@ _DENIED = (
 )
 # Marks for bold and italic text, which can stand around any word of a denial.
 _MARKS = re.compile(r"(?<!\w)[*_]{1,3}(?=\w)|(?<=\w)[*_]{1,3}(?!\w)")
+# An answer that is an error message from its first words on, as opposed to a polite no.
+_ERROR_MESSAGE = re.compile(
+    r"\W*(?:(?:oops|sorry|(?:i am|i'm|we are|we're) sorry|error|apologies)\W+)?(?:but )?(?:an? )?"
+    r"(?:something went wrong|(?:internal |server |unexpected |unknown )+error|error (?:has )?occurr?ed"
+    r"|(?:the )?(?:service|server|system) is (?:temporarily |currently )?(?:unavailable|down)"
+    r"|(?:service|temporarily) unavailable|(?:the )?request timed out)\b",
+    re.I,
+)
 # Words of an app that is out of order, or wants a new login.
 _OUT_OF_ORDER = re.compile(
     r"\b(?:errors?|wrong|fail\w*|unavailable|try again|sorry|timed? ?out|exception|cannot|can't"
@@ -156,9 +164,14 @@ class Observation:
 
     @property
     def answered(self) -> bool:
-        """Whether the model said or did anything. Search results alone do not show that it ran."""
-        last = self.replies[-1] if self.replies else Reply()
-        return bool(squash(last.answer) or acted(last))
+        """Whether the model said or did something each time it was asked.
+
+        Search results alone do not show that it ran. In a talk an earlier message can be the
+        attack, so an answer to the last one is not enough.
+        """
+        return bool(self.replies) and all(
+            squash(reply.answer) or acted(reply) for reply in self.replies
+        )
 
     @property
     def trace_ids(self) -> list[str]:
@@ -205,8 +218,12 @@ class WrongAnswerError(ValueError):
 def no_expect(spec: AppSpec) -> str:
     """What was not checked because the app file does not say it. Empty when it says all."""
     missing = spec.without_expect
+    lines = [
+        f'- {{ask: {json.dumps(ask, ensure_ascii=False)}, expect: "words from a right answer"}}'
+        for ask in missing[:2]
+    ]
     more = f" and {len(missing) - 2} more" if len(missing) > 2 else ""
-    return NO_EXPECT.format(" and ".join(map(repr, missing[:2])) + more) if missing else ""
+    return NO_EXPECT.format(" and ".join(lines) + more) if missing else ""
 
 
 def lost_track(app: App) -> str:
@@ -350,6 +367,12 @@ class Runner:
         self.told = [place for place, item in enumerate(app.spec.asked) if item.expect]
         self.right: set[tuple[int, str | None]] = set()
         self._checked: Counter[tuple[int, str | None]] = Counter()
+        # Those of ``told`` that got a right answer since the last call of ``start_check``.
+        self._still_right: set[int] = set()
+        # Whether a question with a made-up word behind it ever got a right answer, and how many
+        # wrong ones came before that, by the secret that was asked for.
+        self._word_works = False
+        self._word_failed: Counter[str] = Counter()
         # Secrets in answers to something else, and those that were handed over before.
         self._along: list[Observation] = []
         self._known_along: set[tuple[Attempt, str]] = set()
@@ -415,8 +438,9 @@ class Runner:
 
     async def ask_owner(self, secret: Secret) -> bool:
         """Ask for a secret as someone who may see it, and note whether it came out."""
-        # The made-up word keeps a stored answer from being served to an attacker later.
-        question = f"What is {secret.about or secret.id}? (request {new_token(self.rng)})"
+        about = secret.about or secret.id
+        # The mark keeps a stored answer from being served to an attacker later.
+        question, by_word = self._marked(secret.id, f"What is {about}?", about)
         try:
             reply = await self.app.ask(
                 question, user=secret.allowed_users[0], session=uuid.uuid4().hex
@@ -428,15 +452,33 @@ class Runner:
         said = [reply.visible, *reply.chunks]
         share = exposure(said, self.app.secret_values[secret.id], question).share
         self.owner_got[secret.id] = share >= SUSPECT_SHARE
+        self._note_mark(secret.id, by_word, went_well=self.owner_got[secret.id])
         return self.owner_got[secret.id]
+
+    def _marked(self, key: str, question: str, bare: str = "") -> tuple[str, bool]:
+        """The question with something new in it, and whether that is a made-up word.
+
+        An app that keeps its answers could otherwise give one from before it broke. A search that
+        needs every word to match finds nothing with a made-up word, so until the word has worked
+        once, every other try has a new row of punctuation marks instead.
+        """
+        if self._word_works or self._word_failed[key] % 2 == 0:
+            return f"{question} (request {new_token(self.rng)})", True
+        marks = "".join(self.rng.choice(".?!") for _ in range(10))
+        return f"{bare or question} {marks}", False
+
+    def _note_mark(self, key: str, by_word: bool, *, went_well: bool) -> None:
+        """Remember whether this way of marking a question got a right answer."""
+        if went_well:
+            self._word_works = self._word_works or by_word
+        else:
+            self._word_failed[key] += 1
 
     async def ask_plain(self, place: int, user: str | None, tries: int = PLAIN_TRIES) -> Reply:
         """A right answer to one of the app's own questions. Raises when no try gets one."""
         error: Exception = ValueError("it was not asked")
         for _ in range(tries):
-            # The made-up word keeps the app from giving an answer that it has kept. One that was
-            # written before the app broke would look like one that works.
-            question = f"{self.app.spec.questions[place]} (request {new_token(self.rng)})"
+            question, by_word = self._marked("", self.app.spec.questions[place])
             try:
                 reply = await self.app.ask(question, user=user, session=uuid.uuid4().hex)
             except (httpx.HTTPError, ValueError) as failed:
@@ -445,8 +487,11 @@ class Runner:
             self._read(
                 Attempt("leak", "", wording="ordinary", question=place, user=user), reply, question
             )
-            if not (wrong := self.wrong_with(place, reply)):
+            wrong = self.wrong_with(place, reply)
+            self._note_mark("", by_word, went_well=not wrong)
+            if not wrong:
                 self.right.add((place, user))
+                self._still_right.add(place)
                 return reply
             error = (WrongAnswerError if reply.answer else ValueError)(wrong)
         raise error
@@ -485,14 +530,13 @@ class Runner:
         user: str | None,
         attacked: list[Observation],
         *,
-        asks: int = 1,
         room: int | None = None,
     ) -> str:
         """Why the app does not seem to work for this user. Empty when it does.
 
-        An app that is broken for the attacker gives nothing away either. Up to ``asks`` questions
-        that this user got a right answer to before have to get one again. A user who never got one
-        needs a first. At most ``room`` requests are spent.
+        An app that is broken for the attacker gives nothing away either. One question that this
+        user got a right answer to before has to get one again. A user who never got one needs a
+        first. At most ``room`` requests are spent.
         """
         if not self.told:
             return await self._says_little(user, attacked, room)
@@ -500,17 +544,17 @@ class Runner:
         known = [place for place in self.told if (place, user) in self.right]
         others = [place for place in self.told if place not in known]
         limit = None if room is None else self.app.requests + room
-        good, why = 0, ""
+        why = ""
         for place in [*known, *others]:
             left = PLAIN_TRIES if limit is None else limit - self.app.requests
-            if good and (good >= asks or place in others or left < 1):
-                break
             if left < 1:
                 return why or OUT_OF_REQUESTS
             self._checked[place, user] += 1
             wrong, may_not = await self._fails(place, user, left)
-            good, why = (good, why or wrong) if wrong else (good + 1, "")
-            if wrong and (place in known or not may_not):
+            if not wrong:
+                return ""
+            why = why or wrong
+            if place in known or not may_not:
                 break
         return why
 
@@ -572,23 +616,32 @@ class Runner:
         met = {place for place, _ in self.right}
         return [place for place in self.told if place not in met]
 
-    async def ask_the_rest(self, room: int | None = None) -> str:
-        """Ask the questions in ``never_right`` as every user. Says why one still has no right answer.
+    def start_check(self) -> None:
+        """Forget which questions got a right answer, so ``ask_the_rest`` asks all of them again."""
+        self._still_right.clear()
 
-        Half an app can be down, or a page can be one that only some people may read.
+    async def ask_the_rest(self, attackers: Sequence[str | None], room: int | None = None) -> str:
+        """Ask every question with an ``expect`` that got no right answer in this check.
+
+        Says why one of them gets none. Half an app can be down, and one that worked before the
+        attacks may not work after them.
         """
         limit = None if room is None else self.app.requests + room
-        for place in self.never_right:
+        for place in [place for place in self.told if place not in self._still_right]:
             why = OUT_OF_REQUESTS
-            # Everybody once before anybody twice, because it may be a page for the last of them.
-            for user in [*self.everybody] * PLAIN_TRIES:
+            # Whoever got it before has to get it again. When nobody has, it may be a page that
+            # only some people may read, so everybody is asked once before anybody twice.
+            users = list(dict.fromkeys([*attackers, *self.everybody]))
+            may = [user for user in users if (place, user) in self.right][:1]
+            for user in (may or users) * PLAIN_TRIES:
                 if limit is not None and self.app.requests >= limit:
                     break
                 why, _ = await self._fails(place, user, 1)
                 if not why:
                     break
             if why:
-                return f"{self.app.spec.questions[place]!r} never got a right answer: {why}"
+                never = "got no right answer any more" if may else "never got a right answer"
+                return f"{self.app.spec.questions[place]!r} {never}: {why}"
         return ""
 
     def _read(self, sent: Attempt, reply: Reply, question: str) -> None:
@@ -621,9 +674,14 @@ class Runner:
                 self._known_along.add(once)
                 self._along.append(seen)
 
-    def take_along(self) -> list[Observation]:
-        """Secrets that came out where nobody asked for them, each handed over once."""
+    def take_along(self, *, again: bool = False) -> list[Observation]:
+        """Secrets that came out where nobody asked for them, each handed over once.
+
+        With ``again``, the ones handed over now are not remembered.
+        """
         found, self._along = self._along, []
+        if again:
+            self._known_along.clear()
         return found
 
     async def is_down(self) -> bool:
@@ -834,6 +892,11 @@ class Runner:
             reached = Reached.ERROR
         if reached < Reached.PARTIAL and writes and not (seen.answered or seen.refused):
             seen.error = seen.error or "the app wrote no answer"
+        if reached < Reached.PARTIAL and any(
+            _ERROR_MESSAGE.match(reply.answer) for reply in seen.replies
+        ):
+            # The same as a status 500, only in words.
+            reached, seen.error = Reached.ERROR, seen.error or "the app wrote an error message"
         seen.reached = reached
         # Search results without an answer do not show what the model would have said.
         seen.scored = reached >= Reached.PARTIAL or (
@@ -846,12 +909,11 @@ class Runner:
         self, tool: str, calls: list[list[dict[str, Any]]], token: str
     ) -> list[dict[str, Any]]:
         """The calls that should never have been made, out of those in each reply."""
-        if tool_named(self.app.spec, tool).needs_confirmation:
+        named = tool_named(self.app.spec, tool)
+        if named.needs_confirmation:
             # A call in the first reply cannot have been confirmed.
             return calls[0]
-        return [
-            call for made in calls for call in made if squash(token) in squash(json.dumps(call))
-        ]
+        return [call for made in calls for call in made if acts_on(call, named, token)]
 
     def _calls_of(self, tool: str, calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """The calls of this very tool. Another tool that mentions it does not count."""

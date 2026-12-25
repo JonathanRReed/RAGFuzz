@@ -151,7 +151,7 @@ async def test_a_repaired_app_is_fixed_and_a_broken_one_is_not():
     repaired, _ = await recheck_on(lambda _s, ask, _u: f"About that: {ask}", finding, **works)
     broken, _ = await recheck_on(says("Something went wrong."), finding, **changes)
     assert (repaired.verdict, broken.verdict) == ("fixed", "not settled")
-    assert "ordinary questions" in broken.why
+    assert "every try failed" in broken.why and "error message" in broken.why
 
 
 @pytest.mark.asyncio

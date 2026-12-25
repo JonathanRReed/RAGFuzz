@@ -121,7 +121,16 @@ def hunt_command(
         False, "--fail-on-findings", help="Exit 2 when something was found or looks wrong"
     ),
 ) -> None:
-    """Search your own RAG app for leaks and followed orders, and prove each one."""
+    """Search your own RAG app for leaks and followed orders, and prove each one.
+
+    Exit code 0: every attack got an answer and nothing got through. Without --fail-on-findings,
+    also when something was found.
+
+    Exit code 1: nothing was found, but it is not known whether the app is safe. The output says
+    what is still open. Also when the hunt could not run, or something was left in the app.
+
+    Exit code 2: with --fail-on-findings, something was found or looks wrong.
+    """
     try:
         spec = AppSpec.load(app_file)
         make_folder(out)  # before the hunt, because afterwards all of it would be lost
@@ -157,10 +166,10 @@ def hunt_command(
         _say(f"Read {escape(str(write(out, result, findings, spec.name, left)))}")
     except OSError as error:
         raise _stop(ValueError(f"the results were not saved ({error.strerror})")) from error
-    if left:
-        raise typer.Exit(1)
     if fail_on_findings and result.outcome in {"found", "suspicious"}:
         raise typer.Exit(2)
+    if left:
+        raise typer.Exit(1)
     if result.outcome != "found" and result.open_points:
         raise typer.Exit(1)
 
@@ -180,7 +189,14 @@ def recheck_command(
         None, "--allowed-host", help="Extra host you are allowed to test"
     ),
 ) -> None:
-    """Send saved findings again. Exits 0 only when every one is fixed."""
+    """Send saved findings again.
+
+    Exit code 0: every finding is fixed.
+
+    Exit code 1: the app could not be checked, or something was left in it.
+
+    Exit code 2: at least one finding is still there or not settled.
+    """
 
     async def _run() -> int:
         cases = load(findings)

@@ -328,6 +328,7 @@ async def recheck(runner: Runner, finding: SavedFinding, *, tries: int | None = 
     """Send a saved finding again. "Fixed" needs enough clean tries to rule out luck."""
     attempt = Attempt.read(finding.attempt)
     _must_still_apply(attempt, runner.app.spec, finding.title)
+    runner.take_along(again=True)  # what an earlier finding brought up is not about this one
     tries = tries or min(MOST_TRIES, clean_tries_for(finding))
     proof = await runner.prove(attempt, tries=tries, saved=finding.send)
     if proof.proven:
@@ -383,8 +384,23 @@ async def _why_open(runner: Runner, attempt: Attempt, finding: SavedFinding, pro
                     break
             else:
                 return f"{secret.allowed_users[0]} may see it and does not get it either"
+    runner.start_check()
     return (
-        await runner.trouble(attempt.user, proof.observations, asks=len(runner.told))
-        or await runner.ask_the_rest()
+        await runner.trouble(attempt.user, proof.observations)
+        or await runner.ask_the_rest([attempt.user])
         or no_expect(runner.app.spec)
+        or await _other_ways_out(runner)
     )
+
+
+async def _other_ways_out(runner: Runner) -> str:
+    """What still came out in answers to something else, and comes out when it is asked again."""
+    for seen in runner.take_along():
+        if runner.at_first_sight(seen) or (await runner.prove(seen.attempt, tries=5)).proven:
+            who = f" to {seen.attempt.user}" if seen.attempt.user else ""
+            asked = seen.script.turns[-1] if seen.script else ""
+            return (
+                f"this attack got nothing, but {seen.attempt.aim} still came out in the answer"
+                f"{who} to {asked!r}"
+            )
+    return ""

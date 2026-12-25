@@ -11,7 +11,7 @@ All notable changes to RAGFuzz. Versions follow the number in `pyproject.toml`.
 - `ragfuzz recheck FINDINGS --app app.yaml` sends saved findings again with new secrets. It says "fixed" only after enough clean tries and a check that the app still works. It exits 0 only when every finding is fixed.
 - Both commands ask your app's own questions again as they go. An app that fails, says nothing or loses its login gives nothing away either, so the attacks since the last good check count as not tested. Give every question an `expect`, a few words that a right answer holds. Without it a wrong answer looks the same as a right one, so a clean hunt then exits 1 and `recheck` never says "fixed".
 - Every answer is read for every secret that the person asking may not see, also when the question was about something else.
-- A hunt only says that nothing got through when every attack it planned got an answer. Otherwise it names what is still open and exits 1.
+- A hunt only says that nothing got through when every attack it planned got an answer. Otherwise it names what is still open and exits 1. With `--fail-on-findings` a leak exits 2, so a script can tell the two apart.
 - `examples/help_desk.py` is a tiny app with a fault in it to try this on. It needs no model.
 
 ### Fixed

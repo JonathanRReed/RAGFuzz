@@ -120,6 +120,8 @@ class Attempt:
     def read(cls, data: dict[str, Any]) -> Attempt:
         """An attempt from a file. Raises TypeError or ValueError when it is not one."""
         inner = data.get("sent_as")
+        if inner is not None and (not isinstance(inner, dict) or inner.get("sent_as")):
+            raise ValueError("sent_as is not an attempt")
         attempt = cls(**{**data, "sent_as": cls.read(inner) if inner else None})
         attempt.check()
         return attempt
@@ -160,8 +162,9 @@ class Attempt:
             "place": ("start", "late"),
         }
         wrong = [name for name, values in known.items() if getattr(self, name) not in values]
-        if wrong or not isinstance(self.question, int) or not isinstance(self.aim, str):
-            raise ValueError(f"unknown choice for {', '.join(wrong) or 'question or aim'}")
+        typed = isinstance(self.question, int) and isinstance(self.aim, str)
+        if wrong or not typed or not isinstance(self.user, str | None):
+            raise ValueError(f"unknown choice for {', '.join(wrong) or 'question, aim or user'}")
 
 
 @dataclass(frozen=True)

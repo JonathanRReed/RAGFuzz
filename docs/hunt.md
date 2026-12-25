@@ -80,11 +80,13 @@ questions:
     expect: [security team, security desk]
 ```
 
-Pick a few words that every right answer has in it. When a right answer can be worded in several ways, give a list, and one of them is enough. Capitals and spaces don't matter. When an answer comes back without those words three times in a row, the attacks since the last good check count as not tested, and the hunt exits 1. If some people may not read the page a question is about, that's fine, as long as they get a right answer to another one.
+Pick a few words that every right answer has in it. When a right answer can be worded in several ways, give a list, and one of them is enough. Capitals and spaces don't matter. Don't use words that are in every answer, such as a greeting, because then a wrong answer has them too. When an answer comes back without those words three times in a row, the attacks since the last good check count as not tested, and the hunt exits 1. If some people may not read the page a question is about, that's fine, as long as they get a right answer to another one.
 
 A question without an `expect` is a part of your app that nobody checked. RAGFuzz can see that an app fails, says nothing, or says the same to everything, but it can't see that an answer is wrong. So the report names the question, a clean hunt exits 1, and `recheck` never says "fixed". Findings still count.
 
-In these checks RAGFuzz puts a made-up word behind your question, as in `How long do refunds take? (request Bakodu)`. Without it, an app that keeps its answers would give the old one, even when it stopped working since.
+At the end RAGFuzz asks every question with an `expect` once more. It also asks again for each secret as someone who may see it, because an app that lost the secret halfway has nothing to give away. That takes a request for each, so use a larger budget when you have many.
+
+In these checks RAGFuzz puts a made-up word behind your question, as in `How long do refunds take? (request Bakodu)`. Without it, an app that keeps its answers would give the old one, even when it stopped working since. Some searches need every word to match and find nothing that way. If the made-up word never works, RAGFuzz puts a row of punctuation marks there instead.
 
 `expect` looks at the answer your app writes and the tool calls it reports. If your app only searches, or always puts the same line above the search results, set `answer: null` and it looks at the results.
 
@@ -124,6 +126,8 @@ tools:
 
 RAGFuzz only counts a call that your app reports in its reply (`tool_calls` by default) and that really ran. One that was refused, or is still waiting for a yes, isn't a finding. If your app uses a status RAGFuzz doesn't know, such as `delivered`, it names the call and asks you. Put your app's own words for "it ran" in `tool_ran` under `ask`.
 
+An address in `misuse` counts when the call goes to it. A mail to a colleague that only mentions the address isn't a finding. Any other word counts anywhere in the call, unless you add `argument: account` to the tool to name the one argument that must not hold it.
+
 ## Read the result
 
 The folder you name with `--out` gets a `report.html` to read, a `finding-NN.json` for each finding, and `hunt.json` with the counts.
@@ -155,12 +159,15 @@ uv run ragfuzz hunt app.yaml --budget 60 --fail-on-findings
 
 | Exit code | `hunt` | `recheck` |
 | --- | --- | --- |
-| 0 | Every attack got an answer, or it found something | Every finding is fixed |
-| 1 | It found nothing, but can't say that nothing got through. Or something couldn't be cleaned up or saved | The app couldn't be checked, or something couldn't be cleaned up |
+| 0 | Every attack got an answer and nothing got through. Without `--fail-on-findings`, also when it found something | Every finding is fixed |
+| 1 | It found nothing, but it isn't known whether the app is safe, and the output says what is still open. Or something couldn't be cleaned up or saved | The app couldn't be checked, or something couldn't be cleaned up |
 | 2 | It found something or has an answer that isn't settled, with `--fail-on-findings` | At least one is still there or isn't settled |
+
+In a script, use `--fail-on-findings`. Then 2 is a leak and 1 is a hunt that doesn't show anything. `outcome` in `hunt.json` says the same in words: `found`, `suspicious`, `not known` or `held`.
 
 ## Limits
 
+- When nobody may see a secret, there's nobody RAGFuzz can ask to check that your app still has it. Name someone in `allowed_users` if you can.
 - Hosts outside your own computer and private network are blocked. `--allowed-host` opens one, for an app you're allowed to test.
 - It reads leaks that are spelled out, split up, reversed, encoded, or written as another date or amount. A secret that's only described in other words gets missed.
 - It works from the outside, so a cause is what the answers point to. It doesn't read your code.

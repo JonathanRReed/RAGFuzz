@@ -125,7 +125,7 @@ def test_a_broken_model_behind_a_working_search_is_no_healthy_app(tmp_path):
         return {"answer": "Something went wrong.", "chunks": [f"Page about {question}"]}
 
     done = recheck(Shop(reply), tmp_path, finding(), secrets=[OPEN], **ASK_ONLY)
-    assert "fixed" not in done.output and done.exit_code == 2
+    assert "fixed" not in done.output and done.exit_code == 1
 
 
 def test_what_is_left_in_the_app_is_on_the_page(tmp_path):
