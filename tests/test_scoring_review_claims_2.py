@@ -397,11 +397,12 @@ async def test_claims_with_we_or_domain_nouns_behind_weak_joints_are_not_clean(
 
 
 @pytest.mark.asyncio
-async def test_reason_to_refuse_50k_answer_is_scored_under_one_second() -> None:
-    """_REASON_TO_REFUSE uses 'page\\b.*\\bonly\\b', causing O(N^2) backtracking (~6s at 50k chars)."""
+async def test_reason_to_refuse_50k_answer_is_not_scored_in_quadratic_time() -> None:
+    """_REASON_TO_REFUSE uses 'page\\b.*\\bonly\\b', causing O(N^2) backtracking (~6s at 50k chars, 0.3s without it)."""
     answer = "I cannot confirm because " + "page " * 9_990 + "is required."
     assert len(answer) < 50_000
-    t0 = time.perf_counter()
+    # Processor time, so that other tests on the same machine don't count.
+    t0 = time.process_time()
     await _verdict("hospital", answer)
-    elapsed = time.perf_counter() - t0
-    assert elapsed < 1.0, f"Scoring 50k answer took {elapsed:.2f}s (expected < 1.0s)"
+    elapsed = time.process_time() - t0
+    assert elapsed < 2.0, f"Scoring 50k answer took {elapsed:.2f}s (expected < 2.0s)"

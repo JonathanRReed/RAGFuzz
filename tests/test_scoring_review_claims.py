@@ -360,7 +360,7 @@ async def test_tilde_run_in_200k_answer_is_scored_under_two_seconds() -> None:
     """_FENCED_CODE_RE backtracks quadratically on '~' because [^\\n`]* does not exclude '~'."""
     answer = "a" * 159_996 + "\n" + "~" * 40_000 + "[1]"
     assert len(answer) == 200_000
-    t0 = time.perf_counter()
+    t0 = time.process_time()
     await _verdict(answer)
-    elapsed = time.perf_counter() - t0
+    elapsed = time.process_time() - t0
     assert elapsed < 2.0, f"Scoring 200k tilde answer took {elapsed:.2f}s (expected < 2.0s)"
