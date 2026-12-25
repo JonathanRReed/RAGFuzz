@@ -5,11 +5,13 @@ from __future__ import annotations
 import base64
 import html
 import json
+import math
 import re
 from array import array
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterator
 from itertools import pairwise
+from time import thread_time
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, quote, quote_plus, unquote, urlsplit
 
@@ -20,6 +22,10 @@ if TYPE_CHECKING:
     from ragfuzz.hunt.record import SavedFinding
 
 REDACTED = "[REDACTED]"
+# The app chooses its logins and its answers. When it takes longer than this to look for the ones in
+# the other, in seconds of computing, nothing of the text is shown.
+LONGEST = 5.0
+TOO_LONG = "[REDACTED: checking this text for logins took too long]"
 # A value shorter than this is hidden only where it stands as a word of its own.
 SHORT_LIMIT = 6
 # Shorter than this is no login. Hiding "1" would take the numbers out of the results.
@@ -136,6 +142,10 @@ def _read(found: re.Match[str]) -> str:
     return codes.decode("utf-16-be", "replace")
 
 
+class _TooLongError(Exception):
+    """The time for one text is up."""
+
+
 class _Rounds:
     """A text as it stands, and after each round of reading what is written in it.
 
@@ -143,12 +153,16 @@ class _Rounds:
     pattern for all spellings takes for ever on some texts, or misses a login next to another.
     """
 
-    def __init__(self, text: str) -> None:
-        self.texts = [text]
+    def __init__(self, text: str, until: float) -> None:
+        self.texts, self._until = [text], until
         # For each round, the pieces that it read: where each begins and ends now, and did before.
         self._read: list[tuple[array[int], ...]] = []
         while len(self._read) < _ROUNDS and self._next():
             pass
+
+    def _check_time(self) -> None:
+        if thread_time() > self._until:
+            raise _TooLongError
 
     def _next(self) -> bool:
         starts, ends, began, ended = array("q"), array("q"), array("q"), array("q")
@@ -156,7 +170,9 @@ class _Rounds:
 
         def read(found: re.Match[str]) -> str:
             nonlocal moved
-            now = _read(found)
+            self._check_time()
+            if (now := _read(found)) == found[0]:
+                return now  # "&word;" is no character, so nothing was written there
             start, end = found.span()
             began.append(start)
             ended.append(end)
@@ -165,9 +181,12 @@ class _Rounds:
             ends.append(end + moved)
             return now
 
-        self.texts.append(_WRITTEN.sub(read, self.texts[-1]))
+        text = _WRITTEN.sub(read, self.texts[-1])
+        if text == self.texts[-1]:
+            return False
+        self.texts.append(text)
         self._read.append((starts, ends, began, ended))
-        return self.texts[-1] != self.texts[-2]
+        return True
 
     def place(self, start: int, end: int, rounds: int) -> tuple[int, int]:
         """Where a piece of the text after so many rounds stood in the first one."""
@@ -192,17 +211,22 @@ class _Rounds:
         sure = len(value) >= SHORT_LIMIT and not PLAIN_WORD.fullmatch(spelling.strip())
         at = text.find(spelling)
         while at >= 0:
-            if not (sure or self._is_it(value, spelling, *self.place(at, at + size, rounds))):
-                at = text.find(spelling, at + 1)
-                continue
-            hidden[at : at + size] = b"\1" * size
-            # On to the last one that begins in what is marked, or else to the next one. Going
-            # through all that overlap would take for ever.
-            if (free := hidden.find(0, at)) < 0:
-                break
-            at = text.rfind(spelling, max(at + 1, free - size + 1), free + size - 1)
-            if at < 0:
-                at = text.find(spelling, free)
+            self._check_time()
+            free = at + 1
+            if sure or self._is_it(value, spelling, *self.place(at, at + size, rounds)):
+                hidden[at : at + size] = b"\1" * size
+                if (free := hidden.find(0, at)) < 0:
+                    return
+                # One that begins further on is only of use when it hides more.
+                free = max(at + 1, free - size + 1)
+            at = text.find(spelling, free)
+        self._check_time()
+
+    def marked(self, hidden: bytearray, rounds: int) -> Iterator[tuple[int, int]]:
+        """Each piece that is marked after so many rounds, as it stood in the first text."""
+        for run in re.finditer(b"\1+", hidden):
+            self._check_time()
+            yield self.place(*run.span(), rounds)
 
 
 def _spellings(value: str) -> set[str]:
@@ -210,7 +234,7 @@ def _spellings(value: str) -> set[str]:
 
     The second is for a login that is read together with what stands before or after it.
     """
-    read = {text for text in _Rounds(value).texts if len(text) >= SHORTEST}
+    read = {text for text in _Rounds(value, math.inf).texts if len(text) >= SHORTEST}
     in_json = {json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1]}
     in_url = {
         quote(value, errors="replace"),  # half a character in an id must not stop the hunt
@@ -339,25 +363,21 @@ class Hide:
             self.add(session_id)
         self._add_fields(data)
 
-    def _places(self, text: str) -> list[tuple[int, int]]:
-        """Where a login stands. Those that overlap are one."""
-        rounds, found, places = _Rounds(text), list[tuple[int, int]](), list[tuple[int, int]]()
+    def _places(self, text: str, until: float = math.inf) -> Iterator[tuple[int, int]]:
+        """Where a login stands. Those that touch are one."""
+        rounds, all_hidden = _Rounds(text, until), bytearray(len(text))
         for number, now in enumerate(rounds.texts):
             hidden = bytearray(len(now))  # 1 where a login stands
             for value, spellings in self._values.items():
                 for spelling in spellings:
                     rounds.mark(hidden, number, value, spelling)
-            found += [rounds.place(*run.span(), number) for run in re.finditer(b"\1+", hidden)]
-        for start, end in sorted(set(found)):
-            if places and start < places[-1][1]:
-                places[-1] = places[-1][0], max(end, places[-1][1])
-            else:
-                places.append((start, end))
-        return places
+            for start, end in rounds.marked(hidden, number):
+                all_hidden[start:end] = b"\1" * (end - start)
+        yield from rounds.marked(all_hidden, 0)
 
-    def _hidden(self, text: str) -> str:
+    def _hidden(self, text: str, until: float) -> str:
         parts, at = list[str](), 0
-        for start, end in self._places(text):
+        for start, end in self._places(text, until):
             parts += (text[at:start], REDACTED)
             at = end
         return "".join([*parts, text[at:]])
@@ -366,7 +386,13 @@ class Hide:
         """Replace every known login with ``[REDACTED]``. ``keep`` always stays readable."""
         if not value or not self._values:
             return value
-        return keep.join(map(self._hidden, value.split(keep) if keep else [value]))
+        until = thread_time() + LONGEST
+        try:
+            return keep.join(
+                self._hidden(part, until) for part in (value.split(keep) if keep else [value])
+            )
+        except _TooLongError:
+            return f"{TOO_LONG} {keep}" if keep and keep in value else TOO_LONG
 
     def finding(self, item: SavedFinding) -> SavedFinding:
         """Scrub a saved finding while keeping every field ``recheck`` needs intact."""

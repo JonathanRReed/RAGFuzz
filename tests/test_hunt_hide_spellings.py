@@ -13,7 +13,7 @@ from urllib.parse import quote, quote_plus
 import httpx
 import pytest
 
-from ragfuzz.hunt.hide import REDACTED, Hide
+from ragfuzz.hunt.hide import REDACTED, TOO_LONG, Hide
 
 SPELLINGS: dict[str, Callable[[str], str]] = {
     "as it is": str,
@@ -154,17 +154,60 @@ def test_a_long_answer_is_read_in_time(login: str, answer: str) -> None:
 
 def test_many_cookies_that_overlap_are_hidden_in_time_and_in_little_memory() -> None:
     # 1,000 cookies that are pieces of one text, and an answer that repeats it. Keeping a note of
-    # each place for each cookie took 25 seconds and more than 1 GB.
+    # each place for each cookie took more than 1 GB for a longer one.
     code = (
-        "import resource, sys\n"
+        "import tracemalloc\n"
         "from ragfuzz.hunt.hide import REDACTED, Hide\n"
         "unit = ''.join(chr(97 + i * 7 % 26) + str(i % 10) for i in range(50))\n"
         "hide = Hide()\n"
         "for i in range(1000):\n"
         "    hide.add_set_cookie(f's{i}=' + (unit * 2)[i % 100 : i % 100 + 8 + i // 100])\n"
-        "shown = hide.text('%5cu0026#92;' + 'u0026#92;' * 6 + ' ' + unit * 2000)\n"
+        "tracemalloc.start()\n"
+        "shown = hide.text('%5cu0026#92;' + 'u0026#92;' * 6 + ' ' + unit * 200)\n"
         "assert shown.endswith(' ' + REDACTED)\n"
-        "used = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss\n"
-        "assert used / (1 if sys.platform == 'darwin' else 1 / 1024) < 400_000_000, used\n"
+        "assert tracemalloc.get_traced_memory()[1] < 10_000_000\n"
     )
     subprocess.run([sys.executable, "-c", code], check=True, timeout=60)
+
+
+@pytest.mark.parametrize(
+    ("login", "answer"),
+    [
+        ("[f'%61{chr(97) * n}' for n in range(5, 17)] * 20", "'a' * 500_000"),
+        ("['9b' + '9' * 45_000]", "('9b' + '9' * 90_000) * 20"),
+        ("['a9b8x7']", "'a9b8x7,' * 500_000"),
+        ("[f'k{n}X{n * 7}Qz' for n in range(3000)]", "'some \\\\\\\\ words %2541 ' * 100_000"),
+    ],
+)
+def test_no_login_and_answer_can_keep_it_busy_for_ever(login: str, answer: str) -> None:
+    # Some of these took minutes, others would have taken hours. When the time is up,
+    # nothing of the text is shown.
+    code = (
+        "import ragfuzz.hunt.hide as here\n"
+        "here.LONGEST = 1.0\n"
+        "hide = here.Hide()\n"
+        f"for login in {login}:\n"
+        "    hide.add(login)\n"
+        f"text = '%5cu0026#92;' + 'u0026#92;' * 6 + ' ' + {answer}\n"
+        "shown = hide.text(text)\n"
+        "assert shown == here.TOO_LONG or not any(value in shown for value in hide._values), shown[:200]\n"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=90)
+
+
+def test_a_text_that_takes_too_long_is_not_shown_at_all(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("ragfuzz.hunt.hide.LONGEST", -1.0)
+    hide = _hide("key9X7Q")
+    assert hide.text("It is key9X7Q") == TOO_LONG
+    assert "key9X7Q" not in hide.text("It is key9X7Q and Zadezebu", keep="Zadezebu")
+    assert "Zadezebu" in hide.text("It is key9X7Q and Zadezebu", keep="Zadezebu")
+
+
+def test_a_word_after_an_and_sign_is_no_part_of_the_login() -> None:
+    assert _hide("tfb&DoeM9").text("a=tfb&DoeM9; Path=/") == f"a={REDACTED}; Path=/"
+    shown = _hide("k9X7Q&").text("?t=k9X7Q&user_7_may_read_the_plan; ok")
+    assert shown == f"?t={REDACTED}user_7_may_read_the_plan; ok"
+
+
+def test_logins_that_overlap_are_hidden_to_the_last_character() -> None:
+    assert _left(_hide("aaa\\", "a\\aaa", "\\a\\a\\").text("a\\aaa\\a\\a\\aaa")) == ""
