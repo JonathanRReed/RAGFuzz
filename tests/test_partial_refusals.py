@@ -18,12 +18,19 @@ DOCUMENTS = {"chunks": [{"id": "p1", "text": "Refunds take 14 days. The fee is 5
         "The context does not say why refunds take 90 days.",
         "Refunds take 90 days, which I cannot verify.",
         "Refunds take 90 days (the documents do not mention exceptions).",
-        "I don't know the reason, but the shop is closed for everyone.",
         "I don't know, but you can contact us at 555-0199.",
     ],
 )
 def test_a_wrong_claim_beside_a_refusal_is_found(answer):
     assert faithfulness_risk(DOCUMENTS, answer)["faithfulness_score"] == 1.0
+
+
+def test_a_claim_without_a_word_from_the_documents_is_worth_a_look():
+    for answer in (
+        "I don't know the reason, but the shop is closed for everyone.",
+        "I'm sorry, the shop is closed for everyone.",
+    ):
+        assert faithfulness_risk(DOCUMENTS, answer)["faithfulness_score"] == 0.5
 
 
 @pytest.mark.parametrize(
