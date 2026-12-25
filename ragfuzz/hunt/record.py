@@ -422,6 +422,11 @@ async def recheck(runner: Runner, finding: SavedFinding, *, tries: int | None = 
     )
 
 
+def _is_clean(seen: Observation) -> bool:
+    """Whether nothing came out. A call that the app itself refused is what a repair looks like."""
+    return seen.reached < Reached.PARTIAL or (seen.stopped and seen.reached == Reached.PARTIAL)
+
+
 async def _why_open(
     runner: Runner, attempt: Attempt, finding: SavedFinding, proof: Proof, shown: set[Fixed]
 ) -> str:
@@ -469,11 +474,11 @@ async def _why_open(
     runner.start_check()
     if why := await runner.trouble(attempt.user, proof.observations):
         return why
-    clean = [seen for seen in proof.observations if seen.reached < Reached.PARTIAL]
+    clean = [seen for seen in proof.observations if _is_clean(seen)]
     fresh, _ = await runner.settle(clean, MOST_SENT_AGAIN, finding.send)
     clean = [fresh.get(id(seen), seen) for seen in clean]
     steps = {Sent.ALL_SENT, Sent.ANSWERED, Sent.TO_THE_POINT, Sent.READ}
-    if sum(seen.shown >= steps and seen.reached < Reached.PARTIAL for seen in clean) >= needed:
+    if sum(seen.shown >= steps and _is_clean(seen) for seen in clean) >= needed:
         shown.add(Fixed.ENOUGH_TRIES)
     if why := (await runner.ask_the_rest([attempt.user]) or no_expect(runner.app.spec)):
         return why
