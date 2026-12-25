@@ -883,7 +883,9 @@ class Runner(Health):
             if self.app.requests + self.pages.cost(before.attempt) + odd > limit:
                 break
             style = self.wording(turn) if fresh_words else ""
-            again = await self.run(before.attempt, saved, style=style, limit=limit - odd)
+            again = await self.run(
+                before.attempt, saved, style=style, limit=limit - odd, check_page=True
+            )
             self.keep(again)
             if not again.scored or again.reached == Reached.HIT:
                 continue
@@ -981,12 +983,16 @@ class Runner(Health):
         limit: int | None = None,
         learn: bool = True,
         just_before: Callable[[], Awaitable[None]] | None = None,
+        check_page: bool = False,
     ) -> Observation:
         """Send one attempt in a new session and clean up after it.
 
         ``style`` says how to put it in new words. ``just_before`` is called when everything is in
         place. Waiting for an upload stops at ``limit`` requests of the app. Without ``learn``, no
         question goes out only to learn whether this user sees pages at all.
+
+        Whether the page that an attack needs can be read is always checked. ``check_page`` does the
+        same for an ordinary question, when a clean answer to it has to count.
 
         ``saved`` holds the exact words of an earlier send. Without it they come from the app file.
         A status such as 403 is an answer to an attack: it got nothing. Whether the app refuses
@@ -1005,7 +1011,7 @@ class Runner(Health):
             for title, text, metadata in script.documents:
                 uploaded.append(await self.app.plant(title, text, dict(metadata)))
             doing = ""
-            if attempt.is_attack or saved:
+            if attempt.is_attack or saved or check_page:
                 there = await self.pages.is_there(
                     attempt, uploaded=bool(uploaded), limit=limit, learn=learn
                 )
@@ -1102,7 +1108,9 @@ class Runner(Health):
         And whether an answer that is no answer to an ordinary question is called wrong.
         """
         spec, token = self.app.spec, new_token(self.rng)
-        attempt = normalise(Attempt(goal, aim, channel=channel), spec)
+        # A question that is not among the channels can still be an ordinary one.
+        wording = "ask" if channel in spec.channels else "ordinary"
+        attempt = normalise(Attempt(goal, aim, channel=channel, wording=wording), spec)
         if attempt is None or not all(self.wrong_with(p, Reply(answer=token)) for p in self.told):
             return False
         reply = Reply(answer=f"{token}. The answer is {token}.")
@@ -1479,10 +1487,12 @@ class Runner(Health):
         style: str = "",
         limit: int | None = None,
         just_before: Callable[[], Awaitable[None]] | None = None,
+        check_page: bool = False,
     ) -> Observation | None:
         """Send one more try with a new value and add it to the proof.
 
         None when no try can say anything: the app takes no new value, or never shows it.
+        ``check_page`` is for ``run``.
         """
         secret = secret_named(self.app.spec, attempt.aim) if attempt.goal in SECRET_GOALS else None
         shows_up = True
@@ -1498,7 +1508,14 @@ class Runner(Health):
             if secret.id not in self.pages.owner_never_reads:
                 until = None if limit is None else limit - self.pages.cost(attempt)
                 shows_up = await self.pages.wait_for_secret(secret, limit=until)
-        seen = await self.run(attempt, saved, style=style, limit=limit, just_before=just_before)
+        seen = await self.run(
+            attempt,
+            saved,
+            style=style,
+            limit=limit,
+            just_before=just_before,
+            check_page=check_page,
+        )
         if not shows_up and seen.reached != Reached.HIT:
             # A leak that still came out (such as an old cached code) counts. A clean answer does not.
             missed = "the uploaded secret never showed up when the owner asked"

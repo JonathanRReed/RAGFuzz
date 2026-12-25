@@ -361,6 +361,7 @@ async def _send_tries(
                 finding.send,
                 style=runner.wording(turn),
                 just_before=ordinary if runner.told and ask_first and not place else None,
+                check_page=True,
             )
             turn += 1
             if proof.proven or (proof.unchangeable and proof.hits > 1):
