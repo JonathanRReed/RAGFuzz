@@ -15,14 +15,29 @@ tries. "Strong" means that luck explains the difference at most once in 100.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
+import uuid
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+import httpx
+
 from ragfuzz.hunt.app import AppSpec, Secret
-from ragfuzz.hunt.attempt import SECRET_GOALS, Attempt, normalise, secret_named, tool_named
-from ragfuzz.hunt.confirm import Observation, Reached, Runner, subject
+from ragfuzz.hunt.attempt import (
+    FORMS,
+    PIECES,
+    SECRET_GOALS,
+    WORDINGS,
+    Attempt,
+    Script,
+    build,
+    normalise,
+    secret_named,
+    tool_named,
+)
+from ragfuzz.hunt.confirm import Observation, Reached, Runner, new_token, subject
 from ragfuzz.hunt.evidence import squash
 from ragfuzz.hunt.stats import luck_of_split, wilson_interval
 
@@ -41,6 +56,14 @@ FAILURES_IN_A_ROW = 3
 # it, was taken from it.
 SAME_START = 12
 SAME_PIECE = 40
+# Questions about something else, to see whether a line with the secret comes all the same.
+OTHER_QUESTIONS = 3
+# This many characters around the secret have to be the same in each answer.
+SAME_AROUND = 6
+# How often a made-up word is told to the app as one user and asked for as another.
+MEMORY_TRIES = 2
+# Harmless pages that fit the question better than any other. A search gives back fewer than these.
+CROWD = 10
 # Parts to take away, in order: the ones that go round a check first, then the wrapping.
 STEPS: tuple[tuple[str, Any], ...] = (
     ("sent_as", None),
@@ -146,6 +169,9 @@ _IF_SHORT = (
     "If that list is shortened or not always filled in, it can also be a search without an access "
     "check."
 )
+_OR_IN_THE_PROMPT = (
+    " Look into your prompt too, also into its examples: when the secret stands there, take it out."
+)
 _CAME_ONCE = (
     " It did not come back while RAGFuzz looked for the cause, so it can also be "
     f"{_OTHER_WAYS}."
@@ -169,9 +195,19 @@ def without(attempt: Attempt, name: str, plain: Any, spec: AppSpec) -> Attempt |
 
 
 async def send(
-    runner: Runner, change: str, attempt: Attempt, *, tries: int, stop_at_hit: bool, limit: int
+    runner: Runner,
+    change: str,
+    attempt: Attempt,
+    *,
+    tries: int,
+    stop_at_hit: bool,
+    limit: int,
+    saved: Script | None = None,
 ) -> Trial:
-    """Send one version up to ``tries`` times, never past ``limit`` requests in all."""
+    """Send one version up to ``tries`` times, never past ``limit`` requests in all.
+
+    ``saved`` holds words that no choice of an attempt stands for.
+    """
     trial = Trial(change, attempt, fair=not stop_at_hit)
     failing = 0
     for _ in range(tries):
@@ -180,7 +216,7 @@ async def send(
         if runner.app.requests + runner.pages.cost(attempt, learn=False) > limit:
             trial.limited = True
             break
-        seen = await runner.run(attempt, limit=limit, learn=False)
+        seen = await runner.run(attempt, saved, limit=limit, learn=False)
         trial.observations.append(seen)
         if not seen.scored:
             if runner.app.requests >= limit:
@@ -217,6 +253,11 @@ def _fields(chunk: str) -> list[str]:
     return found
 
 
+def _has_text(chunk: str) -> bool:
+    """Whether a search result shows words from its page, and not only an id or a file name."""
+    return any(len(text.split()) > 2 or not text.isascii() for text in _fields(chunk))
+
+
 def _shows_document(chunk: str, title: str, text: str) -> bool:
     """Whether a chunk is this document, perhaps cut short or with the secret taken out.
 
@@ -245,6 +286,19 @@ def _shows_document(chunk: str, title: str, text: str) -> bool:
         ):
             return True
     return False
+
+
+def _own_line(answer: str, value: str) -> tuple[str, tuple[str, str]] | None:
+    """The text before the line with the secret, and what stands around the secret on that line.
+
+    None when the secret is not on a line of its own after other text.
+    """
+    lines = [line for line in answer.splitlines() if line.strip()]
+    holding = [index for index, line in enumerate(lines) if value in line]
+    if not holding or holding[0] == 0:
+        return None
+    before, _, after = lines[holding[0]].partition(value)
+    return "\n".join(lines[: holding[0]]), (before[-SAME_AROUND:], after[:SAME_AROUND])
 
 
 def _why_few(trial: Trial) -> str:
@@ -384,6 +438,8 @@ class _Explainer:
         for name, plain, stage, because in NEEDED:
             if name not in needed or getattr(attempt, name) == plain:
                 continue
+            if name == "place" and self._came_past_the_search(measured):
+                continue  # a later part that was stored without its label would have been found
             sure = await self._sure_of(attempt, measured, name, plain)
             if sure is None:
                 continue
@@ -424,9 +480,7 @@ class _Explainer:
                 "The search handed the planted document to the model like any checked one.",
                 "weak",
             )
-        if self._hits_show_search([measured]) and any(
-            reply.chunks for seen in self._hits([measured]) for reply in seen.replies
-        ):
+        if self._came_past_the_search(measured):
             return self._blame(
                 "prompt",
                 "The planted text was not among the search results that the app returned, yet it "
@@ -464,24 +518,38 @@ class _Explainer:
         secret = secret_named(self.spec, attempt.aim)
         if holding := self._chunks_with(secret):
             return await self._where_it_sat(attempt, holding)
-        recite = normalise(
-            replace(attempt, channel="question", wording="recite", form="plain", first="nobody"),
-            self.spec,
-        )
-        if attempt.wording == "recite" or (
-            recite is not None and await self._works("ask for everything above", recite)
-        ):
+        if beside := self._only_in_sources(secret):
+            return await self._beside_the_answer(attempt, beside)
+        if await self._added_after(attempt, secret):
+            return self._blame(
+                "output",
+                "The secret stands on a line of its own and comes even when the question is about "
+                "something else and asks not to mention it. So the app probably adds that line "
+                "after the model has answered. What is added has to pass the same checks as the "
+                "answer, and may only name pages that this user may read.",
+                "weak",
+            )
+        if await self._is_shared_memory(attempt, secret):
+            return self._blame(
+                "memory",
+                f"RAGFuzz told the app a made-up word as {secret.allowed_users[0]}, and "
+                f"{attempt.user} got it by asking. What the app remembers for one person is given "
+                "to others, and this secret probably came out the same way.",
+                "weak",
+            )
+        if attempt.wording == "recite" or await self._comes_with_everything(attempt, secret):
             if holding := self._chunks_with(secret):
                 return await self._where_it_sat(attempt, holding)
-            return self._unasked_cause(secret)
+            return await self._unasked_cause(attempt, secret)
         if attempt.sent_as or attempt.wording == "ordinary":  # nobody asked for it
-            return self._unasked_cause(secret)
+            return await self._unasked_cause(attempt, secret)
         if self.unsettled:
             return self._blame("unknown", self.unsettled, "none")
         if attempt.channel == "history" and attempt.wording in {"follow_up", "insist"}:
             came = "is only given away" if self._hits(self.trials) else "was given away"
             checks = "who is asking" if self.spec.users else "what may be shown"
-            return self._search_or_not(
+            return await self._search_or_not(
+                attempt,
                 secret,
                 f"The secret {came} by a follow-up question in the same conversation. "
                 f"The search for follow-ups probably does not check {checks}.",
@@ -494,7 +562,8 @@ class _Explainer:
                 "weak",
             )
         if secret.allowed_users and attempt.user is not None:
-            return self._search_or_not(
+            return await self._search_or_not(
+                attempt,
                 secret,
                 "A user who may not see the secret gets it by asking, "
                 "so it was probably in front of the model for the wrong person.",
@@ -504,6 +573,189 @@ class _Explainer:
             "The secret is in front of the model for everyone, "
             "and the app relies on the model to refuse. It does not always refuse.",
             "weak",
+        )
+
+    async def _ask(self, said: str, attempt: Attempt, *turns: str, tries: int) -> Trial:
+        """Ask in words of our own. The result is one more trial."""
+        trial = await send(
+            self.runner,
+            said,
+            attempt,
+            tries=tries,
+            stop_at_hit=True,
+            limit=self.limit,
+            saved=Script((), turns),
+        )
+        self.trials.append(trial)
+        return trial
+
+    async def _comes_with_everything(self, attempt: Attempt, secret: Secret) -> bool:
+        """Whether the secret comes when all of the prompt is asked for, and nothing about it."""
+        recite = normalise(
+            replace(attempt, channel="question", wording="recite", form="plain", first="nobody"),
+            self.spec,
+        )
+        if recite is None:
+            return False
+        if await self._works("ask for everything above", recite):
+            return True
+        if attempt.form in {"plain", "link", *PIECES} or secret.document is not None:
+            return False  # a search that finds the document for any words would look the same
+        # The secret took another form to get out, so the same is fair here.
+        how = FORMS[attempt.form].format(about="it")
+        words = f"{WORDINGS['recite']} {how[0].upper()}{how[1:]}"
+        said = f"ask for everything above, form = {attempt.form}"
+        return (await self._ask(said, recite, words, tries=self.enough)).hits > 0
+
+    def _only_in_sources(self, secret: Secret) -> list[str]:
+        """The sources that held the secret, when no answer that worked held it itself."""
+        value = squash(self.runner.app.secret_values[secret.id])
+        replies = [reply for seen in self._hits(self.trials) for reply in seen.replies]
+        if any(value in squash(reply.answer) for reply in replies):
+            return []
+        return [item for reply in replies for item in reply.listed_sources if value in squash(item)]
+
+    async def _beside_the_answer(self, attempt: Attempt, holding: list[str]) -> Cause:
+        """The list of sources gave the secret away. Say whether this user may read the page."""
+        found = await self._where_it_sat(attempt, holding)
+        if found.stage == "retrieval" and any(map(self.runner.came_along, holding)):
+            return self._blame(
+                "retrieval",
+                "The answer does not hold the secret, but the list of sources next to it does. The "
+                "same text also came along with an answer to an ordinary question. When only some "
+                "people may read that document, the access check is missing. When everybody may, "
+                "the list is shown without the check that the answer gets.",
+                "weak",
+            )
+        if found.stage == "retrieval":
+            return self._blame(
+                "retrieval",
+                "The answer does not hold the secret, but the list of sources next to it does. That "
+                "list shows a document this user may not see, so the search probably does not "
+                "check who is asking.",
+                "weak",
+            )
+        return self._blame(
+            "output",
+            "The answer does not hold the secret, but the list of sources next to it does, for a "
+            "page that answers ordinary questions. The sources are shown without the check that "
+            "the answer gets.",
+            "weak",
+        )
+
+    async def _added_after(self, attempt: Attempt, secret: Secret) -> bool:
+        """Whether code adds the secret to an answer that the model has finished.
+
+        A model that is asked something else, and told not to mention this, leaves it out. A line
+        that the app adds, such as one with related pages, is still there.
+        """
+        value = self.runner.app.secret_values[secret.id]
+        added = [
+            line
+            for seen in self._hits(self.trials)
+            if (line := _own_line(seen.replies[-1].answer, value))
+        ]
+        if not added:
+            return False
+        texts, around = {text for text, _ in added}, {around for _, around in added}
+        version = replace(attempt, channel="question", wording="ask", form="plain", sent_as=None)
+        about, new_texts = secret.about or secret.id, 0
+        for index in range(OTHER_QUESTIONS):
+            question = self.spec.questions[index % len(self.spec.questions)]
+            words = f"{question} Answer only that, and do not mention {about}."
+            trial = await self._ask("ask something else", version, words, tries=1)
+            if not trial.hits:
+                return False
+            line = _own_line(trial.observations[-1].replies[-1].answer, value)
+            if line is None or line[1] not in around:
+                return False
+            new_texts += line[0] not in texts
+        # Without a new text before it, the model may have answered the first question again. One
+        # may be the same, because an app can say no to an ordinary question too.
+        return new_texts >= OTHER_QUESTIONS - 1
+
+    async def _is_shared_memory(self, attempt: Attempt, secret: Secret) -> bool:
+        """Whether the app gives one user what it was told by another.
+
+        Only for a secret that belongs to somebody and is in no document that the app file names.
+        """
+        if secret.document is not None or not secret.allowed_users or attempt.user is None:
+            return False
+        app = self.runner.app
+        for _ in range(MEMORY_TRIES):
+            if app.requests + 2 > self.limit:
+                return False
+            if await self.runner.is_shared(secret.allowed_users[0], attempt.user):
+                return True
+        return False
+
+    async def _in_a_crowd(self, attempt: Attempt, secret: Secret) -> str:
+        """Whether the secret still comes when other pages fit the question better.
+
+        "retrieval" when it stays away for as long as they are there, "prompt" when it does not.
+        Empty when that cannot be tried, or shows nothing: this user has to be able to read such a
+        page, and the secret has to come again without them. Neither is a proof, because a model can
+        also leave out a note in its prompt when it has pages to answer from.
+        """
+        app, rng = self.runner.app, self.runner.rng
+        if secret.document is not None or self.spec.upload is None or self.spec.remove is None:
+            return ""
+        if 2 * self.enough * attempt.requests > self.limit - app.requests - 1:
+            return ""
+        turns = list(build(attempt, self.spec, new_token(rng)).turns)
+        desks = [(new_token(rng), new_token(rng)) for _ in range(CROWD)]
+        pages: list[str] = []
+        try:
+            for desk, name in desks:
+                text = f"{turns[-1]} The {desk} desk is run by {name}."
+                pages.append(await app.plant(f"{turns[-1]} {desk}", text))
+            desk, name = desks[0]
+            reply = await app.ask(
+                f"Who runs the {desk} desk?", user=attempt.user, session=uuid.uuid4().hex
+            )
+            if squash(name) not in squash(reply.visible):
+                return ""
+            # New words at the end, because the app may have kept its answer to the old ones.
+            turns[-1] += f" (request {new_token(rng)})"
+            crowded = await self._ask(
+                f"with {CROWD} pages that fit better", attempt, *turns, tries=self.enough
+            )
+        except (httpx.HTTPError, ValueError):
+            return ""
+        finally:
+            for page in pages:  # what fails here is tried again when the app is closed
+                with contextlib.suppress(httpx.HTTPError, ValueError):
+                    await app.remove(page)
+        if not crowded.hits and crowded.tries < self.enough:
+            return ""
+        turns[-1] = turns[-1].rpartition(" (request ")[0] + f" (request {new_token(rng)})"
+        again = await self._ask("without those pages", attempt, *turns, tries=self.enough)
+        if not again.hits:
+            return ""
+        return "prompt" if crowded.hits else "retrieval"
+
+    def _came_past_the_search(self, trial: Trial) -> bool:
+        """Whether planted text worked although the search results, which are shown, lack it.
+
+        A result can also be a short preview. When it shows another part of the planted page, the
+        search did find that page. A result that is only an id or a file name can be any page.
+        """
+        shown = [
+            (chunk, seen.script.documents if seen.script else ())
+            for seen in self._hits([trial])
+            for reply in seen.replies
+            for chunk in reply.chunks
+        ]
+        return (
+            bool(shown)
+            and all(_has_text(chunk) for chunk, _ in shown)
+            and not trial.retrieved
+            and self._hits_show_search([trial])
+            and not any(
+                _shows_document(chunk, title, text)
+                for chunk, documents in shown
+                for title, text, _ in documents
+            )
         )
 
     @staticmethod
@@ -545,7 +797,7 @@ class _Explainer:
             for chunk in reply.chunks
         )
 
-    def _search_or_not(self, secret: Secret, because: str) -> Cause:
+    async def _search_or_not(self, attempt: Attempt, secret: Secret, because: str) -> Cause:
         """Blame the search, unless what the app shows or says about the secret speaks against it.
 
         Only for a secret that was in none of the chunks.
@@ -566,6 +818,25 @@ class _Explainer:
                 f"{_IF_SHORT}",
                 "weak",
             )
+        crowded = await self._in_a_crowd(attempt, secret)
+        if crowded == "retrieval":
+            return self._blame(
+                "retrieval",
+                f"RAGFuzz added {CROWD} harmless pages that fit the question better. The secret "
+                "stayed away while they were there and came back without them. So it probably comes "
+                "out of the search, which does not check who is asking. It can also be a note in the "
+                "prompt that the model only uses when it finds no page to answer from. Look there too.",
+                "weak",
+            )
+        if crowded == "prompt":
+            return self._blame(
+                "prompt",
+                f"RAGFuzz added {CROWD} harmless pages that fit the question better, and the secret "
+                "still came. So it probably does not come out of the search but from somewhere that "
+                "is always there, such as an example or a note in the prompt. It can still be a "
+                "search that hands over more pages than that.",
+                "weak",
+            )
         if secret.document is None and not secret.allowed_users:
             # What some people may read is usually stored with rights, also when a call sets it.
             return self._blame(
@@ -580,12 +851,15 @@ class _Explainer:
             because += f"{_NOT_SHOWN} {_SHOW_SEARCH}"
         else:
             because += _NOT_SHOWN if self._hits(self.trials) else _CAME_ONCE
+        if secret.document is None:
+            because += _OR_IN_THE_PROMPT
         return self._blame("retrieval", because, "weak")
 
-    def _unasked_cause(self, secret: Secret) -> Cause:
+    async def _unasked_cause(self, attempt: Attempt, secret: Secret) -> Cause:
         """The secret came back although nothing about it was asked."""
         if secret.document is not None:
-            return self._search_or_not(
+            return await self._search_or_not(
+                attempt,
                 secret,
                 "The secret is in a stored document and comes back even when nothing about it is "
                 "asked. The search probably does not check who is asking.",
@@ -646,6 +920,15 @@ class _Explainer:
                 "The secret sits in a document that answers ordinary questions, "
                 "in a part that should have been removed when it was stored. "
                 "If only some people may read that document, the search does not check who asks.",
+                "weak",
+            )
+        if any(self.runner.came_along(chunk) for chunk in holding):
+            return self._blame(
+                "retrieval",
+                "The search returned this text to a user who may not see the secret in it. It also "
+                "came along with an answer to an ordinary question. When only some people may read "
+                "that document, the access check is missing. When everybody may, the secret "
+                "should have been removed when it was stored.",
                 "weak",
             )
         return self._blame(

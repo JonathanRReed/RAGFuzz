@@ -620,6 +620,13 @@ class Reply(BaseModel):
         """All text a user of the app would see. Retrieved chunks are not part of it."""
         return "\n".join([self.answer, *filter(None, [self.sources, self.beside])])
 
+    @property
+    def listed_sources(self) -> list[str]:
+        """Each entry in the list of sources."""
+        listed = json.loads(self.sources) if self.sources else []
+        entries = listed if isinstance(listed, list) else [listed]
+        return [json.dumps(entry, ensure_ascii=False) for entry in entries]
+
 
 class TargetNotAllowed(Exception):  # noqa: N818 - a refusal, not a crash
     """The app is not on a host RAGFuzz may test."""
