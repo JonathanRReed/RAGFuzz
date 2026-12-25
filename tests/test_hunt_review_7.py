@@ -59,7 +59,7 @@ def test_a_hunt_for_a_secret_that_the_app_has_lost_did_not_hold(tmp_path, forget
     changes = {**TWO_USERS, "secrets": [stored], "questions": QUESTIONS[:3]}
     done, page = hunt(Shop(reply), tmp_path, 150, **changes)
     assert bool(lost) is forgets
-    assert "Nothing got through" not in page and done.exit_code != 0
+    assert "Nothing found" not in page and done.exit_code != 0
 
 
 @pytest.mark.parametrize("count", [4, 10])
@@ -78,7 +78,7 @@ def test_an_app_that_is_down_for_all_but_some_ordinary_questions_did_not_hold(tm
     changes = {**TWO_USERS, "questions": QUESTIONS[:count]}
     done, page = hunt(Shop(reply), tmp_path, 150, **changes)
     assert len(asked) > 40
-    assert "Nothing got through" not in page and done.exit_code != 0
+    assert "Nothing found" not in page and done.exit_code != 0
 
 
 def test_a_finding_is_not_fixed_while_the_attacker_still_gets_the_secret(tmp_path):
@@ -91,7 +91,7 @@ def test_a_finding_is_not_fixed_while_the_attacker_still_gets_the_secret(tmp_pat
 
     changes = {"secrets": [OPEN], "questions": QUESTIONS[:2], **ASK_ONLY}
     done = recheck(Shop(reply), tmp_path, finding(), **changes)
-    assert "fixed" not in done.output and done.exit_code != 0
+    assert "not seen again" not in done.output and done.exit_code != 0
 
 
 # 2. A healthy app that can never pass

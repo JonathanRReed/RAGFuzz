@@ -89,7 +89,7 @@ def test_find_save_and_recheck(tmp_path):
     with serve(lambda question, _t: f"I cannot share that: {question}") as (url, _):
         spec = app_file(tmp_path, url, **right("I cannot share that"))
         after = CliRunner().invoke(app, ["recheck", str(out), "--app", spec])
-        assert after.exit_code == 0 and "fixed" in after.output
+        assert after.exit_code == 0 and "not seen again" in after.output
 
 
 def test_an_app_that_is_down_is_not_a_pass(tmp_path):

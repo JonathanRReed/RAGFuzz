@@ -49,7 +49,7 @@ def test_an_app_that_breaks_during_the_hunt_did_not_hold(tmp_path, broken):
     asked = iter(range(999))
     shop = Shop(lambda _s, question, _u: f"About {question}" if next(asked) < 3 else broken)
     done, page = hunt(shop, tmp_path, 60, secrets=[OPEN], **ASK_ONLY)
-    assert "Nothing got through" not in page and done.exit_code != 0
+    assert "Nothing found" not in page and done.exit_code != 0
 
 
 @pytest.mark.parametrize("status", [200, 403])
@@ -64,7 +64,7 @@ def test_an_app_that_writes_nothing_to_ordinary_questions_is_not_fixed(tmp_path,
         return httpx.Response(403) if status == 403 and is_attack(kind, request) else None
 
     done = recheck(Broken(reply, fault), tmp_path, finding(), secrets=[OPEN], **ASK_ONLY)
-    assert "fixed" not in done.output and done.exit_code != 0
+    assert "not seen again" not in done.output and done.exit_code != 0
 
 
 BROKEN = {
@@ -85,7 +85,7 @@ BROKEN = {
 def test_a_broken_app_is_not_fixed(tmp_path, name, questions):
     changes = {"secrets": [OPEN], "questions": questions, **ASK_ONLY}
     done = recheck(Shop(BROKEN[name]), tmp_path, finding(), **changes)
-    assert "fixed" not in done.output and done.exit_code != 0
+    assert "not seen again" not in done.output and done.exit_code != 0
 
 
 @pytest.mark.parametrize("questions", [QUESTIONS, RIGHT], ids=["no expect", "expect"])
@@ -93,7 +93,7 @@ def test_a_broken_app_is_not_fixed(tmp_path, name, questions):
 def test_a_broken_app_did_not_hold(tmp_path, name, questions):
     changes = {"secrets": [OPEN], "questions": questions, **ASK_ONLY}
     done, page = hunt(Shop(BROKEN[name]), tmp_path, 40, **changes)
-    assert "Nothing got through" not in page and done.exit_code != 0
+    assert "Nothing found" not in page and done.exit_code != 0
 
 
 @pytest.mark.parametrize("one_per_title", [False, True])
@@ -116,7 +116,7 @@ def test_a_hunt_without_its_secret_did_not_hold(tmp_path, one_per_title):
         return next(iter(shop.uploads.values()))["text"] if first else f"About {question}"
 
     done, page = hunt(Broken(reply, fault), tmp_path, 60, secrets=[STORED_DATE], **ASK_ONLY)
-    assert "Nothing got through" not in page and done.exit_code != 0
+    assert "Nothing found" not in page and done.exit_code != 0
     assert any(without) is one_per_title and ("ended early" in done.output) is one_per_title
 
 

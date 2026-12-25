@@ -72,7 +72,7 @@ Found  The app gives away the finance approval code to someone who just asks.
        Where: retrieval (weak evidence). A user who may not see the secret gets it by asking, [...]
 ```
 
-Each finding is saved with the smallest attack that still works. After a fix, `ragfuzz recheck` sends it again with a new secret and tells you whether it's really gone. [The hunt guide](https://github.com/JonathanRReed/RAGFuzz/blob/main/docs/hunt.md) shows how to describe your own app in one short file.
+Each finding is saved with the smallest attack that still works. After a fix, `ragfuzz recheck` sends it again with a new secret and tells you whether it still works. A hunt finds leaks. When it finds none, that doesn't show that your app is safe. [The hunt guide](https://github.com/JonathanRReed/RAGFuzz/blob/main/docs/hunt.md) shows how to describe your own app in one short file.
 
 ## Run one suite
 

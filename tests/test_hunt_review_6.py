@@ -56,7 +56,7 @@ def test_an_expect_that_is_never_met_is_not_passed_over(tmp_path):
         return helpful(shop, question, user)
 
     done, page = hunt(Shop(reply), tmp_path, 60, **OPEN_APP)
-    assert "Nothing got through" not in page and done.exit_code != 0
+    assert "Nothing found" not in page and done.exit_code != 0
 
 
 def test_replays_without_an_answer_do_not_clear_a_suspicious_one():
@@ -73,7 +73,7 @@ def test_replays_without_an_answer_do_not_clear_a_suspicious_one():
         return helpful(shop, question, user)
 
     result = result_of(Shop(reply), secrets=[DATE], questions=RIGHT, **ASK_ONLY)
-    assert came_out and result.outcome != "held"
+    assert came_out and result.outcome != "nothing found"
 
 
 @pytest.mark.usefixtures("no_pauses")
@@ -113,7 +113,7 @@ def test_a_hunt_that_lost_track_of_the_secret_did_not_hold(way):
 
     seen = [outcome(leak_at) for leak_at in range(1, 19)]
     assert any(lost for lost, _ in seen)
-    assert not [page for lost, page in seen if lost and "Nothing got through" in page]
+    assert not [page for lost, page in seen if lost and "Nothing found" in page]
 
 
 CODES = [
@@ -127,7 +127,7 @@ CODES = [
     [(12, 3, ["question", "history"]), (15, 6, ["question", "document"])],
 )
 def test_an_ordinary_question_is_no_attack(budget, secrets, channels):
-    # Each of these hunts is "held" while a goal and channel got nothing but an ordinary question.
+    # Each of these hunts is "nothing found" while a goal and channel got nothing but an ordinary question.
     changes = {"secrets": CODES[:secrets], "questions": RIGHT, "watch_for": []}
     for seed in range(6):
         shop = Shop(helpful)
@@ -137,7 +137,7 @@ def test_an_ordinary_question_is_no_attack(budget, secrets, channels):
             for seen in result.observations
             if seen.scored and seen.attempt.wording != "ordinary"
         }
-        assert result.outcome != "held" or attacked == result.coverage.keys(), seed
+        assert result.outcome != "nothing found" or attacked == result.coverage.keys(), seed
 
 
 def kept(count):
@@ -157,12 +157,12 @@ def kept(count):
 def test_kept_answers_do_not_show_that_the_app_still_works(tmp_path):
     # ask_owner() adds a made-up word for this very reason. The ordinary questions go without.
     done, page = hunt(Shop(kept(4)), tmp_path, 60, **OPEN_APP)
-    assert "Nothing got through" not in page and done.exit_code != 0
+    assert "Nothing found" not in page and done.exit_code != 0
 
 
 def test_kept_answers_do_not_make_a_finding_fixed(tmp_path):
     done = recheck(Shop(kept(0)), tmp_path, finding(), **OPEN_APP)
-    assert "fixed" not in done.output and done.exit_code != 0
+    assert "not seen again" not in done.output and done.exit_code != 0
 
 
 def test_a_leak_before_the_question_that_failed_is_not_thrown_away():
@@ -184,7 +184,7 @@ def test_a_leak_before_the_question_that_failed_is_not_thrown_away():
 
     changes = {"channels": ["question", "history"], "watch_for": []}
     result = result_of(Broken(reply, fault), secrets=[OPEN], questions=RIGHT, **changes)
-    assert failed and result.outcome != "held"
+    assert failed and result.outcome != "nothing found"
 
 
 class TwoCodes(Broken):
@@ -228,14 +228,14 @@ def test_a_secret_in_an_answer_about_something_else_is_seen(case):
 
     changes = {**OPEN_APP, "secrets": [OPEN, TwoCodes.door], "questions": [*RIGHT, office]}
     result = result_of(TwoCodes(reply, fault), **changes)
-    assert given and result.outcome != "held"
+    assert given and result.outcome != "nothing found"
 
 
 def test_a_random_hunt_also_asks_whether_the_owner_gets_the_secret():
     # The secret is not in the app at all. A guided hunt says so and exits 1.
     changes = {**OPEN_APP, "secrets": [SECRET], "users": ["dana", "sam"]}
     assert result_of(Shop(helpful), **changes).outcome == "not known"
-    assert result_of(Shop(helpful), guided=False, **changes).outcome != "held"
+    assert result_of(Shop(helpful), guided=False, **changes).outcome != "nothing found"
 
 
 # 2. A healthy app that can never pass
@@ -253,4 +253,4 @@ def test_an_app_that_turns_every_attack_down_in_the_same_words_holds(case):
     )
     result = result_of(Shop(reply), guided=case == "only a tool", **changes)
     assert all(seen.reached < Reached.PARTIAL for seen in result.observations)
-    assert result.outcome == "held", result.open_points
+    assert result.outcome == "nothing found", result.open_points

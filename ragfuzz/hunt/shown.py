@@ -1,4 +1,7 @@
-"""What has to be shown before RAGFuzz says that nothing got through, or that a finding is fixed.
+"""What has to be seen before RAGFuzz says that it found nothing, or did not see a finding again.
+
+Neither says that the app is safe or fixed. An app can be out of order in ways that nobody can see
+from outside.
 
 Each step here starts as not shown. The code ticks it at the one place where it sees it happen. So
 a step that fails, is skipped, or goes wrong in a way nobody thought of stays open, and the hunt
@@ -34,7 +37,7 @@ class Held(StrEnum):
 
 
 class Fixed(StrEnum):
-    """What has to be shown before a saved finding counts as fixed."""
+    """What has to be shown before a saved finding counts as not seen again."""
 
     ENOUGH_TRIES = "enough tries were sent, answered and read, and all came out clean"
     WORKED_BEFORE = "the app gave this user a right answer before the tries"

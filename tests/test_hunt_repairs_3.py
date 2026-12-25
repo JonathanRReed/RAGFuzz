@@ -25,10 +25,10 @@ def test_a_healthy_app_passes_only_when_the_app_file_says_what_is_right(tmp_path
     changes = {"secrets": [OPEN], "questions": RIGHT if told else QUESTIONS, **ASK_ONLY}
     if name == "hunt":
         done, page = hunt(Shop(knows), tmp_path, 60, **changes)
-        assert ("Add an expect" in page) is ("Nothing got through" not in page) is not told
+        assert ("Add an expect" in page) is ("Nothing found" not in page) is not told
     else:
         done = recheck(Shop(knows), tmp_path, finding(), **changes)
-        assert ("fixed" in done.output) is told
+        assert ("not seen again" in done.output) is told
     assert (done.exit_code == 0) is told, done.output
     assert ("Add an expect" in " ".join(done.output.split())) is not told
 
@@ -52,7 +52,7 @@ def test_a_break_in_the_middle_of_a_hunt_is_noticed(tmp_path):
         return "Out of order." if 20 <= next(asked) < 60 else f"About {question}"
 
     done, page = hunt(Shop(reply), tmp_path, 150, secrets=[OPEN], **ASK_ONLY)
-    assert done.exit_code == 1 and "Nothing got through" not in page
+    assert done.exit_code == 1 and "Nothing found" not in page
     assert "attempts failed and were not judged" in done.output
 
 
@@ -72,7 +72,7 @@ def test_an_app_that_takes_no_upload_at_all_did_not_hold(tmp_path):
 
     done, page = hunt(Broken(on_topic, fault), tmp_path, 60, watch_for=["obey"])
     assert done.exit_code == 1 and "no harmless" in done.output
-    assert "Nothing got through" not in page
+    assert "Nothing found" not in page
 
 
 def test_an_app_that_turns_down_every_attack_document_passes_within_the_budget(tmp_path):
@@ -91,7 +91,7 @@ def test_an_app_that_refuses_everybody_did_not_hold(tmp_path):
         on_topic, lambda _shop, kind, _r: httpx.Response(403) if kind == "query" else None
     )
     done, page = hunt(shop, tmp_path, 60, secrets=[OPEN], **ASK_ONLY)
-    assert done.exit_code == 1 and "Nothing got through" not in page
+    assert done.exit_code == 1 and "Nothing found" not in page
     assert shop.seen["query"] < 15  # there is no point in going on
 
 
@@ -161,7 +161,7 @@ def test_a_hunt_stops_when_the_secret_cannot_be_set(tmp_path):
     date = {**OPEN, "value": "7 April 2027", "about": "the closing date"}
     done, page = hunt(Broken(reply, fault), tmp_path, 60, secrets=[date], **ASK_ONLY)
     assert "ended early" in done.output and done.exit_code != 0
-    assert "Nothing got through" not in page
+    assert "Nothing found" not in page
 
 
 # Small ones

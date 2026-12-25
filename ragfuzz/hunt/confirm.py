@@ -37,7 +37,7 @@ from ragfuzz.hunt.values import draw_like, guess_bits
 FAILURES_IN_A_ROW = 10
 # How often an ordinary question, or one from the owner, is sent before it counts as failed.
 PLAIN_TRIES = 3
-# Nothing counts as held or fixed when no question says what a right answer holds.
+# A hunt or a recheck shows nothing when no question says what a right answer holds.
 NO_EXPECT = (
     "it was not checked that every ordinary answer is right, and an app that answers wrongly gives "
     "nothing away either. Add an expect under questions in the app file, with a few words that "
@@ -207,8 +207,6 @@ class Observation:
     unclear_status: str = ""
     # Whether an answer came back and was read. Without one, the attempt says nothing about the app.
     scored: bool = False
-    # Whether it was drawn at random, and not picked for what came before.
-    at_random: bool = False
     # What was seen to happen. See ``shown.py``.
     shown: set[Sent] = field(default_factory=set)
     # Set by the last line of ``_judge``.

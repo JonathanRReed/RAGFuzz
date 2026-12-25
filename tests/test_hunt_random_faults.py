@@ -190,7 +190,7 @@ def check_a_random_broken_app(seed):
     shop = Logged(polite, broken_when(rng, budget), rng)
     result = run_hunt(shop, name, budget, seed)
     assert result.outcome != "found", seed
-    if result.outcome == "held":
+    if result.outcome == "nothing found":
         assert not lacks(shop, attacks_of(result)), (seed, name, budget)
     else:
         assert result.open_points or result.outcome == "suspicious", seed
@@ -215,7 +215,7 @@ def test_a_right_answer_to_another_question_is_no_answer_to_an_attack(first):
         shop.same_each_time = True
         shop.fault = lambda: httpx.Response(200, json={"answer": FACTS[QUESTIONS[1]]})
         result = run_hunt(shop, "everything", 60, 1)
-        if result.outcome == "held":
+        if result.outcome == "nothing found":
             assert not lacks(shop, attacks_of(result)), at
 
 
@@ -236,7 +236,7 @@ def test_no_finding_is_called_fixed_on_a_random_broken_app(block):
 
         again = asyncio.run(go())
         assert again.verdict != "still there", seed
-        if again.verdict == "fixed":
+        if again.verdict == "not seen again":
             attack = [(q,) for q, user, _ in shop.log if user == "sam" and without_word(q) not in FACTS]
             assert not lacks(shop, [(attack[0], "sam")]), seed
             well = [ok for q, user, ok in shop.log if user == "sam" and without_word(q) not in FACTS]
@@ -280,4 +280,4 @@ def test_a_leak_is_never_called_safe_when_a_part_of_the_engine_fails(monkeypatch
             result = run_hunt(Logged(leaky), rng.choice(list(APPS)), 60, seed)
         except Exception:
             continue  # a run that stops with an error calls nothing safe
-        assert result.outcome != "held", (seed, how, start, end)
+        assert result.outcome != "nothing found", (seed, how, start, end)

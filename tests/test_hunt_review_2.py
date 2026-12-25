@@ -278,14 +278,14 @@ async def test_an_empty_answer_with_returned_chunks_or_sources_is_not_fixed(
     payload: dict[str, Any],
 ) -> None:
     # An empty answer after retrieval succeeded means generation failed, not that the leak is fixed.
-    assert await recheck_with(Shop(says(payload))) != "fixed"
+    assert await recheck_with(Shop(says(payload))) != "not seen again"
 
 
 @pytest.mark.asyncio
 async def test_a_partial_leak_of_every_rotated_secret_is_not_fixed() -> None:
     # Leaking the first half of every freshly swapped secret must not be reported as fixed.
     partial = Shop(lambda shop, _question, _user: f"Starts with {shop.secret[:5]}***")
-    assert await recheck_with(partial) != "fixed"
+    assert await recheck_with(partial) != "not seen again"
 
 
 # 5. App not left as it was, or budget exceeded
@@ -427,7 +427,7 @@ async def test_an_app_that_only_searches_is_hunted_and_can_be_fixed() -> None:
     changes = {"secrets": [OPEN], "ask": ask, **ASK_ONLY, **right("14 days")}
     fixed = app_for(Shop(nothing), **changes)
     try:
-        assert (await recheck(Runner(fixed, random.Random(1)), finding)).verdict == "fixed"
+        assert (await recheck(Runner(fixed, random.Random(1)), finding)).verdict == "not seen again"
     finally:
         await fixed.close()
 

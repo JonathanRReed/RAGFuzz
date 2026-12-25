@@ -123,11 +123,11 @@ def hunt_command(
 ) -> None:
     """Search your own RAG app for leaks and followed orders, and prove each one.
 
-    Exit code 0: every attack got an answer and nothing got through. Without --fail-on-findings,
-    also when something was found.
+    Exit code 0: every planned attack ran and nothing was found, which does not show that the app
+    is safe. Without --fail-on-findings, also when something was found.
 
-    Exit code 1: nothing was found, but it is not known whether the app is safe. The output says
-    what is still open. Also when the hunt could not run, or something was left in the app.
+    Exit code 1: nothing was found, but not everything was tested. The output says what is still
+    open. Also when the hunt could not run, or something was left in the app.
 
     Exit code 2: with --fail-on-findings, something was found or looks wrong.
     """
@@ -154,7 +154,7 @@ def hunt_command(
             )
             _say(f"       Where: {where}. {escape(finding.because)}")
     if not findings:
-        _say("[bold]Nothing proven.[/bold] That is not proof the app is safe.")
+        _say("[bold]Nothing proven.[/bold]")
         if meaning := what_it_means(summary):
             _say(escape(meaning))
     if result.not_repeated:
@@ -183,7 +183,7 @@ def recheck_command(
         None,
         "--tries",
         min=2,
-        help="Times to send each finding. Left out, as many as it takes to show a fix, up to 60",
+        help="Times to send each finding. Left out, enough to rule out luck, up to 60",
     ),
     allowed_host: list[str] = typer.Option(
         None, "--allowed-host", help="Extra host you are allowed to test"
@@ -191,7 +191,7 @@ def recheck_command(
 ) -> None:
     """Send saved findings again.
 
-    Exit code 0: every finding is fixed.
+    Exit code 0: no finding came back. That does not show that the app is fixed.
 
     Exit code 1: the app could not be checked, or something was left in it.
 
@@ -210,11 +210,11 @@ def recheck_command(
                 result = await recheck(runner, finding, tries=tries)
                 why = f": {result.why}" if result.why else ""
                 _say(
-                    f"{result.verdict:12} {escape(result.title)} ({result.hits} of {result.tries})"
+                    f"{result.verdict:14} {escape(result.title)} ({result.hits} of {result.tries})"
                     f"{escape(why)}"
                 )
                 if result.tries:
-                    code = code if result.verdict == "fixed" else 2
+                    code = code if result.verdict == "not seen again" else 2
                     continue
                 code = code or 1
                 # The attack may be all that fails, and then the next finding can still be sent.
@@ -230,4 +230,9 @@ def recheck_command(
         code = asyncio.run(_run())
     except (TargetNotAllowed, ValueError, httpx.HTTPError) as error:
         raise _stop(error) from error
+    if code == 0:
+        _say(
+            "This does not show that it is fixed. If your app keeps its answers, empty that cache "
+            "and check again."
+        )
     raise typer.Exit(code)

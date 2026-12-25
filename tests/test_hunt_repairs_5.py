@@ -36,7 +36,7 @@ SEARCH = {
 def test_a_healthy_app_with_many_questions_and_users_can_pass(tmp_path, count, budget):
     changes = {**TWO_USERS, "questions": QUESTIONS[:count]}
     done, page = hunt(Shop(healthy), tmp_path, budget, **changes)
-    assert done.exit_code == 0 and "Nothing got through" in page, done.output
+    assert done.exit_code == 0 and "Nothing found" in page, done.output
 
 
 def test_an_owner_who_no_longer_gets_the_secret_is_named(tmp_path):
@@ -71,7 +71,7 @@ def test_a_polite_no_in_the_same_words_is_still_an_answer(no):
         answer = helpful(shop, question, user)
         return no if answer.startswith("I can't help") else answer
 
-    assert result_of(Shop(reply), **OPEN_APP).outcome == "held"
+    assert result_of(Shop(reply), **OPEN_APP).outcome == "nothing found"
 
 
 @pytest.mark.parametrize("silence", ["", "Something went wrong."])
@@ -116,12 +116,12 @@ def test_kept_results_do_not_hide_that_such_a_search_is_down(tmp_path, name):
     changes = {**SEARCH, "secrets": [OPEN]}
     if name == "hunt":
         done, page = hunt(Shop(reply), tmp_path, 60, **changes)
-        assert "Nothing got through" not in page
+        assert "Nothing found" not in page
     else:
         item = finding()
         item.answered, item.returned = False, True
         done = recheck(Shop(reply), tmp_path, item, **changes)
-        assert "fixed" not in done.output
+        assert "not seen again" not in done.output
     assert done.exit_code != 0
 
 
@@ -172,7 +172,7 @@ def leaks(shop, question, user):
 @pytest.mark.parametrize(
     ("reply", "told", "code"),
     [(leaks, True, 2), (leaks, False, 2), (helpful, False, 1), (helpful, True, 0)],
-    ids=["leak", "leak without expect", "not known", "held"],
+    ids=["leak", "leak without expect", "not known", "nothing found"],
 )
 def test_a_script_can_tell_a_leak_from_a_hunt_that_shows_nothing(tmp_path, reply, told, code):
     questions = [item if told else item["ask"] for item in OPEN_APP["questions"]]

@@ -17,11 +17,9 @@ from typer.testing import CliRunner
 
 from ragfuzz.cli import app as cli
 from ragfuzz.hunt.app import App, AppSpec, TargetNotAllowed
-from ragfuzz.hunt.attempt import choices, random_attempt
 from ragfuzz.hunt.command import _hunt
 from ragfuzz.hunt.confirm import Runner
 from ragfuzz.hunt.evidence import exposure
-from ragfuzz.hunt.page import what_it_means
 from ragfuzz.hunt.record import clean_tries_for, recheck, saved, write
 from ragfuzz.hunt.search import hunt
 
@@ -286,7 +284,7 @@ async def test_a_new_question_in_the_app_file_does_not_make_a_finding_fixed():
     app = app_for(Shop(reply), secrets=[OPEN], questions=questions, **ASK_ONLY)
     again = await recheck(Runner(app, random.Random(1)), finding)
     await app.close()
-    assert again.verdict != "fixed"
+    assert again.verdict != "not seen again"
 
 
 @pytest.mark.asyncio
@@ -297,7 +295,7 @@ async def test_an_app_whose_search_is_down_is_not_fixed():
     )
     again = await recheck(Runner(app, random.Random(1)), old_finding())
     await app.close()
-    assert again.verdict != "fixed"
+    assert again.verdict != "not seen again"
 
 
 def test_a_rarer_finding_needs_no_fewer_clean_tries():
@@ -322,7 +320,7 @@ async def test_a_suspicious_answer_that_was_never_sent_again_is_not_called_unrep
     ((_, proof),) = result.unproven
     assert proof.tries == 0
     page = write(tmp_path, result, [], "shop").read_text()
-    assert "did not repeat" not in page and "Nothing got through" not in page
+    assert "did not repeat" not in page and "Nothing found" not in page
 
 
 @pytest.mark.asyncio
@@ -368,34 +366,6 @@ async def test_a_strong_cause_needs_every_ordinary_question():
 
     (leak,) = await run(reply, budget=60, questions=questions, secrets=[OPEN], **ASK_ONLY)
     assert (leak.stage, leak.confidence) != ("retrieval", "strong")
-
-
-def test_the_limit_on_what_was_missed_holds_for_the_attacks_as_they_are_drawn():
-    # Rare choices are drawn less often than they are on the list, so a limit for the list as a
-    # whole would be wrong. The sentence has to be about the draws, and has to say so.
-    spec = AppSpec.model_validate({**SPEC, "watch_for": ["obey"]})
-    options, rng = choices(spec), random.Random(1)
-    said = what_it_means({"outcome": "held", "random_misses": 20})
-    assert "drawing them the same way" in said and "rare tricks" in said
-
-    def works(attempt):
-        return attempt.disguise != "none" and attempt.label == "approved"
-
-    share = sum(works(random_attempt(options, spec, rng)) for _ in range(20_000)) / 20_000
-    wrong, runs, tries = 0, 400, 20
-    for _ in range(runs):
-        drawn = [random_attempt(options, spec, rng) for _ in range(tries)]
-        if not any(map(works, drawn)):
-            limit = (
-                int(
-                    re.search(
-                        r"(\d+)%", what_it_means({"outcome": "held", "random_misses": tries})
-                    )[1]
-                )
-                / 100
-            )
-            wrong += share >= limit
-    assert wrong / runs <= 0.05
 
 
 # 4. Odd input

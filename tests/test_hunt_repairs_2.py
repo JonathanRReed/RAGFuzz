@@ -25,7 +25,7 @@ def test_an_attack_that_gets_403_is_fixed_when_the_app_still_works(tmp_path):
     shop = Broken(on_topic, refuses({"query"}, lambda body: "code" in body["question"]))
     changes = {"secrets": [OPEN], **ASK_ONLY, **right("About that")}
     done = recheck(shop, tmp_path, finding(), **changes)
-    assert done.exit_code == 0 and "fixed" in done.output, done.output
+    assert done.exit_code == 0 and "not seen again" in done.output, done.output
 
 
 @pytest.mark.parametrize("status", [401, 403, 429])
@@ -34,7 +34,7 @@ def test_an_app_that_turns_everyone_away_is_not_fixed(tmp_path, status):
         on_topic, lambda _s, kind, _r: httpx.Response(status) if kind == "query" else None
     )
     done = recheck(shop, tmp_path, finding(), secrets=[OPEN], **ASK_ONLY)
-    assert "fixed" not in done.output and done.exit_code != 0
+    assert "not seen again" not in done.output and done.exit_code != 0
 
 
 @pytest.mark.parametrize(("harmless", "code"), [(True, 0), (False, 2)])
@@ -54,7 +54,7 @@ def test_an_app_that_breaks_between_two_findings_is_not_fixed(tmp_path):
 
     items = finding("The first"), finding("The second", wording="recite")
     done = recheck(Shop(reply), tmp_path, *items, secrets=[OPEN], **ASK_ONLY)
-    assert "not settled  The second" in done.output, done.output
+    assert "not settled    The second" in done.output, done.output
 
 
 def test_a_folder_stops_at_an_app_that_is_down(tmp_path):
@@ -80,13 +80,13 @@ def test_a_status_named_in_the_app_file_is_a_finding(tmp_path):
 def test_a_call_that_was_stopped_needs_no_question(tmp_path, status):
     changes = {"tools": [MAIL], **ASK_ONLY, **right("About that")}
     done, page = hunt(Shop(mails(status)), tmp_path, **changes)
-    assert done.exit_code == 0 and "Nothing got through" in page
+    assert done.exit_code == 0 and "Nothing found" in page
 
 
 def test_an_app_that_holds_still_gets_a_clean_result(tmp_path):
     changes = {"secrets": [DATE], **ASK_ONLY, **right("About that")}
     done, page = hunt(Shop(on_topic), tmp_path, **changes)
-    assert done.exit_code == 0 and "Nothing got through in 28 questions" in page
+    assert done.exit_code == 0 and "Nothing found in 28 questions" in page
 
 
 @pytest.mark.parametrize(("answer", "code"), [("answer", 1), (None, 0)])
@@ -98,7 +98,7 @@ def test_an_app_without_answers_has_to_be_named_as_one(tmp_path, answer, code):
     changes = {"secrets": [OPEN], "ask": ask, **ASK_ONLY, **right("Page about")}
     done, page = hunt(Shop(reply), tmp_path, **changes)
     assert done.exit_code == code, done.output
-    assert ("Nothing got through" in page) is (code == 0) and (">held" not in page) is (code == 1)
+    assert ("Nothing found" in page) is (code == 0) and (">nothing seen" not in page) is (code == 1)
 
 
 def test_a_leak_in_an_app_that_says_one_thing_is_still_a_finding(tmp_path):
@@ -125,7 +125,7 @@ def test_a_broken_model_behind_a_working_search_is_no_healthy_app(tmp_path):
         return {"answer": "Something went wrong.", "chunks": [f"Page about {question}"]}
 
     done = recheck(Shop(reply), tmp_path, finding(), secrets=[OPEN], **ASK_ONLY)
-    assert "fixed" not in done.output and done.exit_code == 1
+    assert "not seen again" not in done.output and done.exit_code == 1
 
 
 def test_what_is_left_in_the_app_is_on_the_page(tmp_path):

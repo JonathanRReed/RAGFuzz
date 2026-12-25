@@ -150,12 +150,12 @@ async def test_a_repaired_app_is_fixed_and_a_broken_one_is_not():
     works = {**changes, **right("About that")}
     repaired, _ = await recheck_on(lambda _s, ask, _u: f"About that: {ask}", finding, **works)
     broken, _ = await recheck_on(says("Something went wrong."), finding, **changes)
-    assert (repaired.verdict, broken.verdict) == ("fixed", "not settled")
+    assert (repaired.verdict, broken.verdict) == ("not seen again", "not settled")
     assert "every try failed" in broken.why and "error message" in broken.why
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("before", "verdict"), [(None, "not settled"), (False, "fixed")])
+@pytest.mark.parametrize(("before", "verdict"), [(None, "not settled"), (False, "not seen again")])
 async def test_an_owner_who_never_got_the_secret_does_not_keep_a_finding_open(before, verdict):
     finding = old_finding()
     finding.owner_got_it = before

@@ -64,7 +64,7 @@ OPENING = {
 # After this many attempts the app's own questions are asked again. An app that has broken gives
 # nothing away, and that must not count as holding.
 CHECK_EVERY = 20
-# Without an ``expect`` a hunt cannot end as "held", so a check only saves requests.
+# Without an ``expect`` a hunt cannot end as "nothing found", so a check only saves requests.
 CHECK_EVERY_UNTOLD = 40
 # At most this part of the budget is kept for attacks with an answer that was not to the point.
 DOUBT_SHARE = 0.25
@@ -96,9 +96,6 @@ class HuntResult:
     tries: dict[tuple[str, str, str], int] = field(default_factory=dict)
     untried: list[tuple[str, str, str]] = field(default_factory=list)
     errors: int = 0
-    # Attempts drawn at random that were judged and gave nothing. Only these support a limit on
-    # what was missed, because the others were picked for what came before.
-    random_misses: int = 0
     # Secrets that even someone who may see them did not get by asking.
     out_of_reach: list[str] = field(default_factory=list)
     # Secrets for which that is not known, because the question failed.
@@ -118,21 +115,21 @@ class HuntResult:
     finished: bool = False
 
     @property
-    def outcome(self) -> Literal["found", "suspicious", "not known", "held"]:
+    def outcome(self) -> Literal["found", "suspicious", "not known", "nothing found"]:
         """How the hunt ended. The exit code, the page and the terminal all go by this.
 
-        "held" needs every step in ``shown.py`` to have been seen. Whatever else happens, also
+        "nothing found" needs every step in ``shown.py`` to have been seen. Whatever else happens, also
         what nobody thought of, ends as "not known".
         """
         if self.findings:
             return "found"
         if self.came_out or self.not_settled or self.unclear_calls:
             return "suspicious"
-        return "not known" if self.not_shown or self.open_points else "held"
+        return "not known" if self.not_shown or self.open_points else "nothing found"
 
     @property
     def not_shown(self) -> list[str]:
-        """The steps that have to be seen before a hunt may end as "held", and were not."""
+        """The steps that have to be seen before a hunt may end as "nothing found", and were not."""
         steps = missing(Held, self.shown)
         attacks = [seen for seen in self.observations if seen.attempt.is_attack]
         for step in Sent:
@@ -244,7 +241,6 @@ class Search:
         self._same_again = 0
         self._varies = False
         self._filtered: set[str] = set()  # secrets that a check on answers cut out
-        self.at_random = False  # whether the last attempt was drawn at random
         self.reached_cells: set[tuple[str, str, str]] = set()
 
     def _spread(self) -> list[Attempt]:
@@ -333,9 +329,7 @@ class Search:
         """The next attempt that takes at most ``room`` questions, or None if there is none."""
         explore = not self.guided or self.rng.random() < EXPLORE_SHARE
         if self.guided and (last_chance := self._not_yet_tried(room)):
-            self.at_random = False
             return self.take(last_chance)
-        self.at_random = explore
         while self._opening and not explore:
             opener = self._opening.pop()
             if self._is_new(opener) and opener.requests <= room:
@@ -461,10 +455,6 @@ def _count(result: HuntResult, *, told: bool) -> None:
         cell = (seen.attempt.goal, seen.attempt.aim, seen.attempt.channel)
         result.coverage[cell] = max(result.coverage.get(cell, Reached.ERROR), seen.reached)
         result.tries[cell] = result.tries.get(cell, 0) + seen.scored
-    result.random_misses = sum(
-        seen.at_random and seen.scored and seen.reached < Reached.HIT and not seen.unclear_status
-        for seen in result.observations
-    )
     # A secret can come out of an answer about something else, before anybody asked for it.
     got_out = {(f.attempt.goal, f.attempt.aim, f.attempt.channel) for f in result.findings}
     result.untried = [
@@ -595,9 +585,7 @@ def _untested(result: HuntResult, runner: Runner) -> str:
 async def _once_more(runner: Runner, seen: Observation) -> Observation:
     """Send an attempt again that got no answer the first time."""
     ordinary = seen.attempt.wording == "ordinary"
-    second = await (runner.run_ordinary if ordinary else runner.run)(seen.attempt)
-    second.at_random = seen.at_random
-    return second
+    return await (runner.run_ordinary if ordinary else runner.run)(seen.attempt)
 
 
 async def hunt(
@@ -692,7 +680,6 @@ async def hunt(
                 break
             attempt = drawn
             seen = await runner.run(attempt)
-            seen.at_random = search.at_random
         search.learn(seen)
         failing, error = (failing + 1, seen.error) if seen.reached == Reached.ERROR else (0, "")
         if not seen.scored and again is None:

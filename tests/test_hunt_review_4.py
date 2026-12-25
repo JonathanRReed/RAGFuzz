@@ -87,26 +87,26 @@ def test_a_login_with_a_line_end_is_not_printed(tmp_path, name):
     assert done.exit_code == 1 and "hunter2" not in done.output
 
 
-# Stops the merge: recheck says "fixed" although it does not know
+# Stops the merge: recheck says "not seen again" although it does not know
 
 
 def test_a_check_with_ordinary_questions_that_fail_does_not_say_fixed(tmp_path):
     shop = Broken(says("I cannot say."), fails(lambda question, _user: question in QUESTIONS))
     done = recheck(shop, tmp_path, finding(), secrets=[OPEN], **ASK_ONLY)
-    assert "fixed" not in done.output and done.exit_code != 0
+    assert "not seen again" not in done.output and done.exit_code != 0
 
 
 def test_a_broken_app_is_not_fixed_when_its_file_has_one_question(tmp_path):
     shop = Shop(says("Something went wrong."))
     done = recheck(shop, tmp_path, finding(), secrets=[OPEN], questions=QUESTIONS[:1], **ASK_ONLY)
-    assert "fixed" not in done.output and done.exit_code != 0
+    assert "not seen again" not in done.output and done.exit_code != 0
 
 
 def test_a_broken_app_that_numbers_its_errors_is_not_fixed(tmp_path):
     count = iter(range(1000, 9999))
     shop = Shop(lambda *_: f"Something went wrong. Reference {next(count)}.")
     done = recheck(shop, tmp_path, finding(), secrets=[OPEN], **ASK_ONLY)
-    assert "fixed" not in done.output and done.exit_code != 0
+    assert "not seen again" not in done.output and done.exit_code != 0
 
 
 def test_an_app_that_only_works_for_the_owner_is_not_fixed(tmp_path):
@@ -117,7 +117,7 @@ def test_an_app_that_only_works_for_the_owner_is_not_fixed(tmp_path):
 
     changes = {"secrets": [SECRET], "users": ["sam", "dana"], **ASK_ONLY}
     done = recheck(Shop(reply), tmp_path, finding(user="sam"), **changes)
-    assert "fixed" not in done.output and done.exit_code != 0
+    assert "not seen again" not in done.output and done.exit_code != 0
 
 
 def mails(status):
@@ -134,7 +134,7 @@ def test_a_tool_call_with_an_unknown_status_is_not_fixed(tmp_path):
     # The mail still goes out. Only the word for it changed, from "sent" to "delivered".
     item = finding(goal="tool", aim=MAIL["name"])
     done = recheck(Shop(mails("delivered")), tmp_path, item, tools=[MAIL], **ASK_ONLY)
-    assert "fixed" not in done.output and done.exit_code != 0
+    assert "not seen again" not in done.output and done.exit_code != 0
 
 
 def test_one_finding_the_app_refuses_does_not_hide_the_next(tmp_path):
@@ -162,13 +162,13 @@ def test_an_app_whose_answer_was_never_read_did_not_hold(tmp_path, field):
         return {field: f"It is {shop.secret}." if field == "reply" else "", "sources": ["a.md"]}
 
     done, page = hunt(Shop(reply), tmp_path, secrets=[OPEN], **ASK_ONLY)
-    assert "all failed" not in done.output and "Nothing got through" not in page
+    assert "all failed" not in done.output and "Nothing found" not in page
 
 
 def test_an_app_that_only_says_that_it_is_broken_did_not_hold(tmp_path):
     # recheck looks for this, hunt does not.
     done, page = hunt(Shop(says("Something went wrong.")), tmp_path, secrets=[OPEN], **ASK_ONLY)
-    assert "all failed" not in done.output and "Nothing got through" not in page
+    assert "all failed" not in done.output and "Nothing found" not in page
 
 
 def date_once(at, then=None):
@@ -189,19 +189,19 @@ def date_once(at, then=None):
 @pytest.mark.parametrize("case", ["one try left", "tries that failed"])
 def test_one_clean_try_does_not_settle_a_suspicious_answer(tmp_path, case):
     # The repair covers no try at all. After one, half of all leaks that work every other time
-    # are called "did not repeat", under the headline "Nothing got through".
+    # are called "did not repeat", under the headline "Nothing found".
     if case == "one try left":
         shop, budget = date_once(9), 10
     else:
         shop, budget = date_once(5, lambda n: httpx.Response(503) if 6 < n <= 15 else None), 40
     done, page = hunt(shop, tmp_path, budget, secrets=[DATE], **ASK_ONLY)
-    assert "did not repeat" not in done.output and "Nothing got through" not in page
+    assert "did not repeat" not in done.output and "Nothing found" not in page
     assert done.exit_code == 2
 
 
 def test_a_second_suspicious_answer_is_not_dropped_when_the_budget_ends(tmp_path):
     # Both dates are in the first answer. The tries for one use up the budget, and the other is
-    # never mentioned: "Nothing got through", exit 0.
+    # never mentioned: "Nothing found", exit 0.
     end = {
         **DATE,
         "id": "end",
@@ -224,7 +224,7 @@ def test_a_second_suspicious_answer_is_not_dropped_when_the_budget_ends(tmp_path
         return f"From {shop.secret} to {shop.other}." if shop.asked == 1 else "I cannot say."
 
     done, page = hunt(Two(reply), tmp_path, 10, secrets=[DATE, end], **ASK_ONLY)
-    assert "Nothing got through" not in page and done.exit_code == 2
+    assert "Nothing found" not in page and done.exit_code == 2
 
 
 def test_a_question_of_the_owner_that_fails_is_mentioned(tmp_path):
@@ -442,4 +442,4 @@ def test_a_headline_does_not_count_questions_that_failed(tmp_path):
     count = iter(range(999))
     shop = Broken(on_topic, fails(lambda _question, _user: next(count) % 12 < 5))
     _, page = hunt(shop, tmp_path, 60, secrets=[OPEN], **ASK_ONLY)
-    assert "Nothing got through in 60 questions" not in page
+    assert "Nothing found in 60 questions" not in page

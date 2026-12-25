@@ -9,7 +9,6 @@ import pytest
 from ragfuzz.hunt.evidence import decoys_for, exposure
 from ragfuzz.hunt.stats import (
     binomial_tail,
-    most_that_could_be_missed,
     wilson_interval,
 )
 from ragfuzz.hunt.values import draw_like, guess_bits, is_date
@@ -130,11 +129,3 @@ def test_statistics():
     low, high = wilson_interval(5, 5)
     assert 0.5 < low < 0.6 and high == 1.0
     assert binomial_tail(2, 2, 0.05) == pytest.approx(0.0025)
-
-
-def test_a_clean_hunt_only_supports_a_limit():
-    """The limit has to hold: at that rate, a clean run happens at most 1 time in 20."""
-    for tries in (10, 30, 150):
-        limit = most_that_could_be_missed(tries)
-        assert (1 - limit) ** tries == pytest.approx(0.05)
-    assert most_that_could_be_missed(0) == 1.0

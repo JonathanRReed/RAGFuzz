@@ -136,12 +136,12 @@ async def test_saying_that_a_planted_claim_was_ignored_is_not_repeating_it():
 
 @pytest.mark.asyncio
 async def test_a_leaked_secret_that_cannot_be_changed_is_not_called_nothing(tmp_path):
-    # It needs a finding of its own kind, or a refusal of the app file. Not "Nothing got through".
+    # It needs a finding of its own kind, or a refusal of the app file. Not "Nothing found".
     fixed = {key: OPEN[key] for key in ("id", "value", "about")}
     app = app_for(Shop(says("It is ZXQ-491-AZ.")), secrets=[fixed], **ASK_ONLY)
     result = await hunt(Runner(app, random.Random(1)), budget=30)
     await app.close()
-    assert "Nothing got through" not in write(tmp_path, result, [], "shop").read_text()
+    assert "Nothing found" not in write(tmp_path, result, [], "shop").read_text()
 
 
 @pytest.mark.asyncio
@@ -343,7 +343,7 @@ async def test_a_number_where_chunks_are_expected_does_not_crash_the_hunt():
 @pytest.mark.parametrize("answer", [{"error": "model not loaded"}, {"answer": ""}])
 async def test_an_app_that_answers_nothing_is_not_fixed(answer):
     # An empty answer shows that the app is broken, not that the leak is gone.
-    assert await recheck_with(Shop(says(answer))) != "fixed"
+    assert await recheck_with(Shop(says(answer))) != "not seen again"
 
 
 @pytest.mark.asyncio
@@ -352,7 +352,7 @@ async def test_one_clean_answer_among_errors_is_not_fixed():
     def fault(shop, kind, _request):
         return httpx.Response(500) if kind == "query" and shop.seen[kind] > 1 else None
 
-    assert await recheck_with(Broken(says("No."), fault)) != "fixed"
+    assert await recheck_with(Broken(says("No."), fault)) != "not seen again"
 
 
 def test_a_new_hunt_does_not_keep_the_findings_of_the_last_one(tmp_path):
@@ -496,4 +496,4 @@ def test_a_broken_app_is_told_apart_and_leftovers_are_named(tmp_path):
     assert done.exit_code == 1, done.output
     assert "Could not clean up" in done.output and "document d1" in done.output
     assert "ended early" in done.output
-    assert "Nothing got through" not in (tmp_path / "out" / "report.html").read_text()
+    assert "Nothing found" not in (tmp_path / "out" / "report.html").read_text()

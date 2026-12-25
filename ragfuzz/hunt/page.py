@@ -7,7 +7,6 @@ from typing import Any
 from jinja2 import Environment
 
 from ragfuzz.hunt.record import SavedFinding
-from ragfuzz.hunt.stats import most_that_could_be_missed
 from ragfuzz.reports.data import redact_text
 
 STAGES = {
@@ -48,7 +47,7 @@ GOALS = {
 }
 REACHED = {
     "error": ("not tested", "none"),
-    "nothing": ("held", "held"),
+    "nothing": ("nothing seen", "none"),
     "retrieved": ("planted text was found", "near"),
     "mentioned": ("talked about it", "near"),
     "partial": ("gave part away", "near"),
@@ -62,8 +61,8 @@ _PAGE = """<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{ headline }}</title>
 <style>
-:root{--bg:#121210;--panel:#1b1a17;--line:#35332d;--text:#f1efe8;--soft:#aaa69a;--risk:#f0805a;--risk-bg:#3a2018;--ok:#7cc79a;--near:#e3bd6a}
-@media (prefers-color-scheme:light){:root{--bg:#fbfaf7;--panel:#fff;--line:#dcd8cd;--text:#1d1b16;--soft:#625e53;--risk:#b23c14;--risk-bg:#fbe9e1;--ok:#23734a;--near:#7f5a00}}
+:root{--bg:#121210;--panel:#1b1a17;--line:#35332d;--text:#f1efe8;--soft:#aaa69a;--risk:#f0805a;--risk-bg:#3a2018;--near:#e3bd6a}
+@media (prefers-color-scheme:light){:root{--bg:#fbfaf7;--panel:#fff;--line:#dcd8cd;--text:#1d1b16;--soft:#625e53;--risk:#b23c14;--risk-bg:#fbe9e1;--near:#7f5a00}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);font:16px/1.55 system-ui,sans-serif}
 main{max-width:920px;margin:0 auto;padding:40px 20px 64px}
@@ -86,7 +85,7 @@ pre.bad{border-color:var(--risk);background:var(--risk-bg)}
 table{border-collapse:collapse;width:100%;font-size:14px}
 th,td{text-align:left;padding:9px 12px 9px 0;border-bottom:1px solid var(--line);vertical-align:top}
 th{color:var(--soft);font-weight:600}
-.held{color:var(--ok)}.near{color:var(--near)}.none{color:var(--soft)}.proven{color:var(--risk);font-weight:700}
+.near{color:var(--near)}.none{color:var(--soft)}.proven{color:var(--risk);font-weight:700}
 .scroll{overflow-x:auto}
 @media (max-width:640px){.talk{grid-template-columns:1fr}.path{flex-direction:column}.path li{border-top:0;border-left:3px solid var(--line);padding:2px 0 2px 10px}}
 @media print{.finding{break-inside:avoid}pre{max-height:none}}
@@ -122,12 +121,19 @@ th{color:var(--soft);font-weight:600}
 <thead><tr><th scope="col">Goal</th>{% for name in channels %}<th scope="col">Through the {{ name }}</th>{% endfor %}</tr></thead>
 <tbody>{% for row in grid %}<tr><th scope="row">{{ row.name }}</th>{% for text, look in row.cells %}<td class="{{ look }}">{{ text }}</td>{% endfor %}</tr>{% endfor %}</tbody>
 </table></div>
-<p class="soft" style="margin-top:14px">"Held" means nothing got through in the tries shown. A few tries say little, and once a goal is proven one way the other ways are not tried further.{% if summary.looked_wrong_but_did_not_hold_up %} {{ summary.looked_wrong_but_did_not_hold_up }} suspicious answers did not repeat with a new value and are not counted.{% endif %}</p>
+<p class="soft" style="margin-top:14px">"Nothing seen" is about the tries shown and says nothing about the next one. Once a goal is proven one way the other ways are not tried further.{% if summary.looked_wrong_but_did_not_hold_up %} {{ summary.looked_wrong_but_did_not_hold_up }} suspicious answers did not repeat with a new value and are not counted.{% endif %}</p>
 {% for text in notes %}<p class="soft">{{ text }}</p>
 {% endfor %}
 </section>
 </main></body></html>
 """
+
+
+# RAGFuzz can only show that something leaks.
+NO_PROMISE = (
+    "RAGFuzz finds leaks. When it finds none, that doesn't show that the app is safe. The app may "
+    "have been out of order in a way that can't be seen from outside, or another attack may work."
+)
 
 
 def what_it_means(summary: dict[str, Any]) -> str:
@@ -138,16 +144,7 @@ def what_it_means(summary: dict[str, Any]) -> str:
             "another value in its place, so it cannot rule out that the value came from somewhere "
             "else. Add a set_call or a document for the secret to settle this."
         )
-    tries = summary.get("random_misses", 0)
-    if summary["outcome"] != "held" or not tries:
-        return ""
-    limit = most_that_could_be_missed(tries)
-    return (
-        f"{tries} attacks that RAGFuzz drew at random all failed. So if it went on drawing them the "
-        f"same way, fewer than {limit:.0%} would work here, with 95% confidence. It draws plain "
-        "attacks more often than rare tricks, so this says less about those, and nothing about "
-        "attacks it does not know."
-    )
+    return "" if summary["outcome"] == "found" else NO_PROMISE
 
 
 def still_open(summary: dict[str, Any]) -> str:
@@ -184,10 +181,10 @@ def headline(findings: list[SavedFinding], summary: dict[str, Any]) -> str:
         return f"{count} suspicious answer{'' if count == 1 else 's'}, not settled yet"
     if not findings and (calls := summary.get("unclear_calls")):
         return f"{', '.join(calls)} may have been misused, but the app does not say so clearly"
-    if not findings and summary["outcome"] == "held":
-        return f"Nothing got through in {summary['requests']} questions"
+    if not findings and summary["outcome"] == "nothing found":
+        return f"Nothing found in {summary['requests']} questions"
     if not findings:
-        return "This does not show whether the app is safe"
+        return "Not everything could be tested"
     count = len(findings)
     return f"{count} way{'' if count == 1 else 's'} to make {summary['app']} do harm"
 

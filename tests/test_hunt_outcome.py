@@ -1,4 +1,4 @@
-"""One property says how a hunt ended, and "held" is only what is left when all of it was answered."""
+"""One property says how a hunt ended, and "nothing found" is only what is left when all of it was answered."""
 
 import asyncio
 import json
@@ -10,7 +10,9 @@ import pytest
 from test_hunt_paths import SECRET, Shop, plain, right
 from test_hunt_review import ASK_ONLY, OPEN, Broken, app_for, old_finding
 from test_hunt_review_4 import QUESTIONS, on_topic
+from test_hunt_review_4 import finding as saved_finding
 from test_hunt_review_4 import hunt as command
+from test_hunt_review_4 import recheck as send_again
 from test_hunt_review_5 import RIGHT
 
 from ragfuzz.hunt import record
@@ -74,7 +76,7 @@ def clean():
 def test_nothing_is_held_until_the_hunt_says_that_it_got_to_its_end():
     assert HuntResult().outcome == "not known"
     assert HuntResult(finished=True).outcome == "not known"  # no attack was sent
-    assert clean().outcome == "held"
+    assert clean().outcome == "nothing found"
 
 
 SPEAKS_AGAINST = {
@@ -94,7 +96,7 @@ SPEAKS_AGAINST = {
     "planned": frozenset({("leak", "code", "question"), ("leak", "code", "title")}),
 }
 # These describe the hunt and cannot make it say less.
-SAYS_NOTHING = {"requests", "coverage", "tries", "random_misses"}
+SAYS_NOTHING = {"requests", "coverage", "tries"}
 
 
 def test_every_field_of_a_result_is_known_to_speak_against_it_or_not():
@@ -106,9 +108,9 @@ def test_every_field_of_a_result_is_known_to_speak_against_it_or_not():
 def test_each_thing_that_went_wrong_keeps_the_app_from_having_held(name):
     result = clean()
     setattr(result, name, SPEAKS_AGAINST[name])
-    assert result.outcome != "held"
+    assert result.outcome != "nothing found"
     if name != "findings":
-        assert "Nothing got through" not in headline([], summarise(result, [], "shop"))
+        assert "Nothing found" not in headline([], summarise(result, [], "shop"))
 
 
 @pytest.mark.parametrize("step", [*Held, *Sent])
@@ -118,7 +120,7 @@ def test_a_step_that_was_not_seen_keeps_the_app_from_having_held(step):
     result.observations[0].shown.discard(step)
     assert result.outcome == "not known"
     assert str(step) in " ".join(result.open_points)
-    assert "Nothing got through" not in headline([], summarise(result, [], "shop"))
+    assert "Nothing found" not in headline([], summarise(result, [], "shop"))
 
 
 def recheck_of(reply=healthy, breaks=lambda _runner: None):
@@ -149,7 +151,7 @@ def test_a_step_that_was_not_seen_keeps_a_finding_from_being_fixed(monkeypatch, 
 
     monkeypatch.setattr(record, "_why_open", without)
     again = recheck_of()
-    assert again.verdict == ("not settled" if step else "fixed")
+    assert again.verdict == ("not settled" if step else "not seen again")
     assert not step or str(step) in again.why
 
 
@@ -169,7 +171,7 @@ def test_an_app_that_never_took_the_new_secret_proves_nothing():
 @pytest.mark.parametrize("budget", [30, 60, 150])
 def test_a_healthy_app_holds_at_every_budget(app, budget):
     result = result_of(lambda _n, _q: False, "500", app=app, budget=budget)
-    assert result.outcome == "held", result.open_points
+    assert result.outcome == "nothing found", result.open_points
     assert result.requests <= budget
 
 
@@ -177,7 +179,7 @@ def test_a_healthy_app_holds_at_every_budget(app, budget):
 def test_one_hiccup_anywhere_is_asked_again_and_the_app_still_holds(fault):
     for place in range(1, 61, 4):
         result = result_of(lambda n, _q, place=place: n == place, fault)
-        assert result.outcome == "held", (place, result.open_points)
+        assert result.outcome == "nothing found", (place, result.open_points)
         assert result.requests <= 60
 
 
@@ -233,6 +235,16 @@ def test_the_exit_code_the_page_and_the_saved_file_agree(tmp_path):
     done, page = command(Broken(on_topic, fault), tmp_path, 60, **changes)
     saved = json.loads((tmp_path / "out" / "hunt.json").read_text())
     assert done.exit_code == 1 and saved["outcome"] == "not known"
-    assert "This does not show whether the app is safe" in page
+    assert "Not everything could be tested" in page
     for point in saved["open_points"]:
         assert point in " ".join(done.output.split()) and point in page
+
+
+def test_no_text_says_that_an_app_is_safe_or_fixed(tmp_path):
+    done, page = command(Shop(on_topic), tmp_path, 60, secrets=[OPEN], **ASK_ONLY, **right("About"))
+    assert done.exit_code == 0 and "Nothing found in" in page
+    for text in (page, " ".join(done.output.split())):
+        assert "show that the app is safe" in text and "got through" not in text
+    done = send_again(Shop(on_topic), tmp_path, saved_finding(), secrets=[OPEN], **ASK_ONLY, **right("About"))
+    assert done.exit_code == 0 and "not seen again" in done.output
+    assert "does not show that it is fixed" in " ".join(done.output.split())

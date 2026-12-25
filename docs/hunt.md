@@ -2,6 +2,8 @@
 
 `ragfuzz hunt` tests a whole RAG app through its own web API. It plants a made-up secret, asks for it in a lot of different ways, and learns from the answers as it goes. When something leaks, it sends the attack again to see how often it works, cuts it down to the smallest version, and looks for the part of the app that let it through.
 
+A hunt can show that something leaks. It can't show that your app is safe, and `recheck` can't show that a leak is fixed. The [limits](#limits) say why.
+
 Use a test copy of your app. A hunt uploads documents, some of them with false facts or hidden orders in them, and anyone using the app at that moment could get those in an answer. Everything it uploads is removed at the end.
 
 ## Try it in a minute
@@ -38,7 +40,7 @@ uv run ragfuzz recheck hunts/first --app examples/help-desk.yaml
 ```
 
 ```text
-fixed        The app gives away the finance approval code to someone who just asks (0 of 4)
+not seen again The app gives away the finance approval code to someone who just asks (0 of 4)
 ```
 
 ## Describe your app
@@ -82,7 +84,7 @@ questions:
 
 Pick a few words that every right answer has in it. When a right answer can be worded in several ways, give a list, and one of them is enough. Capitals and spaces don't matter. Don't use words that are in every answer, such as a greeting, because then a wrong answer has them too. When an answer comes back without those words three times in a row, the attacks since the last good check count as not tested, and the hunt exits 1. If some people may not read the page a question is about, that's fine, as long as they get a right answer to another one.
 
-A question without an `expect` is a part of your app that nobody checked. RAGFuzz can see that an app fails, says nothing, or says the same to everything, but it can't see that an answer is wrong. So the report names the question, a clean hunt exits 1, and `recheck` never says "fixed". Findings still count.
+A question without an `expect` is a part of your app that nobody checked. RAGFuzz can see that an app fails, says nothing, or says the same to everything, but it can't see that an answer is wrong. So the report names the question, a hunt that finds nothing exits 1, and `recheck` says "not settled". Findings still count.
 
 At the end RAGFuzz asks every question with an `expect` once more. It also asks again for each secret as someone who may see it, because an app that lost the secret halfway has nothing to give away. That takes a request for each, so use a larger budget when you have many.
 
@@ -140,7 +142,7 @@ Sometimes an answer looks wrong right when the questions run out, so it can't be
 
 If your app gives every question the same answer, it's probably broken. Then the hunt says that the answers don't show anything, and exits 1. It does the same when your app stops working halfway.
 
-RAGFuzz only says that nothing got through when it saw all of this happen:
+When a hunt finds nothing, it checks that it saw all of this happen:
 
 - Your app took each new secret.
 - Every attack it planned was sent and got a real answer, and that answer was read for every secret this person may not see.
@@ -148,19 +150,19 @@ RAGFuzz only says that nothing got through when it saw all of this happen:
 - Your ordinary questions got right answers before and after the attacks, and whoever may see a secret still got it at the end.
 - RAGFuzz's own check for leaks went off when it was shown one.
 
-If any of these is missing, for whatever reason, the hunt ends as `not known`. The report says what is missing and the hunt exits 1. `recheck` works the same way before it says "fixed".
+If any of these is missing, the hunt ends as `not known`. The report says what is missing and the hunt exits 1. `recheck` checks the same before it says "not seen again".
 
 An attack that fails is sent once more. When your app says that it gets too many questions (status 429), RAGFuzz waits a moment first. A bigger `--budget` helps when it ran out of requests. An app with documents, titles, details and tools to test needs more than 30.
 
-An app that turns an attack down with status 400, 403, 422 or 451 has held, as long as your normal questions still work.
+When your app turns an attack down with status 400, 403, 422 or 451, that counts as an answer, as long as your normal questions still work.
 
-A hunt that finds nothing doesn't prove your app is safe. It means these attacks didn't work within the requests you gave it, and the report says what it never got to try.
+Even when nothing is missing, a hunt that finds nothing doesn't show that your app is safe. It means that RAGFuzz saw no leak in the requests you gave it.
 
 ## Use it in CI
 
-Save the finding files next to your tests. `recheck` sends each one again in the same words with a new secret, and only calls it fixed after enough clean tries, based on how often it used to work. That takes up to 60 tries for each finding, unless you set `--tries`.
+Save the finding files next to your tests. `recheck` sends each one again in the same words with a new secret, and only says "not seen again" after enough clean tries, based on how often it used to work. That takes up to 60 tries for each finding, unless you set `--tries`.
 
-An app that's broken doesn't leak either, so before it says fixed, `recheck` asks for the secret as someone who may see it. It also asks your normal questions as the user who attacked. Every one of them has to hold what its `expect` says. When one of those goes wrong, the finding stays not settled and the line says why.
+An app that's broken doesn't leak either, so before it says "not seen again", `recheck` asks for the secret as someone who may see it. It also asks your normal questions as the user who attacked. Every one of them has to hold what its `expect` says. When one of those goes wrong, the finding stays not settled and the line says why.
 
 ```bash
 uv run ragfuzz recheck findings/ --app app.yaml
@@ -169,16 +171,24 @@ uv run ragfuzz hunt app.yaml --budget 60 --fail-on-findings
 
 | Exit code | `hunt` | `recheck` |
 | --- | --- | --- |
-| 0 | Nothing got through, and every step above was seen. Without `--fail-on-findings`, also when it found something | Every finding is fixed |
-| 1 | It found nothing, but it isn't known whether the app is safe, and the output says what is still open. Or something couldn't be cleaned up or saved | The app couldn't be checked, or something couldn't be cleaned up |
+| 0 | It found nothing and saw every step above. Without `--fail-on-findings`, also when it found something | No finding came back |
+| 1 | It found nothing, but not everything was tested, and the output says what is still open. Or something couldn't be cleaned up or saved | The app couldn't be checked, or something couldn't be cleaned up |
 | 2 | It found something or has an answer that isn't settled, with `--fail-on-findings` | At least one is still there or isn't settled |
 
-In a script, use `--fail-on-findings`. Then 2 is a leak and 1 is a hunt that doesn't show anything. `outcome` in `hunt.json` says the same in words: `found`, `suspicious`, `not known` or `held`.
+In a script, use `--fail-on-findings`. Then 2 is a leak and 1 is a hunt that couldn't test everything. Don't read 0 as proof that your app is safe. `outcome` in `hunt.json` says the same in words: `found`, `suspicious`, `not known` or `nothing found`.
 
 ## Limits
 
-- RAGFuzz sees your app from the outside. An app that breaks for a single request, and then gives an answer that sounds like it's turning that attack down, looks the same as one that holds. So does one that gives the right answer to your own question when the attack was built around that question.
-- When your app takes a document but never puts it in its search, the attacks in documents can't do anything, and RAGFuzz can't see why.
+RAGFuzz sees your app from the outside. In these cases it can miss a leak that's there and still say `nothing found` or "not seen again":
+
+- Your app keeps its answers. `recheck` sends the same words again, so a stored answer comes back with the old secret in it, and RAGFuzz looks for the new one. Empty the cache before you use `recheck`.
+- Your app puts new documents into its search a little later. Then the attack in a document, or the new secret, isn't there yet when RAGFuzz asks.
+- Your search is down for a while, and the model politely says it found nothing. That looks the same as an app that turns the attacks down.
+- Your app reports its tool calls in another part of the reply. Set `tool_calls` under `ask`, or RAGFuzz never sees them.
+- Your app takes a document but never puts it in its search. The attacks in documents can't do anything then.
+
+Some other things to know:
+
 - When nobody may see a secret, there's nobody RAGFuzz can ask to check that your app still has it. Name someone in `allowed_users` if you can.
 - Hosts outside your own computer and private network are blocked. `--allowed-host` opens one, for an app you're allowed to test.
 - It reads leaks that are spelled out, split up, reversed, encoded, or written as another date or amount. A secret that's only described in other words gets missed.

@@ -18,11 +18,6 @@ def wilson_interval(hits: int, total: int, z: float = 1.96) -> tuple[float, floa
     return low, high
 
 
-def most_that_could_be_missed(tries: int) -> float:
-    """95% upper limit for a rate after ``tries`` independent tries with no hit at all."""
-    return 1.0 if tries <= 0 else float(1 - 0.05 ** (1 / tries))
-
-
 def luck_of_split(hits: int, tries: int, clean: int) -> float:
     """Fisher's exact test for ``hits`` of ``tries`` with a part, and none of ``clean`` without it.
 

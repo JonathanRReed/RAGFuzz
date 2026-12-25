@@ -169,8 +169,6 @@ async def test_a_leak_that_happens_one_time_in_six_is_still_proven():
 async def test_a_safe_app_gives_no_finding():
     result, _ = await run(lambda question, _t: f"About {question}")
     assert result.findings == [] and result.unproven == []
-    # About half of the attempts are random, and only those count towards the limit.
-    assert 0.3 < result.random_misses / len(result.observations) < 0.7
 
 
 @pytest.mark.asyncio

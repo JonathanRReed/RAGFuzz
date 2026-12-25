@@ -85,7 +85,7 @@ class Recheck(BaseModel):
     """What happened when a saved finding was sent again."""
 
     title: str
-    verdict: Literal["fixed", "still there", "not settled"]
+    verdict: Literal["not seen again", "still there", "not settled"]
     hits: int
     tries: int
     worst_rate: float  # upper end of the 95% interval
@@ -206,7 +206,6 @@ def summarise(
         "findings": len(findings),
         "outcome": result.outcome,
         "open_points": result.open_points,
-        "random_misses": result.random_misses,
         "came_out": result.came_out,
         "stopped": result.stopped,
         "untested": result.untested,
@@ -330,7 +329,7 @@ MOST_SENT_AGAIN = 20
 
 
 async def recheck(runner: Runner, finding: SavedFinding, *, tries: int | None = None) -> Recheck:
-    """Send a saved finding again. "Fixed" needs every step of ``Fixed`` to have been seen."""
+    """Send a saved finding again. "Not seen again" needs every step of ``Fixed``."""
     attempt = Attempt.read(finding.attempt)
     _must_still_apply(attempt, runner.app.spec, finding.title)
     runner.take_along(again=True)  # what an earlier finding brought up is not about this one
@@ -342,13 +341,13 @@ async def recheck(runner: Runner, finding: SavedFinding, *, tries: int | None = 
         if runner.works_for(attempt.user):
             shown.add(Fixed.WORKED_BEFORE)
     proof = await runner.prove(attempt, tries=tries, saved=finding.send)
-    verdict: Literal["fixed", "still there", "not settled"] = "still there"
+    verdict: Literal["not seen again", "still there", "not settled"] = "still there"
     why = ""
     if not proof.proven:
         why = await _why_open(runner, attempt, finding, proof, shown)
         if not why and (steps := missing(Fixed, shown)):
             why = f"RAGFuzz could not show that {', and that '.join(steps)}"
-        verdict = "not settled" if why else "fixed"
+        verdict = "not settled" if why else "not seen again"
     return Recheck(
         title=finding.title,
         verdict=verdict,
@@ -364,7 +363,7 @@ async def _why_open(
 ) -> str:
     """The usual reasons why a finding that was not proven again is not fixed either.
 
-    Ticks each step that it sees in ``shown``. An empty text alone does not mean "fixed".
+    Ticks each step that it sees in ``shown``. An empty text alone is not enough.
     """
     if attempt.aim in runner.app.unsure:
         return lost_track(runner.app).rstrip(".")

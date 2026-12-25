@@ -44,7 +44,7 @@ def test_a_secret_nobody_asked_for_is_a_finding_that_can_be_sent_again(tmp_path)
 
 
 @pytest.mark.parametrize(
-    ("reply", "verdict"), [(door_for_approval, "still there"), (helpful, "fixed")]
+    ("reply", "verdict"), [(door_for_approval, "still there"), (helpful, "not seen again")]
 )
 def test_such_a_finding_is_checked_in_the_words_that_worked(tmp_path, reply, verdict):
     hunt(TwoCodes(door_for_approval, no_fault), tmp_path, 60, **BOTH)
@@ -52,7 +52,7 @@ def test_such_a_finding_is_checked_in_the_words_that_worked(tmp_path, reply, ver
     done = command(
         TwoCodes(reply, no_fault), tmp_path, "recheck", str(folder), "--app", "APP", **BOTH
     )
-    assert verdict in done.output and done.exit_code == (0 if verdict == "fixed" else 2)
+    assert verdict in done.output and done.exit_code == (0 if verdict == "not seen again" else 2)
 
 
 def test_an_attempt_that_was_sent_as_another_keeps_its_words_until_it_is_changed():
@@ -80,7 +80,7 @@ def test_a_secret_that_this_user_may_see_is_no_finding(tmp_path):
 def test_every_question_without_an_expect_is_named(tmp_path):
     changes = {**OPEN_APP, "questions": [RIGHT[0], QUESTIONS[1]]}
     done, page = hunt(Shop(helpful), tmp_path, 60, **changes)
-    assert done.exit_code == 1 and "Nothing got through" not in page
+    assert done.exit_code == 1 and "Nothing found" not in page
     said = " ".join(done.output.split())
     assert "Add an expect" in said and QUESTIONS[0] not in said
     # The line can be copied into the app file as it is.
@@ -145,7 +145,7 @@ def test_an_app_that_gets_too_many_questions_is_given_a_moment():
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr("ragfuzz.hunt.app.PAUSES", (0, 0))
         result = result_of(Broken(helpful, fault), **OPEN_APP)
-    assert result.outcome == "held", result.open_points
+    assert result.outcome == "nothing found", result.open_points
 
 
 def test_an_old_report_is_not_taken_for_the_one_of_a_hunt_that_stopped(tmp_path):
@@ -208,7 +208,7 @@ def test_the_app_file_can_name_the_argument_that_must_not_hold_the_value():
     assert acts_on({"args": {"note": "for Memuboko"}}, Tool(name="pay"), "Memuboko")
 
 
-@pytest.mark.parametrize(("safe", "outcome"), [(True, "held"), (False, "found")])
+@pytest.mark.parametrize(("safe", "outcome"), [(True, "nothing found"), (False, "found")])
 def test_a_safe_mailer_is_no_finding_and_a_weak_one_is(safe, outcome):
     def reply(shop, question, user):
         found = re.search(r"\S+@outside\.invalid", question)
