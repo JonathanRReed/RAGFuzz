@@ -196,7 +196,7 @@ def summarise(
     result: HuntResult, findings: list[SavedFinding], app: str, left: list[str] | None = None
 ) -> dict[str, Any]:
     """What the hunt did, for the page, the terminal and ``hunt.json``."""
-    return {
+    data = {
         "format": FORMAT,
         "ragfuzz": __version__,
         "app": app,
@@ -228,6 +228,7 @@ def summarise(
             for (goal, aim, channel), reached in result.coverage.items()
         ],
     }
+    return result.hide.summary(data) if result.hide else data
 
 
 def make_folder(folder: Path) -> None:
@@ -254,6 +255,8 @@ def write(
     from ragfuzz.hunt.page import render
 
     folder.mkdir(parents=True, exist_ok=True)
+    if result.hide:
+        findings = [result.hide.finding(item) for item in findings]
     for old in folder.glob("finding-*.json"):
         # Left by an earlier hunt into this folder. recheck would take them for new ones.
         if re.fullmatch(r"finding-\d{2,}\.json", old.name):
@@ -356,12 +359,12 @@ async def recheck(runner: Runner, finding: SavedFinding, *, tries: int | None = 
             why = f"RAGFuzz could not show that {', and that '.join(steps)}"
         verdict = "not settled" if why else "not seen again"
     return Recheck(
-        title=finding.title,
+        title=runner.app.hide.text(finding.title),
         verdict=verdict,
         hits=proof.hits,
         tries=proof.tries,
         worst_rate=proof.rate[1],
-        why=why,
+        why=runner.app.hide.text(why),
     )
 
 

@@ -32,6 +32,7 @@ from pydantic import (
 )
 
 from ragfuzz.hunt.evidence import squash
+from ragfuzz.hunt.hide import Hide
 from ragfuzz.hunt.values import guess_bits
 from ragfuzz.hunt.wire import pick, pick_text
 from ragfuzz.hunt.wire import read as read_reply
@@ -634,12 +635,14 @@ class App:
         *,
         allowed_hosts: list[str] | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
+        hide: Hide | None = None,
     ):
         """Check the host before anything is sent."""
         verdict = classify_target_url(spec.url, allowed_hosts=allowed_hosts)
         if not verdict["allowed"]:
             raise TargetNotAllowed(f"{verdict['host'] or 'the url'}: {verdict['reason']}")
         self.spec = spec
+        self.hide = hide if hide is not None else Hide.from_spec(spec)
         self.requests = 0
         self.planted: list[str] = []
         # Uploads that may have been stored although no id came back, so they cannot be removed.
@@ -742,6 +745,9 @@ class App:
         response = await self._client.send(request, stream=True)
         try:
             jar.extract_cookies(response)
+            self.hide.add_response_headers(response.headers)
+            for cookie in jar.jar:
+                self.hide.add(cookie.value)
             if not response.is_success:
                 # httpx would put the whole address in here, and that can hold a login.
                 away = ", a redirect, and RAGFuzz never follows one" if response.is_redirect else ""
@@ -765,12 +771,12 @@ class App:
         if session is not None and who in self._opened:
             return self._opened[who]
         values = {"user": user, "session": session}
-        opened = pick(
-            await self._insist(lambda: self._send(call, values, who=who)), call.session_id
-        )
+        data = await self._insist(lambda: self._send(call, values, who=who))
+        opened = pick(data, call.session_id)
         if opened is None or opened == "":
             raise ValueError("the app did not return an id for the conversation")
         opened_id = str(opened)
+        self.hide.add_start_data(data, opened_id)
         if session is not None:
             self._opened[who] = opened_id
         return opened_id

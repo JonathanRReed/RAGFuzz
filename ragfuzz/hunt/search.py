@@ -43,6 +43,7 @@ from ragfuzz.hunt.confirm import (
     no_expect,
     says_one_thing,
 )
+from ragfuzz.hunt.hide import Hide
 from ragfuzz.hunt.shown import Held, Sent, missing
 
 EXPLORE_SHARE = 0.5
@@ -113,6 +114,8 @@ class HuntResult:
     planned: frozenset[tuple[str, str, str]] = frozenset()
     # Set on the last line of ``hunt`` and nowhere else.
     finished: bool = False
+    # Credentials and session tokens seen during the hunt, hidden when saved or printed.
+    hide: Hide | None = field(default=None, repr=False)
 
     @property
     def outcome(self) -> Literal["found", "suspicious", "not known", "nothing found"]:
@@ -606,7 +609,9 @@ async def hunt(
         raise ValueError("the app file gives nothing to test. Add a secret, a tool or an upload")
     search = Search(app.spec, runner.rng, guided=guided)
     result = HuntResult(
-        coverage=dict.fromkeys(search.cells(), Reached.ERROR), not_checked=no_expect(app.spec)
+        coverage=dict.fromkeys(search.cells(), Reached.ERROR),
+        not_checked=no_expect(app.spec),
+        hide=app.hide,
     )
     result.planned = frozenset(result.coverage)
     tested = {aim for _, aim, _ in result.coverage}
