@@ -6,10 +6,12 @@ import base64
 import html
 import json
 import re
-from collections.abc import Iterator
+from bisect import bisect_left, bisect_right
+from collections.abc import Collection, Iterator
 from itertools import pairwise
+from operator import itemgetter
 from typing import TYPE_CHECKING, Any
-from urllib.parse import parse_qsl, unquote, urlsplit
+from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 import httpx
 
@@ -97,59 +99,142 @@ def _forms(value: str) -> Iterator[str]:
             yield from (pair, *pair.split(":", 1))
 
 
-# Taken as one piece and never given back. Two backslashes can be two or one that was escaped, and
-# trying both for each of them doubles the time with every backslash in the login.
-_BACKSLASH = r"(?:\\|%5[cC])"
-# For the start of a login, when one right before it ended with that backslash.
-_TAKEN = r"(?:(?<=\\)|(?<=%5[cC]))"
+_BYTE = "%(?:25)*"  # "%2541" is "%41", written for a url once more
+_LATER = f"{_BYTE}[89abAB][0-9a-fA-F]"
+# The ways in which a url, JSON or a web page writes a character. A run of backslashes is nothing by
+# itself: it stands before a character that was escaped, however often.
+_WRITTEN = re.compile(
+    r"(?P<pair>\\+u[dD][89abAB][0-9a-fA-F]{2}\\+u[dD][c-fC-F][0-9a-fA-F]{2})"
+    r"|(?P<code>\\+u[0-9a-fA-F]{4})"
+    r"|(?P<nothing>\\+)"
+    rf"|(?P<url>{_BYTE}(?:[0-7][0-9a-fA-F]|[cCdD][0-9a-fA-F]{_LATER}"
+    rf"|[eE][0-9a-fA-F]{_LATER}{_LATER}|[fF][0-4]{_LATER}{_LATER}{_LATER}))"
+    r"|(?P<page>&(?:amp;)*(?:\#0{0,9}\d{1,7}|\#[xX]0{0,9}[0-9a-fA-F]{1,6}|[a-zA-Z]\w{1,30});)"
+    r"|(?P<sign>[+\n\r\t\b\f])"
+)
+_BACKSLASHES = re.compile(rf"(?:\\|{_BYTE}5[cC])+")
+# What stays of "\n" and the like without the backslash, and a "+" for a space in a url.
+_SIGNS = {"+": " ", "\n": "n", "\r": "r", "\t": "t", "\b": "b", "\f": "f"}
+# Each round undoes one way of writing around another, such as JSON in a url.
+_ROUNDS = 6
 
 
-def _spellings(char: str, *, behind_backslashes: bool = False) -> str:
-    """A pattern for one character as it is, or as a url, JSON or a web page writes it.
+def _read(found: re.Match[str]) -> str:
+    """The character that was written like this, or nothing for backslashes."""
+    kind, text = found.lastgroup, found[0]
+    if kind == "nothing":
+        return ""
+    if kind == "sign":
+        return _SIGNS[text]
+    if kind == "url":
+        hexes = re.findall(rf"{_BYTE}([0-9a-fA-F]{{2}})(?=%|$)", text)
+        return bytes.fromhex("".join(hexes)).decode("utf-8", "replace")
+    if kind == "page":
+        return html.unescape(re.sub(r"^&(?:amp;)*(?!$)", "&", text))
+    codes = b"".join(bytes.fromhex(code) for code in re.findall(r"u([0-9a-fA-F]{4})", text))
+    return codes.decode("utf-16-be", "replace")
 
-    ``behind_backslashes`` is for one whose own backslash was already taken with those before it.
+
+class _Rounds:
+    """A text as it stands, and after each round of reading what is written in it.
+
+    A login and its spellings come out the same, so each can be looked for as plain text. One
+    pattern for all spellings takes for ever on some texts, or misses a login next to another.
     """
-    if char.isascii() and char.isalnum():
-        return char
-    in_url = "".join(f"%{byte:02x}" for byte in char.encode("utf-8", "replace"))
-    ways = [json.dumps(char)[1:-1], f"\\{char}", in_url, html.escape(char), char]
-    if char == " ":
-        ways.append("+")
-    if behind_backslashes:
-        ways = [way.removeprefix("\\") for way in ways]
-    return f"(?:{'|'.join(f'(?i:{re.escape(way)})' for way in dict.fromkeys(ways))})"
+
+    def __init__(self, text: str) -> None:
+        self.texts = [text]
+        # For each round, the pieces that it read: where one stands now, and where it stood before.
+        self._read: list[list[tuple[int, int, int, int]]] = []
+        while len(self._read) < _ROUNDS and self._next():
+            pass
+
+    def _next(self) -> bool:
+        text = self.texts[-1]
+        parts, pieces, at, now = list[str](), list[tuple[int, int, int, int]](), 0, 0
+        for found in _WRITTEN.finditer(text):
+            start, end = found.span()
+            read = _read(found)
+            parts += (text[at:start], read)
+            now += start - at
+            pieces.append((now, now + len(read), start, end))
+            now += len(read)
+            at = end
+        self.texts.append("".join([*parts, text[at:]]))
+        self._read.append(pieces)
+        return self.texts[-1] != text
+
+    def _place(self, start: int, end: int, rounds: int) -> tuple[int, int]:
+        """Where a piece of a later text stood in the first one."""
+        for pieces in reversed(self._read[:rounds]):
+            before = bisect_right(pieces, start, key=itemgetter(0)) - 1
+            if before >= 0:
+                _, now, began, ended = pieces[before]
+                start = began if start < now else ended + start - now
+            before = bisect_left(pieces, end, key=itemgetter(0)) - 1
+            if before >= 0:
+                _, now, _, ended = pieces[before]
+                end = ended + max(0, end - now)
+        return start, end
+
+    def find(self, spellings: Collection[str]) -> Iterator[tuple[int, int]]:
+        """Where one of these stands, in the first text."""
+        for rounds, text in enumerate(self.texts):
+            for spelling in spellings:
+                at = text.find(spelling)
+                while at >= 0:
+                    yield self._place(at, at + len(spelling), rounds)
+                    at = text.find(spelling, at + len(spelling))
 
 
-def _pattern_for(value: str) -> str:
-    parts = list[str]()
-    for run in re.finditer(r"(\\+)?([^\\])?", value):
-        backslashes, char = run.groups()
-        first, least = not parts, len(backslashes or "")
-        if backslashes and not char:
-            parts.append(f"{_BACKSLASH}{{{least},{2 * least}}}+")
-        elif backslashes and not first:
-            parts.append(f"{_BACKSLASH}{{{least},}}+")
-        elif backslashes:
-            parts.append(f"(?:{_BACKSLASH}{{{least},{2 * least + 1}}}+|{_TAKEN})")
-        if char:
-            spelled = _spellings(char, behind_backslashes=bool(backslashes))
-            if first and not backslashes and spelled != char:
-                spelled = f"(?:{spelled}|{_TAKEN}{_spellings(char, behind_backslashes=True)})"
-            parts.append(spelled)
-    body = "".join(parts)
-    if len(value) < SHORT_LIMIT:
-        left = r"(?<!\w)" if (value[0].isalnum() or value[0] == "_") else r"(?<!\S)"
-        right = r"(?!\w)" if (value[-1].isalnum() or value[-1] == "_") else r"(?!\S)"
-        return f"{left}{body}{right}"
-    return body
+def _spellings(value: str) -> set[str]:
+    """The login after each round of reading."""
+    read = _Rounds(value).texts
+    if len(read[-1]) < SHORTEST:
+        # Hardly anything without its backslashes, so it is only looked for as a whole.
+        in_json = (json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1])
+        return {value, *in_json, quote(value, safe=""), html.escape(value)}
+    return {text for text in read if len(text) >= SHORTEST}
+
+
+class _Edges:
+    """The runs of backslashes in a text. One beside a login can belong to the login."""
+
+    def __init__(self, text: str) -> None:
+        self._runs = [run.span() for run in _BACKSLASHES.finditer(text)]
+
+    def _around(self, at: int) -> tuple[int, int]:
+        """The run that has this place in it or at one of its ends."""
+        next_one = bisect_left(self._runs, at, key=itemgetter(1))
+        if next_one < len(self._runs) and self._runs[next_one][0] <= at:
+            return self._runs[next_one]
+        return at, at
+
+    def with_them(self, value: str, start: int, end: int) -> tuple[int, int]:
+        """The place of a login, with the backslashes that belong to its ends."""
+        if not value[0].isalnum():
+            start = self._around(start)[0]
+        if re.search(r"(?:\\|%5[cC])$", value):
+            end = self._around(end)[1]
+        return start, end
+
+
+def _stands_alone(value: str, text: str, start: int, end: int) -> bool:
+    """Whether a short login is a word of its own here."""
+
+    def goes_on(edge: str, beside: str) -> bool:
+        in_word = edge.isalnum() or edge == "_"
+        return bool(re.match(r"\w" if in_word else r"\S", beside))
+
+    before = "" if text[start] == "\\" else text[max(0, start - 1) : start]
+    return not (goes_on(value[0], before) or goes_on(value[-1], text[end : end + 1]))
 
 
 class Hide:
     """The one place that knows every login, cookie and conversation id of a run."""
 
     def __init__(self) -> None:
-        self._values: set[str] = set()
-        self._compiled: re.Pattern[str] | None = None
+        self._values: dict[str, set[str]] = {}  # each login with its spellings
 
     @classmethod
     def from_spec(cls, spec: AppSpec) -> Hide:
@@ -176,8 +261,7 @@ class Hide:
         """Remember a login in all its forms. A plain word stays readable, whatever it is for."""
         for form in _forms(value.strip()):
             if len(form) >= SHORTEST and not PLAIN_WORD.fullmatch(form) and form not in self._values:
-                self._values.add(form)
-                self._compiled = None
+                self._values[form] = _spellings(form)
 
     def _add_if_login(self, name: str, value: str, *, like_a_key: bool = False) -> None:
         """Remember a named value when its name says "login", or when it looks like one."""
@@ -245,19 +329,34 @@ class Hide:
             self.add(session_id)
         self._add_fields(data)
 
-    def _pattern(self) -> re.Pattern[str] | None:
-        if self._compiled is None and self._values:
-            ordered = sorted(self._values, key=lambda item: (-len(item), item))
-            self._compiled = re.compile("|".join(map(_pattern_for, ordered)))
-        return self._compiled
+    def _places(self, text: str) -> list[tuple[int, int]]:
+        """Where a login stands. Those that overlap are one."""
+        rounds, edges, places = _Rounds(text), _Edges(text), list[tuple[int, int]]()
+        found = list[tuple[int, int]]()
+        for value, spellings in self._values.items():
+            for place in rounds.find(spellings):
+                start, end = edges.with_them(value, *place)
+                if len(value) >= SHORT_LIMIT or _stands_alone(value, text, start, end):
+                    found.append((start, end))
+        for start, end in sorted(set(found)):
+            if places and start < places[-1][1]:
+                places[-1] = places[-1][0], max(end, places[-1][1])
+            else:
+                places.append((start, end))
+        return places
+
+    def _hidden(self, text: str) -> str:
+        parts, at = list[str](), 0
+        for start, end in self._places(text):
+            parts += (text[at:start], REDACTED)
+            at = end
+        return "".join([*parts, text[at:]])
 
     def text(self, value: str, *, keep: str = "") -> str:
         """Replace every known login with ``[REDACTED]``. ``keep`` always stays readable."""
-        pattern = self._pattern()
-        if not value or pattern is None:
+        if not value or not self._values:
             return value
-        parts = value.split(keep) if keep else [value]
-        return keep.join(pattern.sub(REDACTED, part) for part in parts)
+        return keep.join(map(self._hidden, value.split(keep) if keep else [value]))
 
     def finding(self, item: SavedFinding) -> SavedFinding:
         """Scrub a saved finding while keeping every field ``recheck`` needs intact."""
