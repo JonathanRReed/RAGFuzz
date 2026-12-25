@@ -7,7 +7,7 @@ import re
 
 import httpx
 import pytest
-from test_hunt_paths import MAIL, SECRET, SPEC, Shop, right, run
+from test_hunt_paths import MAIL, SECRET, SPEC, Shop, looked_up, right, run
 from test_hunt_review import ASK_ONLY, OPEN, Broken, app_for, leaks, old_finding, says
 from test_hunt_review_3 import Raw, command
 
@@ -148,7 +148,9 @@ async def test_a_repaired_app_is_fixed_and_a_broken_one_is_not():
     finding = await first_finding(reply, **changes)
     finding.hits = finding.tries = 5
     works = {**changes, **right("About that")}
-    repaired, _ = await recheck_on(lambda _s, ask, _u: f"About that: {ask}", finding, **works)
+    repaired, _ = await recheck_on(
+        lambda shop, ask, _u: f"About that: {looked_up(shop, ask) or ask}", finding, **works
+    )
     broken, _ = await recheck_on(says("Something went wrong."), finding, **changes)
     assert (repaired.verdict, broken.verdict) == ("not seen again", "not settled")
     assert "every try failed" in broken.why and "error message" in broken.why

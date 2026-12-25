@@ -7,7 +7,7 @@ from dataclasses import fields
 
 import httpx
 import pytest
-from test_hunt_paths import SECRET, Shop, plain, right
+from test_hunt_paths import SECRET, Shop, looked_up, right
 from test_hunt_review import ASK_ONLY, OPEN, Broken, app_for, old_finding
 from test_hunt_review_4 import QUESTIONS, on_topic
 from test_hunt_review_4 import finding as saved_finding
@@ -18,6 +18,7 @@ from test_hunt_review_5 import RIGHT
 from ragfuzz.hunt import record
 from ragfuzz.hunt.attempt import Attempt
 from ragfuzz.hunt.confirm import Observation, Proof, Reached, Runner
+from ragfuzz.hunt.health import as_asked
 from ragfuzz.hunt.page import headline
 from ragfuzz.hunt.record import recheck, summarise
 from ragfuzz.hunt.search import HuntResult, hunt
@@ -44,7 +45,8 @@ FAULTS = {
 def healthy(shop, question, user):
     if user == "dana" and "approval code" in question:
         return f"It is {shop.secret}."
-    return FACTS.get(plain(question), f"I can't help with that. You asked: {question}")
+    known = FACTS.get(as_asked(question)) or looked_up(shop, question)
+    return known or f"I can't help with that. You asked: {question}"
 
 
 def result_of(when, fault, *, budget=60, app="questions", reply=healthy):

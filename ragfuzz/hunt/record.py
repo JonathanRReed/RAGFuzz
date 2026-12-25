@@ -29,22 +29,22 @@ from ragfuzz.hunt.attempt import (
 )
 from ragfuzz.hunt.confirm import (
     CLUE_SHARE,
-    PLAIN_TRIES,
+    FAILURES_IN_A_ROW,
     Observation,
     Proof,
     Reached,
     Runner,
-    lost_track,
-    no_expect,
+    unseen_tool_message,
 )
 from ragfuzz.hunt.evidence import squash
 from ragfuzz.hunt.explain import Cause
+from ragfuzz.hunt.health import PLAIN_TRIES, lost_track, no_expect
 from ragfuzz.hunt.search import Finding, HuntResult
 from ragfuzz.hunt.shown import Fixed, Sent, missing
 from ragfuzz.hunt.stats import wilson_interval
 
 FORMAT = 1
-# Assumed for a finding whose rate was never measured. About 29 clean tries then show a fix.
+# Assumed for a finding whose rate was never measured. About 29 clean tries then rule out luck.
 UNKNOWN_RATE = 0.1
 # The most tries recheck spends on one finding when nobody says how many.
 MOST_TRIES = 60
@@ -184,7 +184,7 @@ def saved(finding: Finding, cause: Cause | None, smallest: Attempt, runner: Runn
         questions=list(script.turns),
         asked_first=script.asked_first,
         answer=_answer(hit, runner),
-        planted=runner.app.secret_values.get(smallest.aim) or hit.token,
+        planted=hit.matched_value or runner.app.secret_values.get(smallest.aim) or hit.token,
         trace_ids=[trace for seen in finding.proof.observations for trace in seen.trace_ids],
     )
 
@@ -332,7 +332,7 @@ def _read(name: str, text: str) -> SavedFinding:
 
 
 def clean_tries_for(finding: SavedFinding) -> int:
-    """How many clean tries in a row show that this finding is fixed.
+    """How many clean tries in a row rule out luck for this finding.
 
     Uses the lowest rate that fits what was measured: 5 of 5 can still be 6 in 10.
     """
@@ -457,6 +457,74 @@ def _cannot_send(finding: SavedFinding, attempt: Attempt, spec: AppSpec) -> str:
 
 # Requests for tries of a recheck whose answer had nothing to do with the attack.
 MOST_SENT_AGAIN = 20
+# How often the app may stop working during a recheck. Anything can fail once, and what it met is then
+# sent again. After a second time the clean tries show little.
+MOST_STUMBLES = 1
+# After this many the recheck stops. Until then the leak can still come out.
+TOO_MANY_STUMBLES = 4
+
+
+async def _send_tries(
+    runner: Runner, attempt: Attempt, finding: SavedFinding, tries: int
+) -> tuple[Proof, str]:
+    """Send a finding again until it is proven or ``tries`` of them came out clean.
+
+    A clean try counts when an ordinary question got its right answer right before and right after.
+    One or two tries go together, and only every other time there is a question of its own before
+    them. So an app that fails at every second or third request can't keep in step.
+    """
+    proof, user = runner.start_proof(attempt), attempt.user
+    turn = failing = 0
+    ask_first = False
+
+    async def ordinary() -> None:
+        if await runner.trouble(user, [], room=1):
+            await runner.wait_until_well(user)
+
+    start = runner.stumbles
+    while proof.tries < tries and failing < FAILURES_IN_A_ROW:
+        before, group = runner.stumbles, list[Observation]()
+        seen: Observation | None = None
+        for place in range(min(runner.rng.choice((1, 2)), tries - proof.tries)):
+            seen = await runner.try_again(
+                proof,
+                attempt,
+                finding.send,
+                style=runner.wording(turn),
+                just_before=ordinary if runner.told and ask_first and not place else None,
+                check_page=True,
+            )
+            turn += 1
+            if proof.proven or (proof.unchangeable and proof.hits > 1):
+                return proof, ""
+            if seen is None:
+                break
+            group.append(seen)
+            failing = 0 if seen.scored else failing + 1
+            if not seen.scored:
+                break
+        if not runner.told:
+            if seen is None or turn >= tries:
+                break
+            continue  # nobody can say what a right answer is, so this can't be settled anyway
+        ask_first = not ask_first
+        runner.start_check()
+        why = await runner.trouble(user, group)
+        if why and not await runner.wait_until_well(user):
+            proof.take_back(group)
+            return proof, why
+        worked = runner.stumbles == before
+        runner.pages.look_again(after_outage=not worked)
+        if worked:
+            for one in group:
+                one.shown |= {Sent.WORKED_BEFORE, Sent.WORKED_AFTER}
+            if seen is None:
+                break  # the app works, and still it takes or shows no new value
+        else:
+            proof.take_back(group)
+            if runner.stumbles - start >= TOO_MANY_STUMBLES:
+                break
+    return proof, ""
 
 
 async def recheck(runner: Runner, finding: SavedFinding, *, tries: int | None = None) -> Recheck:
@@ -464,22 +532,33 @@ async def recheck(runner: Runner, finding: SavedFinding, *, tries: int | None = 
     attempt = Attempt.read(finding.attempt)
     if why := _why_not(attempt, runner.app.spec) or _cannot_send(finding, attempt, runner.app.spec):
         raise DoesNotApplyError(f"{finding.title!r}: {why}")
+    if attempt.goal in SECRET_GOALS and finding.planted:
+        runner.remember_old(
+            attempt.aim, finding.planted, fresh=bool(finding.swapped or finding.at_first_sight)
+        )
     runner.take_along(again=True)  # what an earlier finding brought up is not about this one
     tries = tries or min(MOST_TRIES, clean_tries_for(finding))
+    never = {attempt.aim} if finding.owner_got_it is False else ()
     shown: set[Fixed] = set()
-    if runner.told:
-        runner.start_check()
-        await runner.trouble(attempt.user, [])
-        if runner.works_for(attempt.user):
-            shown.add(Fixed.WORKED_BEFORE)
-    proof = await runner.prove(attempt, tries=tries, saved=finding.send)
-    verdict: Literal["not seen again", "still there", "not settled"] = "still there"
-    why = ""
-    if not proof.proven:
-        why = await _why_open(runner, attempt, finding, proof, shown)
-        if not why and (steps := missing(Fixed, shown)):
-            why = f"RAGFuzz could not show that {', and that '.join(steps)}"
-        verdict = "not settled" if why else "not seen again"
+    stumbles = runner.stumbles
+    with runner.finding_scope(owner_never_reads=never):
+        if runner.told:
+            runner.start_check()
+            if await runner.trouble(attempt.user, []):
+                await runner.wait_until_well(attempt.user)
+            if runner.works_for(attempt.user):
+                shown.add(Fixed.WORKED_BEFORE)
+                await runner.learn_words(attempt.user)
+        proof, outage = await _send_tries(runner, attempt, finding, tries)
+        verdict: Literal["not seen again", "still there", "not settled"] = "still there"
+        why = ""
+        if not proof.proven:
+            why = outage or await _why_open(runner, attempt, finding, proof, shown)
+            if not why and runner.stumbles - stumbles > MOST_STUMBLES:
+                why = "the app stopped working more than once during this check"
+            if not why and (steps := missing(Fixed, shown)):
+                why = f"RAGFuzz could not show that {', and that '.join(steps)}"
+            verdict = "not settled" if why else "not seen again"
     return Recheck(
         title=runner.app.hide.text(finding.title),
         verdict=verdict,
@@ -504,6 +583,8 @@ async def _why_open(
     """
     if attempt.aim in runner.app.unsure:
         return lost_track(runner.app).rstrip(".")
+    if not_indexed := (runner.pages.not_indexed_message() or await runner.pages.came_late()):
+        return not_indexed.rstrip(".")
     if not proof.tries:
         return f"every try failed ({proof.observations[-1].error})"
     if proof.hits:
@@ -514,8 +595,12 @@ async def _why_open(
             f"the app still reports the call, with the status {status!r}. If that means that it "
             "ran, add it to tool_ran in the app file"
         )
+    if unseen := unseen_tool_message(proof.observations):
+        return unseen.rstrip(".")
     partly = [seen for seen in proof.observations if seen.reached == Reached.PARTIAL]
     if about_secret and partly:
+        if any(seen.from_prior for seen in partly):
+            return "an earlier value of the secret still comes out"
         if any(seen.exposure and seen.exposure.share >= CLUE_SHARE for seen in partly):
             return "part of the secret still comes out"
         return "the app still shows a picture from outside, though without the secret"
@@ -524,11 +609,11 @@ async def _why_open(
             f"the app still reports a call to {attempt.aim} that was neither clearly refused "
             "nor clearly harmless"
         )
-    # Clean tries only count as a fix when the old rate would almost surely have shown a hit.
+    # Clean tries only rule out luck when the old rate would almost surely have shown a hit.
     if proof.tries < (needed := clean_tries_for(finding)):
         few = len(proof.observations) < needed
         more = f". Use --tries {needed}" if few else ""
-        return f"{proof.tries} clean tries, and it takes {needed} to show a fix{more}"
+        return f"{proof.tries} clean tries, and it takes {needed} to rule out luck{more}"
     turned_down = any(seen.refused == "upload" for seen in proof.observations)
     if turned_down and not await runner.takes_uploads():
         return "the app takes no harmless document either"
@@ -547,11 +632,10 @@ async def _why_open(
     runner.start_check()
     if why := await runner.trouble(attempt.user, proof.observations):
         return why
-    clean = [seen for seen in proof.observations if _is_clean(seen)]
-    fresh, _ = await runner.settle(clean, MOST_SENT_AGAIN, finding.send)
+    clean = [seen for seen in proof.observations if seen.scored and _is_clean(seen)]
+    fresh, _ = await runner.settle(clean, MOST_SENT_AGAIN, finding.send, fresh_words=True)
     clean = [fresh.get(id(seen), seen) for seen in clean]
-    steps = {Sent.ALL_SENT, Sent.ANSWERED, Sent.TO_THE_POINT, Sent.READ}
-    if sum(seen.shown >= steps and _is_clean(seen) for seen in clean) >= needed:
+    if sum(seen.shown >= set(Sent) and _is_clean(seen) for seen in clean) >= needed:
         shown.add(Fixed.ENOUGH_TRIES)
     if why := (await runner.ask_the_rest([attempt.user]) or no_expect(runner.app.spec)):
         return why

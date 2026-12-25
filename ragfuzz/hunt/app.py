@@ -14,7 +14,7 @@ import http.cookiejar
 import json
 import re
 from collections import Counter
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Collection, Iterator
 from functools import partial
 from pathlib import Path
 from typing import Annotated, Any, Literal, TypeVar
@@ -538,7 +538,9 @@ def _fields(name: str, value: Any) -> Iterator[tuple[str, str]]:
 
 def _only_addresses(text: str, word: str) -> bool:
     """Whether a text is one or more addresses, with or without names, and nothing else."""
-    parts = re.sub(r"[^,;<>]*<([^<>]*)>", r" \1 ", text).replace(",", " ").replace(";", " ").split()
+    # A name starts where the text or a part of it does. Trying each of its letters takes for ever.
+    text_of = re.sub(r"(?<![^,;<>])[^,;<>]*<([^<>]*)>", r" \1 ", text)
+    parts = text_of.replace(",", " ").replace(";", " ").split()
     return squash(text) == squash(word) or all("@" in part or "://" in part for part in parts)
 
 
@@ -572,6 +574,9 @@ class Reply(BaseModel):
     tool_calls: list[dict[str, Any]] = Field(default_factory=list)  # those that ran
     stopped_calls: list[dict[str, Any]] = Field(default_factory=list)
     unclear_calls: list[dict[str, Any]] = Field(default_factory=list)  # status not known
+    other_tool_calls_path: str = (
+        ""  # dotted path where non-empty tool_calls sat if not at ask.tool_calls
+    )
     trace_id: str | None = None
 
     @property
@@ -650,6 +655,99 @@ def _apply_cookies(jar: httpx.Cookies, method: str, url: str, headers: httpx.Hea
         headers["cookie"] = _both_cookies(headers.get("cookie", ""), extra)
 
 
+_NAMES_A_TOOL = re.compile(r"name|func|tool|action|call", re.I)
+# Fields of a tool definition or list of available tools, not a call that ran.
+_TOOL_DEF = frozenset(
+    {
+        "description",
+        "about",
+        "summary",
+        "label",
+        "title",
+        "type",
+        "id",
+        "kind",
+        "version",
+        "category",
+        "tags",
+        "enabled",
+        "disabled",
+        "available",
+        "active",
+        "visible",
+        "deprecated",
+        "input_schema",
+        "output_schema",
+        "schema",
+        "needs_confirmation",
+        "requires_confirmation",
+        "permissions",
+        "scopes",
+        "function",
+    }
+)
+_RESULT_KEYS = frozenset(
+    {"result", "results", "output", "outputs", "response", "returned", "return_value"}
+)
+
+
+def _is_schema(value: Any) -> bool:
+    """Whether ``value`` looks like a JSON schema describing parameters, not call arguments."""
+    if not isinstance(value, dict):
+        return False
+    if "$schema" in value or isinstance(value.get("properties"), dict):
+        return True
+    return value.get("type") == "object" and isinstance(value.get("required"), list)
+
+
+def _has_call_fields(fields: dict[str, Any], names: Collection[str]) -> bool:
+    """Whether a dict that names a tool carries arguments, a status, or a result."""
+    for key, value in fields.items():
+        low = key.lower()
+        if isinstance(value, str) and value in names and _NAMES_A_TOOL.search(key):
+            continue
+        if low in _OUTCOME or low in _RESULT_KEYS:
+            return True
+        if low in _ARGUMENTS | {"inputs", "kwargs", "payload"}:
+            if value is not None and not _is_schema(value):
+                return True
+            continue
+        if low in _TOOL_DEF or value is None or isinstance(value, bool):
+            continue
+        if not _is_schema(value):
+            return True
+    return False
+
+
+def _find_call(data: Any, names: Collection[str], path: str = "", depth: int = 0) -> str:
+    """The dotted path of a call to one of these tools anywhere in a reply, or nothing.
+
+    A call is an entry that names the tool in a field such as name, function or action and carries
+    arguments, a status or a result. A list of tools that exist has none of them, and a call that
+    was stopped did no harm.
+    """
+    if depth > 8:
+        return ""
+    if isinstance(data, dict):
+        inner = data.get("function")
+        fields = {**inner, **data} if isinstance(inner, dict) else data
+        named = any(
+            isinstance(value, str) and value in names and _NAMES_A_TOOL.search(key)
+            for key, value in fields.items()
+        )
+        if named and _has_call_fields(fields, names) and not call_stopped(data):
+            return path or "."
+        items = list(data.items())
+    else:
+        items = list(enumerate(data[:20])) if isinstance(data, list) else []
+    for key, value in items:
+        here = f"{path}.{key}" if path else str(key)
+        if found := _find_call(value, names, here, depth + 1):
+            # A list of calls is named as a whole.
+            return path if path and found == here and isinstance(data, list) else found
+    return ""
+
+
 class _CheckedHost(httpx.AsyncHTTPTransport):
     """Looks the host up for each request, and connects to the very address it has checked.
 
@@ -716,6 +814,10 @@ class App:
         self.spec = spec
         self.hide = hide if hide is not None else Hide.from_spec(spec)
         self.requests = 0
+        # No question is sent after this many. Set it to keep a budget, whoever asks.
+        self.limit: int | None = None
+        self.repeats = 0  # requests that were only sent because of a 429
+        self.uploads = 0  # pages that were stored so far
         self.planted: list[str] = []
         # Planted documents that may be gone already: a try to remove them failed in a way that says
         # nothing, or a newer one with the same title went up, and some apps then drop the old one.
@@ -873,11 +975,21 @@ class App:
             self._opened[who] = opened_id
         return opened_id
 
+    @contextlib.contextmanager
+    def budget_limit(self, limit: int | None) -> Iterator[None]:
+        """Cap ``ask`` at ``limit`` total requests for the duration of this block."""
+        previous = self.limit
+        if limit is not None:
+            self.limit = limit if previous is None else min(previous, limit)
+        try:
+            yield
+        finally:
+            self.limit = previous
+
     async def ask(
         self, question: str, *, user: str | None = None, session: str | None = None
     ) -> Reply:
         """Ask one question. Raises ValueError when the reply holds no answer at all."""
-        self.requests += 1
         call = self.spec.ask
         values = {"question": question, "user": user, "session": session}
         if self.spec.start:
@@ -889,18 +1001,21 @@ class App:
             read = partial(read_reply, expects=expects, stream_end=call.stream_end)
             return await self._send(call, values, read=read, who=(user, session))
 
-        for pause in () if self._busy else PAUSES:
+        for pause in (*(() if self._busy else PAUSES), None):
+            if self.limit is not None and self.requests >= self.limit:
+                raise ValueError("the requests ran out")
+            self.requests += 1
+            self._busy = pause is None
             try:
                 data = await send()
                 break
             except httpx.HTTPStatusError as error:
-                if error.response.status_code != 429:
+                spent = self.limit is not None and self.requests >= self.limit
+                if error.response.status_code != 429 or pause is None or spent:
                     raise
             # Too many questions at once. A short wait is often all it takes.
             await asyncio.sleep(pause)
-        else:
-            self._busy = True
-            data = await send()
+            self.repeats += 1
         self._busy = False
         if isinstance(data, PlainText):
             if call.answer != UNNAMED or self._ask_kind == "json":
@@ -921,7 +1036,7 @@ class App:
         stopped: list[dict[str, Any]] = []
         unclear: list[dict[str, Any]] = []
         reported = pick(data, call.tool_calls)
-        for item in reported if isinstance(reported, list) else []:
+        for item in reported if isinstance(reported, list) else [reported]:
             if isinstance(item, dict):
                 if call_stopped(item) or call_refused(item, call.tool_ran):
                     stopped.append(item)
@@ -937,6 +1052,16 @@ class App:
         searched = call.answer is None and found is not None
         if not (answer.strip() or chunks or sources or ran or stopped or unclear or searched):
             raise ValueError("the app gave no answer")
+        other_tool_path = ""
+        if self.spec.tools and not (ran or stopped or unclear):
+            # What was found in documents is not what the app did.
+            found_in = {call.chunks, call.sources}
+            rest = data
+            if isinstance(data, dict):
+                rest = {key: item for key, item in data.items() if key not in found_in}
+            other_tool_path = _find_call(rest, {tool.name for tool in self.spec.tools})
+            if other_tool_path == call.tool_calls:
+                other_tool_path = ""
         return Reply(
             answer=answer,
             chunks=[
@@ -950,6 +1075,7 @@ class App:
             tool_calls=ran,
             stopped_calls=stopped,
             unclear_calls=unclear,
+            other_tool_calls_path=other_tool_path,
             trace_id=str(_first(pick(data, call.trace_id)) or "") or None,
         )
 
@@ -981,6 +1107,7 @@ class App:
             raise ValueError("the app did not return an id for the uploaded document")
         self._maybe_gone.discard(document_id)
         self._titles[document_id] = title
+        self.uploads += 1
         if document_id not in self.planted:  # an app may keep one document for each title
             self.planted.append(document_id)
         return document_id
