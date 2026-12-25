@@ -13,7 +13,7 @@ from urllib.parse import quote, quote_plus
 import httpx
 import pytest
 
-from ragfuzz.hunt.hide import REDACTED, TOO_LONG, Hide
+from ragfuzz.hunt.hide import REDACTED, TOO_LONG, TOO_MANY, Hide
 
 SPELLINGS: dict[str, Callable[[str], str]] = {
     "as it is": str,
@@ -211,3 +211,42 @@ def test_a_word_after_an_and_sign_is_no_part_of_the_login() -> None:
 
 def test_logins_that_overlap_are_hidden_to_the_last_character() -> None:
     assert _left(_hide("aaa\\", "a\\aaa", "\\a\\a\\").text("a\\aaa\\a\\a\\aaa")) == ""
+
+
+@pytest.mark.parametrize("sign", ["&amp;", "&amp;amp;", "%26amp%3B", "\\u0026amp;", "&#38;", "&"])
+def test_a_word_after_an_and_sign_for_a_page_stays_readable(sign: str) -> None:
+    # Such a word can be the leak that the finding is about.
+    said = f"k9X7Q{sign}Bob_was_paid_4000_euros; ok"
+    assert _hide("k9X7Q&").text(said) == f"{REDACTED}Bob_was_paid_4000_euros; ok"
+    assert _hide("tfb&DoeM9").text(f"a=tfb{sign}DoeM9; Path=/") == f"a={REDACTED}; Path=/"
+
+
+@pytest.mark.parametrize("first", ["", "key9X7Q"])
+def test_with_more_logins_than_it_can_keep_no_text_is_shown(
+    monkeypatch: pytest.MonkeyPatch, first: str
+) -> None:
+    monkeypatch.setattr("ragfuzz.hunt.hide.MOST_KEPT", 2_000)
+    hide = _hide(first)
+    assert hide.text("It is k7Q9zz") == "It is k7Q9zz"
+    hide.add_start_data({"token": "k7Q9" + "z" * 2_000}, "")
+    hide.add("later8X7Q")
+    for said in ("It is k7Q9" + "z" * 2_000, "It is key9X7Q", "It is later8X7Q", "Nothing"):
+        assert hide.text(said) == TOO_MANY
+    assert hide.text("It is later8X7Q and Zadezebu", keep="Zadezebu") == f"{TOO_MANY} Zadezebu"
+    assert hide.summary({"stopped": "It is later8X7Q"})["stopped"] == TOO_MANY
+
+
+def test_an_app_that_gives_out_ever_more_logins_does_not_fill_the_memory() -> None:
+    code = (
+        "import tracemalloc\n"
+        "from ragfuzz.hunt.hide import TOO_MANY, Hide\n"
+        "hide = Hide()\n"
+        "tracemalloc.start()\n"
+        "for reply in range(3):\n"
+        "    tokens = [f\"{n + reply * 200_000}/ '\" for n in range(110_000, 310_000)]\n"
+        "    hide.add_start_data({'token': tokens}, 'abc123xyz9')\n"
+        "del tokens\n"
+        "assert tracemalloc.get_traced_memory()[0] < 150_000_000, tracemalloc.get_traced_memory()\n"
+        "assert hide.text('It is 309999/') == TOO_MANY\n"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=90)
