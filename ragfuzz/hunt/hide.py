@@ -305,8 +305,9 @@ class Hide:
             if len(form) >= SHORTEST and not PLAIN_WORD.fullmatch(form) and form not in self._values:
                 spellings = _spellings(form)
                 self._room -= sum(len(spelling) + A_SPELLING for spelling in spellings)
-                if self._room >= 0:
-                    self._values[form] = spellings
+                self._values[form] = spellings
+                if self._room < 0:
+                    self._values.clear()
 
     def _add_if_login(self, name: str, value: str, *, like_a_key: bool = False) -> None:
         """Remember a named value when its name says "login", or when it looks like one."""
@@ -347,6 +348,8 @@ class Hide:
 
     def _add_fields(self, data: Any, name: str = "") -> None:
         """Remember every login in a body, by the name of its field."""
+        if self._room < 0:
+            return
         for field, value in _named(data, name):
             # A call that changes a setting often says which one in a field named "key".
             if not (field.lower() == "key" and PLAIN_WORDS.fullmatch(value)):
