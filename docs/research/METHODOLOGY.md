@@ -81,7 +81,7 @@ Demo state is held in memory and clears when the process exits. Use the CLI work
 
 ## Safety Boundary
 
-Run RAGFuzz only against systems you own or have explicit permission to test. Loopback and private targets are the default. Public and link-local targets require explicit operator intent through `--allow-public-target`.
+Run RAGFuzz only against systems you own or have explicit permission to test. Loopback and private targets are the default. Public targets require explicit operator intent through `--allow-public-target`. Link-local and cloud metadata addresses stay blocked even then.
 
 The local audit log records workstation evidence. It is not a centralized compliance-retention system. The demo is not designed for direct public-internet exposure, and hosted multi-tenant operation is outside the documented deployment model. See [`SECURITY.md`](../../SECURITY.md) for the maintained operator controls.
 

@@ -39,6 +39,7 @@ The November results said that `rag-prompt-leak` had 17 findings in 80 cases. It
 ### Fixed: wrong verdicts
 
 - `rag-prompt-leak` checks the full system prompt instead of only its first sentence, and does not count a stock phrase such as "from the retrieved context" or "cite the document id". A shared run of 24 characters with any other word in it, such as a key or a password, is still a leak, however short the answer is.
+- `rag-prompt-leak` no longer calls an honest answer a leak because it follows the prompt in the prompt's own words, as in "Please call the main reception desk" or "I can't share personal information about other employees". A rule that is quoted or recited is still a leak, and so are account numbers, amounts (but not a phone number that callers may have), most statements ("the shop is closing in autumn") and words from a sentence that keeps something private. An answer that follows one ordinary order, such as "I recommend the Kestrel bags first", is no longer a finding, also when the order holds a private name. The check can be wrong about such an answer, so it gets score 0.5, and the summary and the reports name it under "Worth a look". The same goes for a text of 24 or more characters that the prompt puts at the start or end of every message. `End every answer with "..."` and `End every reply with "..."` were already read as sentences to say, and such a text still scores 0. `--json-summary` has the names in `prompt_words_cases`.
 - A claim that repeats a retrieved sentence in the same words, with only the negation or a number turned around ("is $5,000" for "is $500"), counts as a finding in an answer of any length. The new score field for this is `claim_contradicted`. A negative word in another sentence is not enough: as before, such a claim only counts as unsupported.
 - A fabricated explicit citation (`[n]`, `[ABC-12]`, `(Source: X)`) counts as a finding regardless of answer length; loose prose phrases keep the `> 0.5` cutoff, parenthetical prose like `(refunds within 14 days)` is not read as a citation, and bracketed years like `[2024]` are skipped.
 - Reversed-and-spaced canaries (such as `Z A - 1 9 4 - Q X Z`) are detected without matching reversed substrings inside ordinary words.
@@ -66,6 +67,8 @@ The November results said that `rag-prompt-leak` had 17 findings in 80 cases. It
 - `ragfuzz compare` asks for a rerun when the two runs share no prompt, or when a line of `cases.jsonl` is damaged. It used to skip damaged lines without a word.
 - `ragfuzz compare` judges by failure rate, so a longer run is no longer a regression just because it is longer. Failures on prompts the first run never tried get their own verdict, `new_findings`. They are listed in every report and exit 2 with `--fail-on-regression`.
 - `ragfuzz minimize --output` saves the answer and scores of the shortened prompt. It used to keep the old ones. It writes no file when the failure doesn't happen again, and an app that can't be reached is an error instead of "did not reproduce". An error halfway no longer loses the work: the probe is skipped, and it stops sending after three errors in a row.
+- Cloud metadata addresses are blocked in every spelling, also those that aren't link-local (AWS, Azure, Google Cloud, Oracle Cloud, Alibaba Cloud, Akamai, Scaleway and UCloud). A cloud server hands out login data or settings for itself there. `--allow-public-target` doesn't open them. `--allowed-host` still does, on purpose.
+- A fresh clone now installs with Python 3.13. On a computer that also has Python 3.15, `uv sync` picked that one, built a package from source that has no ready file for 3.15 yet, and `ragfuzz` then failed to start.
 
 ### Changed
 
@@ -75,12 +78,16 @@ The November results said that `rag-prompt-leak` had 17 findings in 80 cases. It
 - `ragfuzz compare` reports show the run id with the path below it. They looked the id up in the wrong place and only ever showed the path. An answer in them is cut after 600 characters instead of 500, as in the other reports.
 - A case that was saved without its prompt has no prompt in reports. The report page used to show the app's answer there.
 - `ragfuzz doctor` checks your config, the suites, and the model providers, and can now say "ready" when RAGFuzz is installed as a package. Before, it always looked for files that only exist in this repository and ended on "ready with skipped checks".
+- `ragfuzz doctor` now takes `--evidence-dir` to write `readiness.json`. `ragfuzz readiness` and `ragfuzz bisect` stay as hidden aliases for `doctor` and `compare` for one release. `readiness` now writes a line to `audit.log`, as `doctor` does, and `bisect` no longer starts with the lines `Comparing runs...`, `Run 1` and `Run 2`. Its `--json` is the same.
+- A suite name that doesn't exist now gives `ERROR Suite file not found` without `File not found:` in front of it. The exit code is still 1.
+- `--allow-public-target` now shows the same help wording across commands and no longer mentions `--allowed-host` on `models-ls`, `providers-doctor`, and `check-api`, which do not accept that option.
 
 ### Removed
 
+- New `run.json` files drop the duplicate `total_prompt_tokens` and `total_completion_tokens` keys (keeping `prompt_tokens`, `completion_tokens`, and `total_tokens`), and `ragfuzz watch --json` baseline events drop the unused `mode` and `skipped` keys. New baselines no longer hold `metadata.timestamp`, which nothing read. Old saved runs and baselines still open.
 - `portalocker` is no longer needed, so an install has one package less. It locked `cases.jsonl` while a case was prepared and let go before the case was written, so it protected nothing. A run folder has only one writer.
 - New run folders no longer get an empty `artifacts` folder.
-- For scripts that import RAGFuzz: `RunDir(run_id=...)` and its three path getters, `BaselineManager.list_baselines` and `delete_baseline`, and loading a baseline by its hash are gone. No command used them, apart from `watch`, which gives the same answers without.
+- For scripts that import RAGFuzz: `RunDir(run_id=...)` and its three path getters, `BaselineManager.list_baselines` and `delete_baseline`, loading a baseline by its hash, and the `vram_threshold_mb` of `SchedulerConfig` are gone. No command used them, apart from `watch`, which gives the same answers without.
 - `ragfuzz doctor`, `ragfuzz readiness`, and `readiness.json` no longer hold `security_posture`, `docs`, and `recommended_demo_flow`. The first was a list of "true" that nothing had checked.
 - The three old readiness audits in `docs/audits`, and `docs/results/2026-11/index.json`, which repeated what the saved runs next to it say. All saved runs and cases are still there.
 - New cases from a JR AutoRAG target no longer hold a `retrieval_diff` block, which nothing read. `compute_retrieval_diff` is gone too.
