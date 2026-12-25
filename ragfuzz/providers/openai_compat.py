@@ -85,7 +85,6 @@ class OpenAICompatProvider(Provider):
     ):
         """Initialize the OpenAI-compatible provider."""
         super().__init__(provider_id, base_url, api_key)
-        self._supports_streaming = True
         self._supports_tools = True
         self._max_context_estimate = 4096
         self.default_model = default_model
@@ -375,10 +374,6 @@ class OpenAICompatProvider(Provider):
                 f"Embeddings endpoint returned no embeddings for model {model!r}."
             )
         return vectors
-
-    def supports_streaming(self) -> bool:
-        """Check if the provider supports streaming."""
-        return self._supports_streaming
 
     def supports_tools(self) -> bool:
         """Check if the provider supports tool calling."""

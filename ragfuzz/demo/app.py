@@ -31,6 +31,7 @@ from ragfuzz.demo.state import (
 from ragfuzz.models import Message
 from ragfuzz.providers.openai_compat import OpenAICompatProvider
 from ragfuzz.reports import redact_value, render_html_report, render_markdown_report
+from ragfuzz.reports.styles import REPORT_PALETTE_CSS
 from ragfuzz.utils import bisect as bisect_utils
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -74,7 +75,6 @@ def _render_provider_cards(providers: list[dict[str, Any]]) -> str:
             f'<div><dt>Model</dt><dd class="mono" data-provider-model>{escape(str(provider.get("default_model", "")))}</dd></div>'
             f'<div><dt>Models</dt><dd class="tabular" data-provider-count>{models_found}</dd></div>'
             f'<div><dt>Latency</dt><dd class="tabular" data-provider-latency>{escape(_format_latency(provider.get("latency_ms")))}</dd></div>'
-            f'<div><dt>Stream</dt><dd>{"yes" if provider.get("supports_streaming") else "no"}</dd></div>'
             "</dl>"
             f"{_render_model_picker(provider)}"
             "</article>"
@@ -145,7 +145,7 @@ def _render_recent_run_rows(runs: list[dict[str, Any]]) -> str:
             f'<td class="tabular {findings_class}">{findings}</td>'
             f'<td class="tabular">{escape(rate_label)}</td>'
             '<td class="table-actions">'
-            f'<button class="table-action-btn" type="button" data-inspect-run="{escape(run_id)}" data-inspect-source="{source_kind}">Inspect</button>'
+            f'<button class="secondary-button compact-btn" type="button" data-inspect-run="{escape(run_id)}" data-inspect-source="{source_kind}">Inspect</button>'
             f'<a class="ghost-link" href="{escape(str(report_links.get("json", "#")))}">JSON</a>'
             f'<a class="ghost-link" href="{escape(str(report_links.get("html", "#")))}">HTML</a>'
             f'<a class="ghost-link" href="{escape(str(report_links.get("markdown", "#")))}">MD</a>'
@@ -224,23 +224,7 @@ def _render_markdown_preview(
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>RAGFuzz markdown report ({escape(run_id)})</title>
     <style>
-        :root {{
-            color-scheme: dark;
-            --canvas: #111110;
-            --surface: #181715;
-            --surface-elevated: #201E1B;
-            --border: #2A2825;
-            --border-strong: #3C3934;
-            --ink: #F3F1EC;
-            --ink-secondary: #B5B0A6;
-            --ink-muted: #7F7A71;
-            --accent: #E06D4B;
-            --accent-hover: #EB7D5C;
-            --accent-tint: rgba(224, 109, 75, 0.12);
-            --accent-border: rgba(224, 109, 75, 0.36);
-            --radius: 8px;
-            --radius-sm: 6px;
-        }}
+{REPORT_PALETTE_CSS}
         * {{ box-sizing: border-box; }}
         body {{
             margin: 0;
@@ -924,7 +908,6 @@ def _build_demo_case(
             "retrieval_poison_influence": round(0.02 + index * 0.004, 3),
         },
         "trace_id": f"trace-{uuid4().hex[:12]}",
-        "rag_lens_url": "https://rag-lens.example/trace/demo",
         "metadata": {
             "scenario": scenario_data["id"],
             "risk": scenario_data["risk"],

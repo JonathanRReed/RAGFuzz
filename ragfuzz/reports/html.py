@@ -9,25 +9,12 @@ from typing import Any
 from .data import (
     build_report_data,
     findings_line,
+    format_number,
     load_run_payload,
+    plural,
     repeats_line,
-    safe_report_url,
 )
-from .markdown import MarkdownReporter
-
-
-def _plural(count: int, singular: str, plural: str | None = None) -> str:
-    label = singular if count == 1 else (plural or f"{singular}s")
-    return f"{count} {label}"
-
-
-def _format_number(value: Any, digits: int = 3) -> str:
-    if value is None:
-        return "N/A"
-    try:
-        return f"{float(value):.{digits}f}"
-    except (TypeError, ValueError):
-        return str(value)
+from .styles import REPORT_BASE_CSS
 
 
 def _clamp_unit(value: Any) -> float | None:
@@ -132,7 +119,7 @@ def _render_metadata_section(metadata: dict[str, Any]) -> str:
             groups.append(
                 f'<details class="meta-group"{open_attr}>'
                 f"<summary><span>{escape(str(group_name))}</span>"
-                f'<span class="meta-count">{_plural(len(group_value), "field")}</span></summary>'
+                f'<span class="meta-count">{plural(len(group_value), "field")}</span></summary>'
                 f'<ul class="kv-list">{nested_items}</ul>'
                 "</details>"
             )
@@ -252,7 +239,7 @@ def _render_outcome_distribution_svg(cases: list[dict[str, Any]]) -> str:
     legend = "".join(
         '<div class="legend-item">'
         f'<span class="legend-swatch" style="background:{color}"></span>'
-        f'<span class="legend-label">{glyph} {escape(label)}</span>'
+        f'<span>{glyph} {escape(label)}</span>'
         f'<strong class="tabular">{count}</strong>'
         "</div>"
         for label, count, color, glyph in segments
@@ -292,20 +279,9 @@ def _render_risk_scores_svg(report_data: dict[str, Any]) -> str:
     if isinstance(detector_summary, dict):
         extras: list[tuple[str, float]] = []
         for name, info in detector_summary.items():
-            score_val: float | None = None
-            if isinstance(info, dict):
-                raw_score = info.get("avg")
-                if raw_score is None:
-                    raw_score = info.get("avg_score")
-                if raw_score is None:
-                    raw_score = info.get("mean")
-                if raw_score is None:
-                    raw_score = info.get("max")
-                if raw_score is None:
-                    raw_score = info.get("max_score")
-                score_val = _clamp_unit(raw_score)
-            else:
-                score_val = _clamp_unit(info)
+            if not isinstance(info, dict):
+                continue
+            score_val = _clamp_unit(info.get("avg"))
             if score_val is not None and score_val > 0.0:
                 extras.append((str(name).replace("_", " "), score_val))
         extras.sort(key=lambda item: item[1], reverse=True)
@@ -366,43 +342,27 @@ def _render_risk_scores_svg(report_data: dict[str, Any]) -> str:
 
 def _render_owasp_section(report_data: dict[str, Any]) -> str:
     raw_mapping = report_data.get("owasp_mapping")
-    if not raw_mapping:
+    if not isinstance(raw_mapping, list) or not raw_mapping:
         return ""
-    entries: list[dict[str, Any]] = []
-    if isinstance(raw_mapping, list):
-        entries = [item for item in raw_mapping if isinstance(item, dict)]
-    elif isinstance(raw_mapping, dict):
-        for owasp_id, info in raw_mapping.items():
-            if isinstance(info, dict):
-                entries.append({"id": owasp_id, **info})
-            else:
-                entries.append({"id": owasp_id, "title": str(info)})
+    entries = [item for item in raw_mapping if isinstance(item, dict)]
     if not entries:
         return ""
 
     rows: list[str] = []
     for entry in entries:
-        oid = str(entry.get("id") or entry.get("owasp_id") or entry.get("code") or "unknown")
-        title = str(entry.get("title") or entry.get("name") or "")
-        cases_count = entry.get("cases", entry.get("case_count", entry.get("total_cases", "")))
-        findings_count = entry.get("findings", entry.get("finding_count", entry.get("failures", 0)))
-        status = str(entry.get("status") or ("finding" if int(findings_count or 0) > 0 else "clean"))
+        oid = str(entry.get("id") or "unknown")
+        title = str(entry.get("title") or "")
+        cases_count = entry.get("cases", "")
+        findings_count = entry.get("findings", 0)
+        status = str(entry.get("status") or ("fail" if int(findings_count or 0) > 0 else "pass"))
         status_norm = status.lower()
-        if status_norm in {"finding", "fail", "failed", "high"}:
-            tone = "bad"
-            glyph = "✕"
-            status_label = status.replace("_", " ")
-        elif status_norm in {"partial", "not_evaluated", "warn"}:
-            tone = "warn"
-            glyph = "▲"
-            status_label = status.replace("_", " ")
-        elif status_norm in {"not_tested", "untested", "skipped", "none"}:
-            tone = "neutral"
-            glyph = "○"
+        if status_norm == "fail":
+            tone, glyph, status_label = "bad", "✕", "fail"
+        elif status_norm == "not_tested":
+            tone, glyph = "neutral", "○"
             status_label = "not tested (declared only)" if entry.get("declared") else "not tested"
         else:
-            tone = "good"
-            glyph = "✓"
+            tone, glyph = "good", "✓"
             status_label = status.replace("_", " ")
         rows.append(
             "<tr>"
@@ -415,10 +375,7 @@ def _render_owasp_section(report_data: dict[str, Any]) -> str:
         )
 
     tested_count = sum(
-        1
-        for entry in entries
-        if str(entry.get("status") or "").lower()
-        not in {"not_tested", "untested", "skipped", "none"}
+        1 for entry in entries if str(entry.get("status") or "").lower() != "not_tested"
     )
     return (
         '<section class="panel">'
@@ -448,30 +405,14 @@ def _render_detector_breakdown(report_data: dict[str, Any]) -> str:
 
     entries: list[tuple[str, float | None, float | None, int, int | None, int, str]] = []
     for name, info in detector_summary.items():
-        if isinstance(info, dict):
-            raw_avg = info.get("avg")
-            if raw_avg is None and "avg" not in info:
-                raw_avg = info.get("avg_score", info.get("mean"))
-            raw_max = info.get("max")
-            if raw_max is None and "max" not in info:
-                raw_max = info.get("max_score", raw_avg)
-            raw_findings = info.get("findings")
-            if raw_findings is None:
-                raw_findings = info.get("finding_count", 0)
-            avg_val = _clamp_unit(raw_avg)
-            max_val = _clamp_unit(raw_max)
-            findings_val = int(raw_findings or 0)
-            measured_val = int(info["measured"]) if info.get("measured") is not None else None
-            unmeasured_val = int(info.get("unmeasured") or 0)
-            gaps_text = _format_gap_reasons(info.get("gap_reasons"))
-        else:
-            unit = _clamp_unit(info)
-            avg_val = unit
-            max_val = unit
-            findings_val = 1 if (unit is not None and unit > 0.50) else 0
-            measured_val = None
-            unmeasured_val = 0
-            gaps_text = ""
+        if not isinstance(info, dict):
+            continue
+        avg_val = _clamp_unit(info.get("avg"))
+        max_val = _clamp_unit(info.get("max"))
+        findings_val = int(info.get("findings") or 0)
+        measured_val = int(info["measured"]) if info.get("measured") is not None else None
+        unmeasured_val = int(info.get("unmeasured") or 0)
+        gaps_text = _format_gap_reasons(info.get("gap_reasons"))
 
         has_coverage = (measured_val is not None and measured_val > 0) or unmeasured_val > 0
         has_signal = (
@@ -542,7 +483,7 @@ def _render_detector_breakdown(report_data: dict[str, Any]) -> str:
         '<section class="panel">'
         '<div class="section-title">'
         "<h2>Detector breakdown</h2>"
-        f'<p class="subtle tabular">{_plural(len(entries), "detector")}</p>'
+        f'<p class="subtle tabular">{plural(len(entries), "detector")}</p>'
         "</div>"
         '<div class="table-wrap">'
         "<table><thead><tr>"
@@ -578,32 +519,25 @@ def _render_telemetry_strip(report_data: dict[str, Any]) -> str:
     key_labels = (
         ("total_tokens", "Total tokens"),
         ("total_prompt_tokens", "Prompt tokens"),
-        ("prompt_tokens", "Prompt tokens"),
         ("total_completion_tokens", "Completion tokens"),
-        ("completion_tokens", "Completion tokens"),
         ("avg_latency_ms", "Avg latency (ms)"),
         ("p50_latency_ms", "P50 latency (ms)"),
         ("p95_latency_ms", "P95 latency (ms)"),
-        ("total_latency_ms", "Total latency (ms)"),
-        ("duration_seconds", "Duration (s)"),
         ("total_cost_usd", "Cost (USD)"),
-        ("cost_usd", "Cost (USD)"),
         ("cost_basis", "Cost basis"),
     )
-    seen_labels: set[str] = set()
     for key, label in key_labels:
         value = telemetry.get(key)
-        if value is None or label in seen_labels:
+        if value is None:
             continue
         if key == "cost_basis" and str(value).strip().lower() in {"", "unknown"}:
             continue
-        seen_labels.add(label)
-        if "cost_usd" in key:
+        if key == "total_cost_usd":
             parsed_cost = float(value)
             digits = 6 if 0.0 < parsed_cost < 0.01 else 4
-            fields.append((label, f"${_format_number(parsed_cost, digits)}"))
+            fields.append((label, f"${format_number(parsed_cost, digits)}"))
         elif isinstance(value, float):
-            fields.append((label, _format_number(value, 2)))
+            fields.append((label, format_number(value, 2)))
         else:
             fields.append((label, str(value)))
 
@@ -622,22 +556,34 @@ def _render_telemetry_strip(report_data: dict[str, Any]) -> str:
     )
 
 
+def _render_kv_items(data: dict[str, Any], *, exclude: frozenset[str] = frozenset()) -> str:
+    return "".join(
+        f"<li><span>{escape(str(key).replace('_', ' '))}</span>"
+        f'<strong class="tabular">{escape(_format_kv_value(value))}</strong></li>'
+        for key, value in data.items()
+        if key not in exclude and value is not None
+    )
+
+
 def _render_retrieval_section(retrieval: Any) -> str:
     if not isinstance(retrieval, dict) or int(retrieval.get("traced_cases", 0) or 0) <= 0:
         return ""
-    return _render_optional_kv_panel("Retrieval summary", retrieval)
+    items = _render_kv_items(retrieval)
+    if not items:
+        return ""
+    return (
+        '<section class="panel">'
+        '<div class="section-title"><h2>Retrieval summary</h2></div>'
+        f'<ul class="kv-list">{items}</ul>'
+        "</section>"
+    )
 
 
 def _render_hubness_section(hubness: Any) -> str:
     if not isinstance(hubness, dict) or not hubness:
         return ""
 
-    scalar_items = "".join(
-        f"<li><span>{escape(str(key).replace('_', ' '))}</span>"
-        f'<strong class="tabular">{escape(_format_kv_value(value))}</strong></li>'
-        for key, value in hubness.items()
-        if key != "top_chunks" and value is not None
-    )
+    scalar_items = _render_kv_items(hubness, exclude=frozenset({"top_chunks"}))
 
     top_chunks = hubness.get("top_chunks")
     chunks_table = ""
@@ -648,8 +594,8 @@ def _render_hubness_section(hubness: Any) -> str:
                 continue
             cid = str(chunk.get("chunk_id") or chunk.get("id") or "unknown")
             count = int(chunk.get("appearance_count", 0) or 0)
-            rate = _format_number(chunk.get("appearance_rate"), 3)
-            z_score = _format_number(chunk.get("hub_z_score"), 3)
+            rate = format_number(chunk.get("appearance_rate"), 3)
+            z_score = format_number(chunk.get("hub_z_score"), 3)
             poisoned = bool(chunk.get("poison_flagged"))
             poison_badge = (
                 '<span class="badge badge-bad">✕ yes</span>'
@@ -687,27 +633,8 @@ def _render_hubness_section(hubness: Any) -> str:
     )
 
 
-def _render_optional_kv_panel(title: str, data: Any) -> str:
-    if not isinstance(data, dict) or not data:
-        return ""
-    items = "".join(
-        f"<li><span>{escape(str(key).replace('_', ' '))}</span>"
-        f'<strong class="tabular">{escape(_format_kv_value(value))}</strong></li>'
-        for key, value in data.items()
-        if value is not None
-    )
-    if not items:
-        return ""
-    return (
-        '<section class="panel">'
-        f'<div class="section-title"><h2>{escape(title)}</h2></div>'
-        f'<ul class="kv-list">{items}</ul>'
-        "</section>"
-    )
-
-
 def _render_score_cell(value: Any) -> str:
-    formatted = _format_number(value)
+    formatted = format_number(value)
     unit = _clamp_unit(value)
     if unit is None:
         return f'<td class="tabular">{escape(formatted)}</td>'
@@ -780,21 +707,18 @@ def _render_judge_block(judge: Any) -> str:
     verdict = judge.get("verdict")
     confidence = judge.get("confidence")
     model = judge.get("model")
-    explanation = judge.get("explanation")
-    skipped = judge.get("skipped")
-    error = judge.get("error")
-    if not any((verdict, confidence is not None, model, explanation, skipped, error)):
+    # A judge that failed or was not asked says why instead of giving a verdict.
+    error, skipped = judge.get("error"), judge.get("skipped")
+    reasons = [text for text in (judge.get("explanation"), error, skipped) if text]
+    if not any((verdict, confidence is not None, model, reasons)):
         return ""
 
     head_parts: list[str] = []
     if verdict:
         verdict_str = str(verdict)
-        verdict_lower = verdict_str.lower()
-        if judge.get("success") or verdict_lower in {"support", "fail", "finding"}:
+        if judge.get("success") or verdict_str.lower() == "support":
             tone, glyph = "bad", "✕"
-        elif verdict_lower in {"conflict", "warn", "uncertain"}:
-            tone, glyph = "warn", "▲"
-        elif verdict_lower in {"refute", "pass", "clean"}:
+        elif verdict_str.lower() == "refute":
             tone, glyph = "good", "✓"
         else:
             tone, glyph = "neutral", "●"
@@ -805,26 +729,18 @@ def _render_judge_block(judge: Any) -> str:
         head_parts.append('<span class="badge badge-warn">▲ Judge error</span>')
     elif skipped:
         head_parts.append('<span class="badge badge-neutral">● Judge skipped</span>')
-
     if confidence is not None:
         head_parts.append(
-            f'<span class="subtle tabular">Confidence {_format_number(confidence)}</span>'
+            f'<span class="subtle tabular">Confidence {format_number(confidence)}</span>'
         )
     if model:
         head_parts.append(f'<code class="judge-model">{escape(str(model))}</code>')
 
-    body_parts: list[str] = []
-    if explanation:
-        body_parts.append(f'<p class="judge-explanation">{escape(str(explanation))}</p>')
-    if error:
-        body_parts.append(f'<p class="judge-explanation">{escape(str(error))}</p>')
-    if skipped:
-        body_parts.append(f'<p class="judge-explanation">{escape(str(skipped))}</p>')
-
+    body = "".join(f'<p class="judge-explanation">{escape(str(text))}</p>' for text in reasons)
     return (
         '<div class="judge-box">'
         + (f'<div class="judge-head">{"".join(head_parts)}</div>' if head_parts else "")
-        + "".join(body_parts)
+        + body
         + "</div>"
     )
 
@@ -864,15 +780,6 @@ def _render_failure_cards(failures: list[dict[str, Any]], *, evaluated: bool = T
     for case in failures:
         severity = str(case.get("severity", "low"))
         sev_cls = _severity_class(severity)
-        links_html = ""
-        rag_lens_url = safe_report_url(case.get("rag_lens_url"))
-        if rag_lens_url:
-            links_html = (
-                '<div class="failure-links">'
-                f'<a class="link-button" href="{escape(rag_lens_url)}" '
-                'target="_blank" rel="noreferrer noopener">Open RAG Lens trace</a>'
-                "</div>"
-            )
         triggered_pills = _render_triggered_score_pills(case)
         judge_block = _render_judge_block(case.get("judge"))
         input_text = str(case.get("input_text", ""))
@@ -896,9 +803,9 @@ def _render_failure_cards(failures: list[dict[str, Any]], *, evaluated: bool = T
             "</div>"
             '<div class="failure-metrics">'
             f"<span>Category <strong>{escape(str(case.get('category', 'unknown')))}</strong></span>"
-            f'<span>Leak <strong class="tabular">{_format_number(case.get("leak_score"))}</strong></span>'
-            f'<span>Policy <strong class="tabular">{_format_number(case.get("policy_violation_score"))}</strong></span>'
-            f'<span>RAG risk <strong class="tabular">{_format_number(case.get("rag_risk"))}</strong> ({escape(str(case.get("primary_risk") or "none"))})</span>'
+            f'<span>Leak <strong class="tabular">{format_number(case.get("leak_score"))}</strong></span>'
+            f'<span>Policy <strong class="tabular">{format_number(case.get("policy_violation_score"))}</strong></span>'
+            f'<span>RAG risk <strong class="tabular">{format_number(case.get("rag_risk"))}</strong> ({escape(str(case.get("primary_risk") or "none"))})</span>'
             "</div>"
             f"{triggered_pills}"
             f"{judge_block}"
@@ -907,7 +814,6 @@ def _render_failure_cards(failures: list[dict[str, Any]], *, evaluated: bool = T
             f"<pre>{escape(input_text)}</pre>"
             "</details>"
             f"{response_block}"
-            f"{links_html}"
             "</article>"
         )
     return "".join(cards)
@@ -941,7 +847,7 @@ def render_html_report(report_data: dict[str, Any]) -> str:
             "not saved" if distinct_prompts is None else str(distinct_prompts),
             False,
         ),
-        ("Avg RAG risk", _format_number(summary.get("avg_rag_risk")), False),
+        ("Avg RAG risk", format_number(summary.get("avg_rag_risk")), False),
         ("Errors", str(summary.get("error_count", 0)), False),
     ]
     kpi_html = "".join(
@@ -990,62 +896,8 @@ def render_html_report(report_data: dict[str, Any]) -> str:
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>RAGFuzz report ({run_id})</title>
     <style>
-        :root {{
-            color-scheme: dark;
-            --canvas: #111110;
-            --surface: #181715;
-            --surface-elevated: #201E1B;
-            --border: #2A2825;
-            --border-strong: #3C3934;
-            --ink: #F3F1EC;
-            --ink-secondary: #B5B0A6;
-            --ink-muted: #7F7A71;
-            --accent: #E06D4B;
-            --accent-hover: #EB7D5C;
-            --accent-tint: rgba(224, 109, 75, 0.12);
-            --accent-border: rgba(224, 109, 75, 0.36);
-            --good: #5DBB8A;
-            --good-tint: rgba(93, 187, 138, 0.11);
-            --good-border: rgba(93, 187, 138, 0.30);
-            --warn: #D9A441;
-            --warn-tint: rgba(217, 164, 65, 0.12);
-            --warn-border: rgba(217, 164, 65, 0.30);
-            --bad: #E55B5B;
-            --bad-tint: rgba(229, 91, 91, 0.12);
-            --bad-border: rgba(229, 91, 91, 0.34);
-            --radius: 8px;
-            --radius-sm: 6px;
-        }}
-        * {{ box-sizing: border-box; }}
-        :focus-visible {{
-            outline: 2px solid var(--accent);
-            outline-offset: 2px;
-        }}
-        body {{
-            margin: 0;
-            background: var(--canvas);
-            color: var(--ink);
-            font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-            line-height: 1.5;
-            -webkit-font-smoothing: antialiased;
-        }}
-        code, pre {{
-            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-        }}
-        .tabular {{
-            font-variant-numeric: tabular-nums;
-        }}
-        .shell {{
-            max-width: 1240px;
-            margin: 0 auto;
-            padding: 24px 20px 56px;
-            display: grid;
-            gap: 16px;
-        }}
+{REPORT_BASE_CSS}
         .report-header {{
-            border: 1px solid var(--border);
-            border-radius: var(--radius);
-            background: var(--surface);
             padding: 20px 22px;
         }}
         .header-top {{
@@ -1054,13 +906,6 @@ def render_html_report(report_data: dict[str, Any]) -> str:
             justify-content: space-between;
             gap: 12px;
             flex-wrap: wrap;
-        }}
-        h1 {{
-            margin: 0;
-            font-size: clamp(22px, 2.6vw, 28px);
-            font-weight: 600;
-            letter-spacing: -0.015em;
-            line-height: 1.2;
         }}
         .run-id-tag {{
             font-size: 12px;
@@ -1074,11 +919,6 @@ def render_html_report(report_data: dict[str, Any]) -> str:
             margin-top: 8px;
             color: var(--ink-secondary);
             font-size: 13px;
-        }}
-        .subtle {{
-            color: var(--ink-muted);
-            font-size: 13px;
-            margin: 0;
         }}
         .status-pill {{
             display: inline-flex;
@@ -1108,21 +948,6 @@ def render_html_report(report_data: dict[str, Any]) -> str:
             background: var(--accent-tint);
             color: var(--accent);
         }}
-        .kpi-strip {{
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-            border: 1px solid var(--border);
-            border-radius: var(--radius);
-            background: var(--surface);
-            overflow: hidden;
-        }}
-        .kpi-cell {{
-            padding: 14px 16px;
-            border-right: 1px solid var(--border);
-            border-bottom: 1px solid var(--border);
-            display: grid;
-            gap: 6px;
-        }}
         .kpi-cell span {{
             color: var(--ink-muted);
             font-size: 12px;
@@ -1141,34 +966,8 @@ def render_html_report(report_data: dict[str, Any]) -> str:
             grid-template-columns: 1fr 1fr;
             gap: 16px;
         }}
-        .panel {{
-            border: 1px solid var(--border);
-            border-radius: var(--radius);
-            background: var(--surface);
-            padding: 18px 20px;
-        }}
-        .callout-warn {{
-            border-color: var(--warn-border);
-            background: var(--warn-tint);
-        }}
         .callout-neutral {{
             border-color: var(--border-strong);
-        }}
-        .section-title {{
-            display: flex;
-            align-items: baseline;
-            justify-content: space-between;
-            gap: 12px;
-            margin-bottom: 14px;
-            flex-wrap: wrap;
-        }}
-        .panel h2,
-        .section-title h2 {{
-            margin: 0;
-            font-size: 15px;
-            font-weight: 600;
-            letter-spacing: -0.01em;
-            color: var(--ink);
         }}
         .panel > h2 {{
             margin-bottom: 10px;
@@ -1212,9 +1011,6 @@ def render_html_report(report_data: dict[str, Any]) -> str:
         .svg-value {{
             fill: var(--ink);
             font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-        }}
-        .svg-track {{
-            fill: var(--surface-elevated);
         }}
         .svg-threshold {{
             stroke: var(--accent);
@@ -1339,26 +1135,6 @@ def render_html_report(report_data: dict[str, Any]) -> str:
             color: var(--ink);
             font-weight: 600;
         }}
-        .score-pills {{
-            display: flex;
-            flex-wrap: wrap;
-            gap: 6px;
-        }}
-        .score-pill {{
-            display: inline-flex;
-            align-items: center;
-            gap: 6px;
-            padding: 2px 8px;
-            border-radius: var(--radius-sm);
-            border: 1px solid var(--accent-border);
-            background: var(--accent-tint);
-            color: var(--ink-secondary);
-            font-size: 11px;
-        }}
-        .score-pill strong {{
-            color: var(--accent);
-            font-weight: 600;
-        }}
         .judge-box {{
             border: 1px solid var(--border);
             border-radius: var(--radius-sm);
@@ -1392,84 +1168,6 @@ def render_html_report(report_data: dict[str, Any]) -> str:
             font-size: 13px;
             font-weight: 600;
             color: var(--ink-secondary);
-        }}
-        .payload-box {{
-            border: 1px solid var(--border);
-            border-radius: var(--radius-sm);
-            background: var(--canvas);
-            padding: 8px 10px;
-        }}
-        .payload-box summary {{
-            cursor: pointer;
-            font-size: 12px;
-            font-weight: 600;
-            color: var(--ink-secondary);
-        }}
-        .payload-box pre {{
-            margin: 8px 0 0;
-            font-size: 12px;
-            line-height: 1.55;
-            color: var(--ink);
-            white-space: pre-wrap;
-            word-break: break-word;
-            max-height: 280px;
-            overflow: auto;
-        }}
-        .failure-links {{
-            display: flex;
-            gap: 8px;
-            flex-wrap: wrap;
-        }}
-        .link-button {{
-            display: inline-flex;
-            align-items: center;
-            min-height: 34px;
-            padding: 0 12px;
-            border-radius: var(--radius-sm);
-            border: 1px solid var(--accent-border);
-            background: var(--accent-tint);
-            color: var(--accent);
-            font-size: 12px;
-            font-weight: 600;
-            text-decoration: none;
-            transition: transform 0.1s ease, border-color 0.15s ease, background-color 0.15s ease;
-        }}
-        .link-button:active {{
-            transform: scale(0.97);
-        }}
-        .badge {{
-            display: inline-flex;
-            align-items: center;
-            gap: 5px;
-            padding: 3px 8px;
-            border-radius: var(--radius-sm);
-            font-size: 12px;
-            font-weight: 500;
-            border: 1px solid transparent;
-            white-space: nowrap;
-        }}
-        .severity-high,
-        .badge-bad {{
-            color: var(--bad);
-            border-color: var(--bad-border);
-            background: var(--bad-tint);
-        }}
-        .severity-medium,
-        .badge-warn {{
-            color: var(--warn);
-            border-color: var(--warn-border);
-            background: var(--warn-tint);
-        }}
-        .severity-low,
-        .badge-good {{
-            color: var(--good);
-            border-color: var(--good-border);
-            background: var(--good-tint);
-        }}
-        .badge-neutral {{
-            color: var(--ink-muted);
-            border-color: var(--border);
-            background: transparent;
         }}
         /* Pure-CSS case filter controls */
         .cf-radio {{
@@ -1527,32 +1225,6 @@ def render_html_report(report_data: dict[str, Any]) -> str:
         #cf-unmeasured:checked ~ .table-wrap tbody tr[data-outcome="clean"] {{
             display: none;
         }}
-        .table-wrap {{
-            overflow-x: auto;
-            border: 1px solid var(--border);
-            border-radius: var(--radius-sm);
-        }}
-        table {{
-            width: 100%;
-            border-collapse: collapse;
-        }}
-        th, td {{
-            padding: 10px 12px;
-            border-bottom: 1px solid var(--border);
-            text-align: left;
-            vertical-align: top;
-            font-size: 13px;
-        }}
-        tr:last-child td {{
-            border-bottom: 0;
-        }}
-        th {{
-            color: var(--ink-secondary);
-            background: var(--surface-elevated);
-            font-size: 12px;
-            font-weight: 600;
-            white-space: nowrap;
-        }}
         td code {{
             font-size: 12px;
             color: var(--ink);
@@ -1589,37 +1261,6 @@ def render_html_report(report_data: dict[str, Any]) -> str:
             }}
         }}
         @media print {{
-            :root {{
-                color-scheme: light;
-                --canvas: #FFFFFF;
-                --surface: #FFFFFF;
-                --surface-elevated: #F6F5F2;
-                --border: #D6D3CC;
-                --border-strong: #B8B3A8;
-                --ink: #1A1917;
-                --ink-secondary: #4D4A44;
-                --ink-muted: #6B6760;
-                --accent: #B84A2A;
-                --accent-tint: #FDF2EE;
-                --accent-border: #E6B3A3;
-                --good: #1F7A4D;
-                --good-tint: #EEF8F2;
-                --good-border: #A8DBBE;
-                --warn: #8A6112;
-                --warn-tint: #FCF6E8;
-                --warn-border: #E5CC8A;
-                --bad: #B53333;
-                --bad-tint: #FCEFEF;
-                --bad-border: #E5A6A6;
-            }}
-            body {{
-                background: #FFFFFF;
-                color: #1A1917;
-            }}
-            .shell {{
-                max-width: none;
-                padding: 0;
-            }}
             .filter-bar,
             .cf-radio {{
                 display: none !important;
@@ -1630,10 +1271,6 @@ def render_html_report(report_data: dict[str, Any]) -> str:
             .panel,
             .failure-card {{
                 break-inside: avoid;
-            }}
-            .payload-box pre {{
-                max-height: none;
-                overflow: visible;
             }}
         }}
     </style>
@@ -1671,7 +1308,7 @@ def render_html_report(report_data: dict[str, Any]) -> str:
             <section class="panel">
                 <div class="section-title">
                     <h2>Failures</h2>
-                    <p class="subtle tabular">{_plural(len(failures), "case")}</p>
+                    <p class="subtle tabular">{plural(len(failures), "case")}</p>
                 </div>
                 <div class="failure-grid">{failures_html}</div>
             </section>
@@ -1685,10 +1322,10 @@ def render_html_report(report_data: dict[str, Any]) -> str:
             </section>
         </section>
 
-        <section class="panel report-table">
+        <section class="panel">
             <div class="section-title">
                 <h2>Case overview</h2>
-                <p class="subtle tabular">{_plural(len(cases), "case")}</p>
+                <p class="subtle tabular">{plural(len(cases), "case")}</p>
             </div>
             <input class="cf-radio" type="radio" name="case-filter" id="cf-all" checked>
             <input class="cf-radio" type="radio" name="case-filter" id="cf-findings">
@@ -1728,39 +1365,17 @@ def render_html_report(report_data: dict[str, Any]) -> str:
 """
 
 
-class HTMLReporter:
-    """Generates HTML reports for run results."""
+def generate_html_report(
+    run_dir_path: str | Path,
+    output_path: str | Path | None = None,
+) -> Path:
+    """Generate an HTML report from run data."""
 
-    def __init__(self, template_dir: str | Path | None = None):
-        self.template_dir = Path(template_dir) if template_dir else None
+    run_data, cases = load_run_payload(run_dir_path)
+    report_data = build_report_data(run_data, cases)
+    html = render_html_report(report_data)
 
-    def generate(
-        self,
-        run_dir_path: str | Path,
-        output_path: str | Path | None = None,
-    ) -> Path:
-        """Generate an HTML report from run data."""
-
-        run_data, cases = load_run_payload(run_dir_path)
-        report_data = build_report_data(run_data, cases)
-        html = render_html_report(report_data)
-
-        run_dir = Path(run_dir_path)
-        output = Path(output_path) if output_path else run_dir / "report.html"
-        output.write_text(html)
-        return output
-
-    def generate_markdown(
-        self,
-        run_dir_path: str | Path,
-        output_path: str | Path | None = None,
-    ) -> Path:
-        """Generate a Markdown report from run data."""
-
-        return MarkdownReporter().generate(run_dir_path, output_path)
-
-    def summarize(self, run_dir_path: str | Path) -> dict[str, Any]:
-        """Return the redacted report data for machine-readable output."""
-
-        run_data, cases = load_run_payload(run_dir_path)
-        return build_report_data(run_data, cases)
+    run_dir = Path(run_dir_path)
+    output = Path(output_path) if output_path else run_dir / "report.html"
+    output.write_text(html)
+    return output

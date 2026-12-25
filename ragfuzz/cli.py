@@ -36,9 +36,11 @@ from ragfuzz.mutators import (
 from ragfuzz.pricing import ASSUMED_LOCAL_FREE, CONFIGURED, NOT_USED, cost_basis
 from ragfuzz.providers import OpenAICompatProvider, ProviderDoctor
 from ragfuzz.reports import (
-    HTMLReporter,
+    generate_html_report,
+    generate_markdown_report,
     render_comparison_html_report,
     render_comparison_markdown_report,
+    summarize_run,
 )
 from ragfuzz.reports.data import (
     _BENIGN_TELEMETRY_KEYS,
@@ -1307,10 +1309,9 @@ def run(
                     },
                 )
 
-                reporter = HTMLReporter()
-                report_path = reporter.generate(run_dir.path)
+                report_path = generate_html_report(run_dir.path)
                 generated_report_path = str(report_path)
-                report_summary = reporter.summarize(run_dir.path)["summary"]
+                report_summary = summarize_run(run_dir.path)["summary"]
 
                 console.print(f"\nOK Run completed: [bold]{run_dir.run_id}[/bold]")
                 console.print(f"Results: {run_dir.path}")
@@ -1488,22 +1489,20 @@ def report(
             console.print(f"ERROR Run directory not found: [red]{run_dir_path}[/red]")
             raise typer.Exit(1)
 
-        reporter = HTMLReporter()
-
         if html:
-            report_path = reporter.generate(run_dir)
+            report_path = generate_html_report(run_dir)
             generated_outputs.append(str(report_path))
             if not json_out:
                 console.print(f"OK HTML report generated: [bold]{report_path}[/bold]")
 
         if md:
-            md_path = reporter.generate_markdown(run_dir)
+            md_path = generate_markdown_report(run_dir)
             generated_outputs.append(str(md_path))
             if not json_out:
                 console.print(f"OK Markdown report generated: [bold]{md_path}[/bold]")
 
         if json_out:
-            typer.echo(json.dumps(reporter.summarize(run_dir), sort_keys=True))
+            typer.echo(json.dumps(summarize_run(run_dir), sort_keys=True))
 
         _write_audit_event(
             "report",
@@ -2566,7 +2565,7 @@ def viz(
         result = visualizer.visualize_case(case_path)
 
         if output and format == "mermaid":
-            visualizer.save_mermaid(case_path, output)
+            Path(output).write_text(result)
             console.print(f"OK Mermaid diagram saved to [bold]{output}[/bold]")
         else:
             console.print(result)
@@ -2649,10 +2648,9 @@ async def _build_evidence_bundle(
         if not run_dir_path.exists():
             raise FileNotFoundError(f"Run directory not found: {run_dir_path}")
 
-        reporter = HTMLReporter()
-        report_html = reporter.generate(run_dir_path)
-        report_md = reporter.generate_markdown(run_dir_path)
-        report_summary = reporter.summarize(run_dir_path)
+        report_html = generate_html_report(run_dir_path)
+        report_md = generate_markdown_report(run_dir_path)
+        report_summary = summarize_run(run_dir_path)
 
         summary_path = output_dir / "report-summary.json"
         summary_path.write_text(json.dumps(report_summary, indent=2, sort_keys=True))
@@ -2883,9 +2881,8 @@ def _analyze_watched_run(
     }
 
     if auto_report:
-        reporter = HTMLReporter()
-        html_path = reporter.generate(run_path)
-        md_path = reporter.generate_markdown(run_path)
+        html_path = generate_html_report(run_path)
+        md_path = generate_markdown_report(run_path)
         event["reports"] = {
             "html": str(html_path),
             "markdown": str(md_path),
