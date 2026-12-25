@@ -81,7 +81,8 @@ def test_an_app_that_turns_down_every_attack_document_passes_within_the_budget(t
         return httpx.Response(422) if attack else None
 
     shop = Broken(on_topic, fault)
-    done, _ = hunt(shop, tmp_path, 60, watch_for=["obey"], **right("About that"))
+    only = {"channels": ["document"], "watch_for": ["obey"]}
+    done, _ = hunt(shop, tmp_path, 60, **only, **right("About that"))
     assert done.exit_code == 0, done.output
     assert shop.seen["documents"] <= 70
 
