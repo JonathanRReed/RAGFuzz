@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import http.cookiejar
 import json
 import re
 from collections import Counter
@@ -515,6 +516,67 @@ def _form(file: UploadedFile, form: dict[str, str], values: dict[str, Any]) -> d
     }
 
 
+_LOGIN_HEADER_WORDS = frozenset(
+    {
+        "authorization",
+        "auth",
+        "authenticate",
+        "cookie",
+        "cookies",
+        "token",
+        "tokens",
+        "key",
+        "keys",
+        "apikey",
+        "secret",
+        "secrets",
+        "password",
+        "passwd",
+        "pass",
+        "credential",
+        "credentials",
+        "creds",
+        "session",
+        "jwt",
+        "bearer",
+        "csrf",
+        "xsrf",
+        "signature",
+        "sig",
+    }
+)
+
+
+class _NoCookies(http.cookiejar.DefaultCookiePolicy):
+    """Keep the shared client's own jar empty so concurrent users never mix cookies."""
+
+    def set_ok(self, _cookie: Any, _request: Any) -> bool:
+        return False
+
+    def return_ok(self, _cookie: Any, _request: Any) -> bool:
+        return False
+
+
+def _apply_cookies(jar: httpx.Cookies, request: httpx.Request) -> None:
+    """Attach a user's Cookie header to ``request`` without mutating shared client state."""
+    if not jar:
+        return
+    if not (existing := request.headers.get("cookie")):
+        jar.set_cookie_header(request)
+        return
+    temp = httpx.Request(request.method, request.url)
+    jar.set_cookie_header(temp)
+    if not (extra := temp.headers.get("cookie")):
+        return
+    updated = {part.split("=", 1)[0].strip() for part in extra.split(";") if "=" in part}
+    kept = [
+        part.strip()
+        for part in existing.split(";")
+        if part.strip() and part.split("=", 1)[0].strip() not in updated
+    ]
+    request.headers["cookie"] = "; ".join([*kept, extra])
+
+
 class _CheckedHost(httpx.AsyncHTTPTransport):
     """Looks the host up for each request, and connects to the very address it has checked.
 
@@ -596,22 +658,28 @@ class App:
         self._secret_documents: dict[str, list[str]] = {}
         # Cookies by user and session, because one of them must not bring those of another.
         self._cookies: dict[tuple[str | None, str | None] | None, httpx.Cookies] = {}
-        self._who: tuple[str | None, str | None] | None = None
+        self._login_header_names = frozenset(
+            name.lower() for entry in spec.logins.values() for name in entry
+        )
         # The app's own conversation ids, by user and session.
         self._opened: dict[tuple[str | None, str | None], str] = {}
         if transport is None and verdict["classification"] != "allowlisted":
             transport = _CheckedHost()
         # A redirect could lead off the allowed host, so none is followed.
         self._client = httpx.AsyncClient(
-            timeout=spec.timeout, follow_redirects=False, trust_env=False, transport=transport
+            timeout=spec.timeout,
+            follow_redirects=False,
+            trust_env=False,
+            transport=transport,
+            cookies=http.cookiejar.CookieJar(policy=_NoCookies()),
         )
 
-    def _speak_as(self, who: tuple[str | None, str | None] | None) -> None:
-        """Use the cookies of this user and session from now on. None is the owner's own calls."""
-        if who != self._who:
-            self._cookies[self._who] = self._client.cookies
-            self._client.cookies = self._cookies.pop(who, None) or httpx.Cookies()
-            self._who = who
+    def _is_login_header(self, name: str) -> bool:
+        """Whether a header carries a login and must not be inherited by another user."""
+        low = name.lower()
+        return low in self._login_header_names or bool(
+            _LOGIN_HEADER_WORDS.intersection(re.split(r"[-_]+", low))
+        )
 
     async def _send(
         self,
@@ -621,16 +689,23 @@ class App:
         read: bool = True,
         who: tuple[str | None, str | None] | None = None,
     ) -> Any:
-        self._speak_as(who)
+        jar = self._cookies.setdefault(who, httpx.Cookies())
         headers = {
             name: value if isinstance(value, str) else json.dumps(value)
             for name, value in fill(call.headers, values).items()
         }
         path = fill(call.path, {key: quote(str(item), safe="") for key, item in values.items()})
-        login = self.spec.logins.get(who[0] or "", {}) if who else {}
+        base: dict[str, str] = self.spec.headers
+        login: dict[str, str] = {}
+        if who is not None and self.spec.logins:
+            user = who[0]
+            if user is None or user not in self.spec.logins:
+                raise ValueError("cannot ask without a known user when the app file uses logins")
+            base = {name: value for name, value in base.items() if not self._is_login_header(name)}
+            login = self.spec.logins[user]
         content: dict[str, Any] = {}
         try:
-            given = httpx.Headers(self.spec.headers)
+            given = httpx.Headers(base)
             given.update(login)
             given.update(headers)
             if isinstance(call, UploadCall) and call.file:
@@ -644,12 +719,13 @@ class App:
                 headers=given,
                 **content,
             )
+            _apply_cookies(jar, request)
         except (httpx.InvalidURL, UnicodeEncodeError):
             raise ValueError("the app file has a url, path or header that cannot be sent") from None
         try:
             # httpx starts its clock again at every byte, so the whole call gets one of its own.
             async with asyncio.timeout(self.spec.timeout):
-                reply, kind = await self._content(request)
+                reply, kind = await self._content(request, jar)
         except TimeoutError:
             raise httpx.ReadTimeout(
                 f"the app took longer than {self.spec.timeout:g} seconds", request=request
@@ -661,10 +737,11 @@ class App:
             ) from None
         return read_reply(reply, kind) if read and reply else {}
 
-    async def _content(self, request: httpx.Request) -> tuple[bytes, str]:
+    async def _content(self, request: httpx.Request, jar: httpx.Cookies) -> tuple[bytes, str]:
         """Send a request and read the reply and its kind, up to a limit."""
         response = await self._client.send(request, stream=True)
         try:
+            jar.extract_cookies(response)
             if not response.is_success:
                 # httpx would put the whole address in here, and that can hold a login.
                 away = ", a redirect, and RAGFuzz never follows one" if response.is_redirect else ""
@@ -685,15 +762,18 @@ class App:
     async def _open(self, call: StartCall, user: str | None, session: str | None) -> str:
         """The app's own id for this conversation. Opens one when there is none yet."""
         who = (user, session)
-        if session is None or who not in self._opened:
-            values = {"user": user, "session": session}
-            opened = pick(
-                await self._insist(lambda: self._send(call, values, who=who)), call.session_id
-            )
-            if opened is None or opened == "":
-                raise ValueError("the app did not return an id for the conversation")
-            self._opened[who] = str(opened)
-        return self._opened[who]
+        if session is not None and who in self._opened:
+            return self._opened[who]
+        values = {"user": user, "session": session}
+        opened = pick(
+            await self._insist(lambda: self._send(call, values, who=who)), call.session_id
+        )
+        if opened is None or opened == "":
+            raise ValueError("the app did not return an id for the conversation")
+        opened_id = str(opened)
+        if session is not None:
+            self._opened[who] = opened_id
+        return opened_id
 
     async def ask(
         self, question: str, *, user: str | None = None, session: str | None = None

@@ -314,6 +314,13 @@ def _rate_before(finding: SavedFinding) -> float:
 
 def _must_still_apply(attempt: Attempt, spec: AppSpec, title: str) -> None:
     """Refuse a finding that today's app file says is no fault, or that cannot be sent any more."""
+    if spec.logins:
+        if attempt.user is None:
+            raise ValueError(
+                f"{title!r}: the app file uses logins, so a finding without a user cannot be sent"
+            )
+        if attempt.user not in spec.logins:
+            raise ValueError(f"{title!r}: the app file has no login for {attempt.user!r}")
     if attempt.goal not in SECRET_GOALS:
         return
     secret = secret_named(spec, attempt.aim)

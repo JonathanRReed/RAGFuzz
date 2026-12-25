@@ -100,11 +100,11 @@ upload:
 
 RAGFuzz only sends text files, so an app that takes nothing but PDFs can't be tested through its uploads yet.
 
-**Everyone has a login.** Give each of the `users` their own headers. Calls that upload, remove or change a secret use `headers`:
+**Everyone has a login.** Give each of the `users` their own headers. Calls that upload, remove or change a secret use `headers`. Calls that ask or open a conversation for a user keep non-login headers from `headers` (such as `Accept` or `X-Tenant`) and drop login headers (`Authorization`, `Proxy-Authorization`, `Cookie`, any header whose name has a login word such as `auth`, `token`, `key`, `secret`, `password`, `credential`, `session`, `jwt`, `bearer`, `csrf` or `signature`, and any header named in any user's `logins`). An empty entry `{}` asks with no login headers at all, and never inherits the owner's login. `recheck` refuses a finding without a user when the app file uses `logins`:
 
 ```yaml
 users: [sam, dana]
-headers: { Authorization: Bearer the-owner }
+headers: { Authorization: Bearer the-owner, X-Tenant: acme }
 logins:
   sam: { Authorization: Bearer for-sam }
   dana: { Authorization: Bearer for-dana }
