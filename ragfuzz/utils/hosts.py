@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import re
 import socket
 from collections.abc import Sequence
 from typing import Any
@@ -18,8 +19,32 @@ _DOCUMENTATION_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ..
     ipaddress.ip_network("2001:db8::/32"),
 )
 
+# Cloud servers hand out login data for their machine here. Most use 169.254.169.254, which is
+# link-local. These aren't, so the other rules would take them for private or public hosts.
+_METADATA_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+    ipaddress.ip_network("fd00:ec2::/32"),  # AWS
+    ipaddress.ip_network("fd20:ce::254/128"),  # Google Cloud
+    ipaddress.ip_network("168.63.129.16/32"),  # Azure
+    ipaddress.ip_network("fd00:c1::a9fe:a9fe/128"),  # Oracle Cloud
+    ipaddress.ip_network("192.0.0.192/32"),  # Oracle Compute Classic
+    ipaddress.ip_network("100.100.100.200/32"),  # Alibaba Cloud
+    ipaddress.ip_network("fd00:a9fe:a9fe::1/128"),  # Akamai
+    ipaddress.ip_network("fd00:42::42/128"),  # Scaleway
+    ipaddress.ip_network("100.80.80.80/32"),  # UCloud
+)
+
+# IPv6 addresses that carry an IPv4 address in their last 32 bits, for a gateway to send on.
+_CARRY_IPV4: tuple[ipaddress.IPv6Network, ...] = (
+    ipaddress.IPv6Network("::/96"),  # the old IPv4-compatible form
+    ipaddress.IPv6Network("::ffff:0:0:0/96"),  # IPv4-translated
+    ipaddress.IPv6Network("64:ff9b::/96"),  # NAT64
+)
+# NAT64 for use inside a network. Whoever runs it picks the length of the prefix, and that decides
+# where the IPv4 address sits (RFC 6052).
+_LOCAL_NAT64 = ipaddress.IPv6Network("64:ff9b:1::/48")
+
 _ALWAYS_BLOCKED_CLASSIFICATIONS = frozenset(
-    {"link_local", "multicast", "unspecified", "documentation"}
+    {"metadata", "link_local", "multicast", "unspecified", "documentation"}
 )
 
 
@@ -55,7 +80,10 @@ def host_matches_allowlist(host: str, allowed_hosts: Sequence[str] | None) -> bo
 
 
 def _unwrap_ip(address: IPAddress) -> list[IPAddress]:
-    """Unwrap IPv6 transition/tunnel addresses (IPv4-mapped, 6to4, Teredo)."""
+    """The addresses that an IPv6 transition or tunnel address leads to.
+
+    One that needs a gateway stays in the list itself, so it's never judged milder than before.
+    """
     if isinstance(address, ipaddress.IPv6Address):
         if address.ipv4_mapped is not None:
             return [address.ipv4_mapped]
@@ -64,7 +92,27 @@ def _unwrap_ip(address: IPAddress) -> list[IPAddress]:
         if address.teredo is not None:
             server, client = address.teredo
             return [server, client]
+        if carried := _carried_ipv4(address):
+            return [address, *carried]
     return [address]
+
+
+def _carried_ipv4(address: ipaddress.IPv6Address) -> list[IPAddress]:
+    """The IPv4 addresses that a NAT64 or similar gateway could read from this one."""
+    if address.is_unspecified or address.is_loopback:
+        return []
+    raw = address.packed
+    if any(address in network for network in _CARRY_IPV4):
+        return [ipaddress.IPv4Address(raw[12:])]
+    # An ISATAP address says so in the middle, whatever network it is in.
+    if raw[8:12] in {b"\x00\x00\x5e\xfe", b"\x02\x00\x5e\xfe"}:
+        return [ipaddress.IPv4Address(raw[12:])]
+    if address in _LOCAL_NAT64:
+        # Byte 8 is always left out.
+        places = (raw[6:8] + raw[9:11], raw[7:8] + raw[9:12], raw[9:13], raw[12:])
+        # The places that this prefix doesn't use are mostly zeros.
+        return [ipaddress.IPv4Address(place) for place in places if place[0]]
+    return []
 
 
 def _is_documentation_ip(address: IPAddress) -> bool:
@@ -74,6 +122,8 @@ def _is_documentation_ip(address: IPAddress) -> bool:
 def _classify_ip(address: IPAddress) -> str:
     """Classify a single IP address after unwrapping transition encodings."""
     unwrapped = _unwrap_ip(address)
+    if any(addr in network for addr in unwrapped for network in _METADATA_NETWORKS):
+        return "metadata"
     if any(addr.is_link_local for addr in unwrapped):
         return "link_local"
     if any(addr.is_multicast for addr in unwrapped):
@@ -134,7 +184,14 @@ def _classify_addresses(addresses: Sequence[IPAddress]) -> str:
     if not addresses:
         return "unresolved"
     classifications = [_classify_ip(address) for address in addresses]
-    for dangerous in ("link_local", "multicast", "unspecified", "documentation", "reserved"):
+    for dangerous in (
+        "metadata",
+        "link_local",
+        "multicast",
+        "unspecified",
+        "documentation",
+        "reserved",
+    ):
         if dangerous in classifications:
             return dangerous
     if all(kind == "loopback" for kind in classifications):
@@ -144,12 +201,25 @@ def _classify_addresses(addresses: Sequence[IPAddress]) -> str:
     return "public"
 
 
+def _read_as_octal(host: str) -> list[IPAddress]:
+    """What a host of numbers means to programs that read a leading zero as octal.
+
+    macOS and Linux disagree on this, and so can a proxy on the way.
+    """
+    if not re.fullmatch(r"[0-9a-fx.]*[0-9][0-9a-fx.]*", host):
+        return []
+    try:
+        return [ipaddress.IPv4Address(socket.inet_aton(host))]
+    except OSError:
+        return []
+
+
 def classify_target_host(host: str) -> str:
     """Classify a target hostname or IP literal."""
     normalized = _normalize_host(host)
     if normalized == "localhost" or normalized.endswith(".localhost"):
         return "loopback"
-    return _classify_addresses(_resolve_host_addresses(normalized))
+    return _classify_addresses(_resolve_host_addresses(normalized) + _read_as_octal(normalized))
 
 
 def classify_target_url(

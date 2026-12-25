@@ -49,7 +49,7 @@ The evidence directory should include:
 
 - Keep the demo on `127.0.0.1` unless the network is trusted.
 - Do not run poison-mode tests against systems without explicit permission.
-- Use `--allow-public-target` only for intentional public or link-local targets.
+- Use `--allow-public-target` only for intentional public targets. It doesn't open link-local or cloud metadata addresses.
 - Use `--allowed-host` on `run`, `replay`, and `target-check` for approved internal enterprise targets outside loopback or private IP ranges.
 - Pass `--fail-on-findings` on `ragfuzz run` in CI gates to exit 2 whenever a finding lands, and `--fail-on-regression` on `compare` or `watch` to gate regressions.
 - Use `ragfuzz minimize` to shrink long failing prompts before sharing replay cases, and review all reports before sharing externally.
