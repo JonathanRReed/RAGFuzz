@@ -78,7 +78,7 @@ AllowPublicTargetOption = Annotated[
     bool,
     typer.Option(
         "--allow-public-target",
-        help="Allow public hosts (link-local and metadata endpoints stay blocked).",
+        help="Allow public hosts, but not link-local or metadata addresses.",
     ),
 ]
 AllowedHostOption = Annotated[
