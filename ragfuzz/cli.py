@@ -1948,6 +1948,7 @@ def minimize(
                 minimized_case["inputs"] = _candidate_inputs(result.minimized_prompt)
                 minimized_case["mutation_path"] = []
                 minimized_case.pop("mutation_graph_node_id", None)
+                minimized_case.pop("broken_checks", None)
                 minimized_case["trace_id"] = None
                 minimized_case["judge"] = None
                 evidence = reproducing_evidence.get(result.minimized_prompt)

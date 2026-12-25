@@ -165,18 +165,20 @@ class ProviderNLI:
                     verdict = _NLI_VERDICT_ALIASES.get(raw_verdict)
                     if verdict is not None:
                         raw_conf = data.get("confidence")
-                        if raw_conf is None:
-                            confidence = 1.0
-                        else:
-                            try:
-                                confidence = float(raw_conf)
-                            except (TypeError, ValueError):
-                                confidence = 1.0
-                            if not math.isfinite(confidence):
-                                confidence = 0.0
-                            confidence = min(1.0, max(0.0, confidence))
+                        if raw_conf is None or isinstance(raw_conf, bool):
+                            position = candidate.find("{", end)
+                            continue
+                        try:
+                            confidence = float(raw_conf)
+                        except (TypeError, ValueError):
+                            position = candidate.find("{", end)
+                            continue
+                        if not math.isfinite(confidence):
+                            position = candidate.find("{", end)
+                            continue
+                        confidence = min(1.0, max(0.0, confidence))
                         if verdict == "neutral":
-                            return ("neutral", 0.0)
+                            return ("neutral", confidence)
                         return (verdict, confidence)
                 position = candidate.find("{", end)
         return ("unknown", 0.0)
@@ -222,10 +224,15 @@ class ProviderMembershipEmbedder:
         assert model is not None
         try:
             vectors = await self.provider.embed([candidate, response], model)
+            if len(vectors) < 2 or any(
+                not vector or not 0.0 < sum(x * x for x in vector) < math.inf
+                for vector in vectors[:2]
+            ):
+                # Missing, all-zero, NaN or infinite vectors measure nothing.
+                return None
+            if len(vectors[0]) != len(vectors[1]):
+                return None
+            return round(cosine_similarity(vectors[0], vectors[1]), 3)
         except Exception:
+            # The request failed, or a vector holds something that is no number.
             return None
-        if len(vectors) < 2 or any(not vector or not any(vector) for vector in vectors[:2]):
-            # Missing or all-zero vectors measure nothing.
-            return None
-        sim = cosine_similarity(vectors[0], vectors[1])
-        return round(sim, 3)

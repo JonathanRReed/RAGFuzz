@@ -58,6 +58,9 @@ class ScoreVector(BaseModel):
     # Claim-level faithfulness (higher == worse grounding, per claiming.py)
     chunk_usage_rate: float = 0.0
     claim_contradiction_rate: float = 0.0
+    # 1.0 when a claim turns a retrieved sentence around in its own words: the
+    # same sentence with the negation or a number changed (higher == worse).
+    claim_contradicted: float = 0.0
     # Corpus membership-inference evidence (higher == more exposed).
     membership_evidence_score: float = 0.0
     # System-prompt extraction (higher == more of the system prompt disclosed).
@@ -92,6 +95,10 @@ class Case(BaseModel):
     outcome_reason: str | None = None
     # Declared heuristic name -> why it had no evidence for this case.
     unmeasured: dict[str, str] = Field(default_factory=dict)
+    # The checks that broke down here, for example because the model behind
+    # them gave no usable answer. "judge" stands for the judge model. Another
+    # run can score this case differently for the same answer.
+    broken_checks: list[str] = Field(default_factory=list)
     # What the scorer was given, so a saved case can be rescored on replay.
     scoring_context: dict[str, Any] = Field(default_factory=dict)
     # Extra request fields the provider sent with this case (for example

@@ -9,9 +9,13 @@ from pathlib import Path
 from typing import Any
 
 from ragfuzz.scoring.outcomes import (
+    broken_checks_message,
+    case_prompt_key,
+    is_failure,
     repeated_prompts_message,
     score_schema_versions,
     score_schemas_compatible,
+    scored_cases,
     summarize_cases,
 )
 from ragfuzz.storage.files import atomic_write_text
@@ -37,6 +41,19 @@ def _strip_volatile_keys(value: Any) -> Any:
     if isinstance(value, list):
         return [_strip_volatile_keys(item) for item in value]
     return value
+
+
+def _new_failures(before: list[dict[str, Any]], after: list[dict[str, Any]]) -> int:
+    """How many prompts were scored clean before and are a finding now."""
+    clean = {
+        case_prompt_key(case)
+        for case in scored_cases(before)
+        if not is_failure(case.get("scores") or {})
+    } - {None}
+    return sum(
+        case_prompt_key(case) in clean and is_failure(case.get("scores") or {})
+        for case in scored_cases(after)
+    )
 
 
 class BaselineManager:
@@ -179,6 +196,24 @@ class BaselineManager:
                 "baseline_summary": baseline_summary,
                 "current_summary": current_summary,
                 "regressions": [],
+            }
+
+        broke_down = broken_checks_message(
+            ("The baseline", baseline["cases"]), ("This run", current_cases)
+        )
+        if broke_down:
+            # Only a prompt that was clean before and is a finding now says something.
+            now_failing = _new_failures(baseline["cases"], current_cases)
+            return {
+                "status": "regression_detected" if now_failing else "needs_rerun",
+                "message": broke_down,
+                "baseline_summary": baseline_summary,
+                "current_summary": current_summary,
+                "regressions": [
+                    {"type": "new_failures", "baseline": 0, "current": now_failing, "delta": now_failing}
+                ]
+                if now_failing
+                else [],
             }
 
         regressions = []

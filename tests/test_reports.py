@@ -361,6 +361,13 @@ def test_errored_and_unevaluated_cases_render_na_not_green_low_severity() -> Non
     assert "| case-not-eval | not_evaluated | N/A | N/A | N/A | N/A | N/A | N/A |" in md
 
 
+def test_an_old_case_with_every_score_of_its_time_passes_nothing_by_itself() -> None:
+    from ragfuzz.reports.data import _DETECTOR_METRICS, _NEW_IN_SCHEMA_6
+
+    old = {name: 0.0 for name in _DETECTOR_METRICS if name not in _NEW_IN_SCHEMA_6}
+    data = build_report_data({"run_id": "r"}, [{"case_id": "c1", "outcome": "scored", "scores": old}])
+    assert {row["status"] for row in data["owasp_mapping"]} == {"not_tested"}
+
 @pytest.mark.parametrize(
     ("judge", "head"),
     [

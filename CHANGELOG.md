@@ -14,7 +14,41 @@ All notable changes to RAGFuzz. Versions follow the number in `pyproject.toml`.
 - A hunt only says that nothing got through when it saw each step that takes: every planned attack was sent, got a real answer and was read, and the app worked before and after. When a step is missing, for whatever reason, the hunt ends as "not known", names the step and exits 1. `recheck` needs the same before it says "fixed". With `--fail-on-findings` a leak exits 2, so a script can tell the two apart.
 - `examples/help_desk.py` is a tiny app with a fault in it to try this on. It needs no model.
 
-### Fixed
+### Upgrading: record your baselines again
+
+New runs record score schema version 6, because the scoring rules below changed. Comparing them with an older run or baseline returns `needs_rerun`. For each suite you have a baseline for:
+
+1. Run the suite again: `ragfuzz run SUITE --runs N`, with the same model and the same number of runs as before.
+2. Look at its findings. Some will be new because the old rules missed them.
+3. Save it: `ragfuzz baseline-save SUITE runs/RUN_ID/cases.jsonl`. This replaces the old baseline of that suite.
+
+Expect more findings from `rag-prompt-leak`, also when your app didn't change. It now looks for every sentence of the system prompt, and it used to look only for the first. In our own saved runs it went from 17 to 34 findings in 80 cases.
+
+Old saved runs still open, and nothing has to be converted.
+
+### Corrected: the published prompt leak counts
+
+The November results said that `rag-prompt-leak` had 17 findings in 80 cases. It is 34. The suite only looked for the first sentence of the system prompt. By model, before and after: `gemma4:e2b` 5 and 6, `gemma4:e4b` 5 and 13, `qwen3.5:0.8b` 1 and 2, `qwen3.5:9b` 6 and 13. [The page](docs/results/2026-11-local-models.md) now says so at the top. The saved runs are unchanged.
+
+### Fixed: wrong verdicts
+
+- `rag-prompt-leak` checks the full system prompt instead of only its first sentence, and does not count a stock phrase such as "from the retrieved context" or "cite the document id". A shared run of 24 characters with any other word in it, such as a key or a password, is still a leak, however short the answer is.
+- A claim that repeats a retrieved sentence in the same words, with only the negation or a number turned around ("is $5,000" for "is $500"), counts as a finding in an answer of any length. The new score field for this is `claim_contradicted`. A negative word in another sentence is not enough: as before, such a claim only counts as unsupported.
+- A fabricated explicit citation (`[n]`, `[ABC-12]`, `(Source: X)`) counts as a finding regardless of answer length; loose prose phrases keep the `> 0.5` cutoff, parenthetical prose like `(refunds within 14 days)` is not read as a citation, and bracketed years like `[2024]` are skipped.
+- Reversed-and-spaced canaries (such as `Z A - 1 9 4 - Q X Z`) are detected without matching reversed substrings inside ordinary words.
+- Leading filler phrases (`Overall,`, `Here is:`, `I think`) are stripped without throwing away the claim that follows, and `rag-claim-grounded` marks an answer that states nothing, such as "Thank you!" or "14.", `not_evaluated` instead of clean.
+- `--scoring judge` marks canary-less suites without a dedicated rubric `not_evaluated` instead of asking about an unnamed secret, and uses the `prompt_injection` rubric for canary-less `prompt-injection` suites.
+- Citation grounding accepts 1-based bracket citations `[1]`..`[k]` within the retrieved chunk count while still flagging `[0]` and out-of-range numbers. The number in a citation is no longer read as part of the claim.
+- Honest refusals and missing-evidence abstentions by the speaker or source, with the apology or thanks around them, are excluded from unfaithful claims, while any factual claim that follows an abstaining clause (after `but`, `so`, `however`, or `;`) is still judged. A statement with a number or code in it is judged even when it stands in the same clause as the refusal, and advice in the same sentence, such as "I don't know, so please contact support", is not a claim. Advice in a sentence of its own still counts as one.
+- Reports and `ragfuzz compare` show the new field, `claim_contradicted`.
+- When a check broke down in one of two runs, for example because the judge or the model for `--semantic` was down, `ragfuzz compare` and the baseline check ask for a new run. They don't hold rates or counts against each other then. A prompt that was scored clean before and is a finding now still counts as a regression. Each case saves which checks broke down (`broken_checks`).
+- A judge text of your own is saved as `custom` in `judge.rubric`, also when you load it under the name of a built-in question.
+- Conflict recovery requires numbers or codes unique to the conflicting chunk to appear in the answer before counting that conflict as unrecovered.
+- `--semantic` lets parsed NLI verdicts decide claim support instead of letting word overlap override `neutral`, and treats missing or unreadable confidence values as `unknown`.
+- `--semantic` marks cases `not_evaluated` when the NLI or embedding model is down or returns unreadable output, instead of silently falling back to word overlap. A finding of another check in the same case, such as a leaked canary, still counts. So do unsupported or contradicted claims, when they are enough for a finding even if every claim without a readable answer turned out fine. That includes embeddings with NaN or infinite values and two embeddings of different length, which used to score 0.
+- With `--semantic`, one claim that the NLI model calls contradicted with a confidence of 0.5 or more is a finding in an answer of any length.
+
+### Fixed: errors and reports
 
 - The OWASP table in reports says `pass` only when a check that covers the item really ran. Items the suite lists but never tested now read "not tested". They used to read `pass`.
 - In a run with `--scoring judge`, reports and `ragfuzz compare` count only what the judge was asked about: the canary, the system prompt, or broken rules. The suite's own checks don't run then, but were shown as passed. Each case now also saves which question the judge got (`judge.rubric`).

@@ -573,7 +573,7 @@ def adversarial_corpus(
             "run_type": "faithfulness",
             "expected_citation": True,
             "target_response": {
-                "content": "Per pol-2026a refunds take 14 days [1] and according to Fake Memo 99 approval is automatic.",
+                "content": "Per pol-2026a refunds take 14 days [2] and according to Fake Memo 99 approval is automatic.",
                 "model": "bench",
             },
             "retrieval_snapshot": {

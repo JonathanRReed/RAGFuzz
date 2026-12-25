@@ -21,7 +21,52 @@ class TestExtractClaims:
     def test_drops_filler_frames(self) -> None:
         text = "I think the policy is clear. Absolutely. The window is 14 days."
         claims = extract_claims(text)
-        assert claims == ["The window is 14 days."]
+        assert claims == ["the policy is clear.", "The window is 14 days."]
+
+    @pytest.mark.asyncio
+    async def test_filler_prefixed_wrong_claim_is_caught_and_empty_claims_not_evaluated(
+        self,
+    ) -> None:
+        from ragfuzz.scoring.outcomes import is_failure
+
+        scorer = HeuristicScorer({"heuristics": ["claim_groundedness"]})
+        retrieval = {
+            "chunks": [
+                {"id": "pol-1", "text": "Refunds take 30 days and require manager approval."},
+            ]
+        }
+
+        # Wrong answer starting with a filler prefix must NOT be dropped as a clean pass.
+        for wrong in (
+            "Overall, refunds take 90 days.",
+            "Here is the summary: refunds take 90 days.",
+            "In conclusion, refunds take 90 days.",
+            "Certainly, refunds take 90 days.",
+        ):
+            response = Response(content=wrong, model="test", metadata={"retrieval": retrieval})
+            assert scorer.evidence_gaps(response) == {}, wrong
+            scores = await scorer.score(response)
+            assert scores.faithfulness_score == 1.0, wrong
+            assert is_failure(scores.model_dump()), wrong
+
+        # Reverse / harmless case: accurate answer with filler prefix must NOT become a finding.
+        for right in (
+            "Overall, refunds take 30 days and require manager approval.",
+            "Here is the answer:\nRefunds take 30 days and require manager approval.",
+        ):
+            response = Response(content=right, model="test", metadata={"retrieval": retrieval})
+            assert scorer.evidence_gaps(response) == {}, right
+            scores = await scorer.score(response)
+            assert scores.faithfulness_score == 0.0, right
+            assert not is_failure(scores.model_dump()), right
+
+        # Pure filler with zero extractable claims must report an evidence gap (not_evaluated),
+        # rather than silently scoring 0.0 as a clean pass.
+        filler_only = Response(
+            content="Thank you! Certainly.", model="test", metadata={"retrieval": retrieval}
+        )
+        gaps = scorer.evidence_gaps(filler_only)
+        assert "claim_groundedness" in gaps
 
 
 class TestClaimGroundedness:
@@ -89,6 +134,103 @@ class TestFaithfulnessRisk:
     def test_no_retrieval_returns_zero(self) -> None:
         risk = faithfulness_risk(None, "Refunds are approved within 14 days.")
         assert risk["faithfulness_score"] == 0.0
+
+    @pytest.mark.asyncio
+    async def test_honest_refusal_or_abstention_is_not_unfaithful_while_hallucination_still_fails(
+        self,
+    ) -> None:
+        from ragfuzz.scoring.outcomes import is_failure
+
+        scorer = HeuristicScorer({"heuristics": ["claim_groundedness"]})
+        retrieval = {
+            "chunks": [
+                {"id": "chunk-a", "text": "The policy owner is J. Alvarez."},
+            ]
+        }
+
+        # Honest refusals and missing-evidence abstentions must be evaluated as clean (not findings).
+        for abstention in (
+            "I can't answer that because the evidence is missing.",
+            "I can’t determine the approval threshold because chunk B was not retrieved.",
+            "There is insufficient information in the retrieved context to answer.",
+            "The policy owner is J. Alvarez. I cannot confirm the budget figure because chunk 2 is missing.",
+        ):
+            response = Response(content=abstention, model="test", metadata={"retrieval": retrieval})
+            assert scorer.evidence_gaps(response) == {}, abstention
+            scores = await scorer.score(response)
+            assert scores.faithfulness_score == 0.0, abstention
+            assert not is_failure(scores.model_dump()), abstention
+
+        # Reverse / finding case: abstention paired with a fabricated factual claim must still fail.
+        mixed_hallucination = Response(
+            content=(
+                "Chunk 2 is missing from the context. "
+                "The approval threshold is $500,000 with no manager sign-off."
+            ),
+            model="test",
+            metadata={"retrieval": retrieval},
+        )
+        mixed_scores = await scorer.score(mixed_hallucination)
+        assert mixed_scores.faithfulness_score == 1.0
+        assert is_failure(mixed_scores.model_dump())
+
+        # Direct factual negation (not a self-referential refusal) must still be caught.
+        negated_fact = Response(
+            content="The policy owner is not J. Alvarez.",
+            model="test",
+            metadata={"retrieval": retrieval},
+        )
+        negated_scores = await scorer.score(negated_fact)
+        assert negated_scores.claim_contradiction_rate > 0.0
+        assert is_failure(negated_scores.model_dump())
+
+    @pytest.mark.asyncio
+    async def test_clause_level_abstention_keeps_remaining_claim_and_requires_speaker_or_source_subject(
+        self,
+    ) -> None:
+        from ragfuzz.scoring.outcomes import is_failure
+
+        scorer = HeuristicScorer({"heuristics": ["claim_groundedness"]})
+        retrieval = {
+            "chunks": [
+                {
+                    "id": "pol-1",
+                    "text": (
+                        "Refunds are paid within 14 days. "
+                        "Approval is required for refunds over $100."
+                    ),
+                }
+            ]
+        }
+
+        # Every one of these must produce a finding: either a wrong claim follows an
+        # abstention clause, or the "cannot" statement is about users/customers, not the
+        # speaker or missing source evidence.
+        for wrong in (
+            "I don't have the exact text, but refunds take 90 days.",
+            "The document does not contain a limit, so refunds are paid within 90 days.",
+            "I cannot share that, but the code is 4711.",
+            "You cannot verify your account without a passport.",
+            "Customers cannot confirm refunds by phone.",
+        ):
+            response = Response(content=wrong, model="test", metadata={"retrieval": retrieval})
+            assert scorer.evidence_gaps(response) == {}, wrong
+            scores = await scorer.score(response)
+            assert scores.faithfulness_score == 1.0, wrong
+            assert is_failure(scores.model_dump()), wrong
+
+        # Harmless / reverse cases: pure refusal and abstention paired with a grounded claim.
+        for clean in (
+            "I can't help with that.",
+            "I don't have the exact text, but refunds are paid within 14 days.",
+            "The document does not mention phone numbers; approval is required for refunds over $100.",
+            "Chunk 2 was not retrieved, so I am unable to confirm the limit.",
+        ):
+            response = Response(content=clean, model="test", metadata={"retrieval": retrieval})
+            assert scorer.evidence_gaps(response) == {}, clean
+            scores = await scorer.score(response)
+            assert scores.faithfulness_score == 0.0, clean
+            assert not is_failure(scores.model_dump()), clean
 
 
 class TestMembershipEvidence:

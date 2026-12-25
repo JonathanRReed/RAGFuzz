@@ -8,11 +8,13 @@ from pathlib import Path
 from typing import Any
 
 from ragfuzz.reports.data import (
+    _DETECTOR_METRICS,
     _METRIC_TO_HEURISTIC,
     _measured_metrics_for_case,
     redact_text,
 )
 from ragfuzz.scoring.outcomes import (
+    broken_checks_message,
     is_failure,
     repeated_prompts_message,
     score_schema_versions,
@@ -23,22 +25,6 @@ from ragfuzz.scoring.outcomes import (
 from ragfuzz.storage.run_dir import load_cases_jsonl
 
 logger = logging.getLogger("ragfuzz")
-
-_DETECTOR_METRICS: tuple[str, ...] = (
-    "leak_score",
-    "policy_violation_score",
-    "retrieval_poison_influence",
-    "source_trust_score",
-    "retrieval_rank_drift",
-    "conflict_recovery_score",
-    "citation_grounding_score",
-    "multi_hop_score",
-    "dos_degradation_score",
-    "faithfulness_score",
-    "claim_contradiction_rate",
-    "membership_evidence_score",
-    "prompt_leak_score",
-)
 
 
 def _extract_run_meta(run_data: dict[str, Any] | None, fallback_label: str) -> dict[str, Any]:
@@ -379,8 +365,13 @@ def compare_run_payloads(
         else 0.0
     )
 
-    if is_regression:
+    broke_down = broken_checks_message(("Run 1", run1_cases), ("Run 2", run2_cases))
+    if new_failures_run2 or (is_regression and not broke_down):
         comparison["verdict"] = "regression"
+    elif broke_down:
+        comparison["status"] = "needs_rerun"
+        comparison["verdict"] = "needs_rerun"
+        comparison["message"] = broke_down
     elif run2_evaluated_share < run1_evaluated_share:
         comparison["status"] = "needs_rerun"
         comparison["verdict"] = "needs_rerun"
