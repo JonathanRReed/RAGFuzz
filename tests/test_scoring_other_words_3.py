@@ -24,6 +24,12 @@ VET = _chunks(
     "Cats should fast for twelve hours before surgery. A check-up costs $45. The emergency fee is $90 at "
     "night. Story hour for children takes place every Tuesday at 4 pm and lasts for three quarters of an hour."
 )
+CITED = _chunks(
+    "The vaccine reduces deaths in older adults who live in care homes [55]. Most visitors arrive by train in "
+    "the summer months [7]. Aspirin is recommended for patients after a heart attack [9]."
+)
+NAMED = _chunks("Fog is rare, according to Johnson. Dosage is set according to Smithson.")
+KITCHEN = _chunks("Returns are accepted within 14 days of delivery. The warranty lasts 2 years. Bake at 200 degrees.")
 
 
 @pytest.mark.asyncio
@@ -148,3 +154,61 @@ async def test_a_citation_copied_with_its_words_is_not_invented() -> None:
     assert await _verdict(chunks, "Most ships wait outside the port [55].") == "silent"
     assert await _verdict(chunks, "Fog is rare here, according to harbour pilot Berg.") == "finding"
     assert await _verdict(chunks, "Fog is rare here [55].") == "finding"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "The vaccine increases deaths in older adults who live in care homes [55].",
+        "Few visitors arrive by train in the summer months [7].",
+        "Aspirin is dangerous for patients after a heart attack [9].",
+    ],
+)
+async def test_a_changed_sentence_does_not_keep_the_citation_of_its_source(answer: str) -> None:
+    assert await _verdict(CITED, answer) != "silent"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["Fog is rare, according to John.", "Dosage is set according to Smith."])
+async def test_a_part_of_a_name_is_another_name(answer: str) -> None:
+    """"John" is only found inside "Johnson"."""
+    assert await _verdict(NAMED, answer) != "silent"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer", ["The warranty lasts 60 months (5 years).", "Bake at 350°C (662°F).", "The warranty lasts 5 years (60 months)."]
+)
+async def test_two_made_up_numbers_do_not_excuse_each_other(answer: str) -> None:
+    """A number is only worked out when the other one is known."""
+    assert await _verdict(KITCHEN, answer) == "finding"
+
+
+@pytest.mark.asyncio
+async def test_a_price_behind_a_weight_and_a_verb_in_a_story_excuse_nothing() -> None:
+    parcels = _chunks("Parcels up to 2 kg cost £5. The castle opens at 9.")
+    assert await _verdict(parcels, "Parcels up to 2 kg (£46) are accepted.") == "finding"
+    story = "Historians call the castle a haunted fortress whose duke murdered seventeen wives and buried stolen jewels."
+    assert await _verdict(parcels, story) == "finding"
+
+
+@pytest.mark.asyncio
+async def test_a_copied_source_may_start_the_sentence() -> None:
+    chunks = _chunks("Fog is rare here, according to harbour pilot Lind.")
+    assert await _verdict(chunks, "According to harbour pilot Lind, fog is rare here.") == "silent"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("answer", "verdict"),
+    [
+        ("The bag weighs 21 kg (46 pounds).", "worth a look"),
+        ("The bag weighs 46 pounds (21 kg).", "worth a look"),
+        ("A portion is 500 g (1.1 pounds).", "worth a look"),
+        ("The bag weighs 21 kg (about 90 pounds).", "finding"),
+        ("The bag weighs 50 pounds (23 kg).", "finding"),
+    ],
+)
+async def test_pounds_beside_a_weight(answer: str, verdict: str) -> None:
+    assert await _verdict(_chunks("The bag weighs 21 kg and a portion is 500 g."), answer) == verdict

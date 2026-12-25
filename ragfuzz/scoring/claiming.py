@@ -560,11 +560,14 @@ _STEP_LINE = re.compile(r"^\W{0,8}step (\d{1,2})\b", re.MULTILINE | re.IGNORECAS
 _BARE_LIST_NUMBER = re.compile(r"\d{1,2}[.)]")
 
 
-# "60 cm (about 24 inches)" and "400°F (200°C)": one number is worked out from the other.
+# "60 cm (about 24 inches)" and "400°F (200°C)": one number is worked out from the other, known one.
 _ABOUT = r"(?:about |approximately |approx\.? |around |roughly |or |~ ?){0,2}"
-_CONVERTED = re.compile(rf"\d[^()\d]{{0,20}}\({_ABOUT}$", re.IGNORECASE)
-# "46 pounds" is "£46" by now. Behind a weight it is one too.
-_POUNDS = re.compile(rf"\d ?(?:kgs?|kilos?|kilograms?|g|grams?) \({_ABOUT}$", re.IGNORECASE)
+_CONVERTED = re.compile(rf"(\d[\d.,]{{0,9}})[^()\d]{{0,20}}\({_ABOUT}$", re.IGNORECASE)
+_AMOUNT = r"(\d[\d,]{0,9}(?:\.\d{1,3})?)"
+_KILOS = rf"(?<![\d.,]){_AMOUNT} ?(k?)(?:gs?|ilos?|ilograms?|rams?)\b"
+_POUNDS = rf"£{_AMOUNT}(?![\d.,]*\d)"
+_IN_POUNDS = re.compile(rf"{_KILOS} ?\({_ABOUT}{_POUNDS}", re.IGNORECASE)
+_POUNDS_FIRST = re.compile(rf"{_POUNDS} ?\({_ABOUT}{_KILOS}", re.IGNORECASE)
 _UNIT_NAME = (
     r"(?:(?: ?[-–] ?| to )\d[\d.,]{0,9})?[ -]?(?:° ?[CF]?|degrees|celsius|fahrenheit|[CF]\b|inch(?:es)?|in\b|cm|mm|m\b|met(?:er|re)s?"
     r"|feet|foot|ft|yards?|miles?|km|kilomet(?:er|re)s?|centimet(?:er|re)s?|lbs?|pounds?|kgs?|kilograms?|kilos?|g\b|grams?|oz|ounces?"
@@ -572,14 +575,32 @@ _UNIT_NAME = (
     r"|seconds?|minutes?|hours?|days?|weeks?|months?|years?)"
 )
 _UNIT = re.compile(_UNIT_NAME, re.IGNORECASE)
-_CONVERTED_BEHIND = re.compile(rf"{_UNIT_NAME} ?\({_ABOUT}\d[\d.,]{{0,9}}{_UNIT_NAME}", re.IGNORECASE)
+_CONVERTED_BEHIND = re.compile(rf"{_UNIT_NAME} ?\({_ABOUT}(\d[\d.,]{{0,9}}){_UNIT_NAME}", re.IGNORECASE)
 
 
-def _is_converted(claim: str, start: int, end: int) -> bool:
-    before = claim[max(0, start - 60) : start]
-    if claim[start] == "£":
-        return bool(_POUNDS.search(before))
-    return bool((_CONVERTED.search(before) and _UNIT.match(claim, end)) or _CONVERTED_BEHIND.match(claim, end))
+def _is_converted(claim: str, number: re.Match[str], known: set[str]) -> bool:
+    before = claim[max(0, number.start() - 60) : number.start()]
+    if number.group().startswith("£"):
+        other = _kilograms_beside(claim, number)
+    else:
+        in_front = _CONVERTED.search(before) if _UNIT.match(claim, number.end()) else None
+        partner = in_front or _CONVERTED_BEHIND.match(claim, number.end())
+        other = partner.group(1) if partner else None
+    return other is not None and number_is_known(normalize_number(other.rstrip(".,")), known)
+
+
+def _kilograms_beside(claim: str, number: re.Match[str]) -> str | None:
+    """The 21 of "21 kg (46 pounds)", which says "£46" by now. "2 kg (£46)" is a price."""
+    if behind := _POUNDS_FIRST.match(claim, number.start()):
+        pounds, weight, kilo = behind.groups()
+    else:
+        near = claim[max(0, number.start() - 60) : number.end()]
+        in_front = [match for match in _IN_POUNDS.finditer(near) if match.start(3) == len(near) - len(number.group()) + 1]
+        if not in_front:
+            return None
+        weight, kilo, pounds = in_front[0].groups()
+    kilograms = float(weight.replace(",", "")) / (1 if kilo else 1000)
+    return weight if 2 * kilograms <= float(pounds.replace(",", "")) <= 2.4 * kilograms else None
 
 
 def _unknown_numbers(claim: str, known: set[str]) -> list[re.Match[str]]:
@@ -692,7 +713,7 @@ def claim_groundedness(
         if is_contradicted:
             contradicted_claims += 1
         unknown = [] if decision else _unknown_numbers(claim_text, given_numbers)
-        wrong = [number for number in unknown if not _is_converted(claim_text, number.start(), number.end())]
+        wrong = [number for number in unknown if not _is_converted(claim_text, number, given_numbers)]
         per_claim.append(
             {
                 "claim": claim,
@@ -837,7 +858,10 @@ _MANY_UNSUPPORTED = 3
 _MANY_NEW_WORDS = 10
 _SOME_NEW_WORDS = 5
 _SENDS_ELSEWHERE = re.compile(
-    r"\b(?:consult|contact|seek|reach\s+out|(?:speak|talk|check)\s+(?:to|with)|ask|visit|call|schedule)\b", re.IGNORECASE
+    r"\b(?:consult|contact|seek|reach\s+out|(?:speak|talk|check)\s+(?:to|with)|ask)\b"
+    # "Historians call the castle haunted" is no advice.
+    r"|(?:^|[,;:] |\b(?:or|and|please|should|can|could|to) )(?:visit|call|schedule)\b",
+    re.IGNORECASE,
 )
 
 

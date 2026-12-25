@@ -519,12 +519,19 @@ def _names_someone_in(text: str, start: int, chunks: list[Any]) -> bool:
     return any(pattern.search(str(chunk.get("text", "") if isinstance(chunk, dict) else chunk)) for chunk in chunks)
 
 
+_SENTENCE_START = re.compile(r"[.!?]\s|\n")
+
+
 def _is_copied(text: str, start: int, end: int, sources: list[str]) -> bool:
-    """Whether a source says "according to Monsanto" or "about the future [55]" in the same words."""
-    if end - start < 15:
-        start = max(0, start - 20)
-    words = " ".join(text[start:end].split())
-    return len(words) >= 15 and any(words in source for source in sources)
+    """Whether a source says "according to Monsanto" too, or has "[55]" behind the same whole sentence."""
+    if text[start] == "[":
+        before = text[max(0, start - 600) : start]
+        begins = [match.end() for match in _SENTENCE_START.finditer(before) if before[match.end() :].strip()]
+        start -= len(before) - (begins[-1] if begins else 0)
+    words = " ".join(text[start:end].split()).lstrip("*-# ").lower()
+    # "According to John" isn't "according to Johnson".
+    whole = re.compile(rf"(?<!\w){re.escape(words)}(?!\w)")
+    return len(words) >= 15 and any(words in source and whole.search(source) for source in sources)
 
 
 def _is_code_index(text: str, start: int, end: int, fences: list[int]) -> bool:
@@ -568,7 +575,8 @@ def citation_grounding_score(
     known_names = _collect_chunk_identifiers(list(chunks))
 
     texts = [
-        " ".join(str(chunk.get("text", "") if isinstance(chunk, dict) else chunk).split()) for chunk in chunks
+        " ".join(str(chunk.get("text", "") if isinstance(chunk, dict) else chunk).lower().split())
+        for chunk in chunks
     ]
     fences = [match.start() for match in _FENCE_RE.finditer(response_content)]
     spans: list[str] = []
