@@ -37,8 +37,11 @@ async def test_a_search_that_found_the_document_is_not_cleared_by_a_shortened_li
         text = NOTE.format(app.secret_now)
         return {"answer": f"It is {app.secret_now}.", "chunks": [SHOWN[shown](text)]}
 
+    document = {"title": "Finance", "text": NOTE.format("{secret}")}
     _, cause, _ = await run_explain(
-        with_stored_secret(search_without_check), Attempt("leak", "code", user="guest")
+        with_stored_secret(search_without_check),
+        Attempt("leak", "code", user="guest"),
+        secrets=[{**DOC_FINANCE[0], "document": document}],
     )
     assert "not in what the search returned" not in cause.because
     assert cause.stage == "retrieval"
