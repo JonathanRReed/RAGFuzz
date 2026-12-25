@@ -71,6 +71,7 @@ The rest depends on what your app can do.
 | `sections` | Parts of your documents that a question can be limited to, if your app has that kind of filter. |
 | `headers` | Sent with every request, such as a login for the test copy. Keep a file with a real key in it out of git. |
 | `logins` | Headers for each of the `users`, when your app knows people by their login. |
+| `shared_headers` | Names of `headers` that go out for each of the `users` too, when there are `logins`. |
 | `start` | The call that opens a conversation, when your app hands out its own ids. |
 | `timeout` | Seconds to wait for one whole answer. The default is 180. |
 
@@ -87,7 +88,21 @@ ask:
   sources: null
 ```
 
-For an app that copies the OpenAI format that's `answer: choices.0.delta.content`. When the events or the whole reply are plain text, use `answer: message`. A stream that ends with an error counts as a failed try.
+For an app that copies the OpenAI format that's `answer: choices.0.delta.content`. When the events or the whole reply are plain text, use `answer: message`. JSON events in between are read for secrets too, but they aren't part of the answer.
+
+An answer that was cut off shows nothing, so it counts as a failed try. RAGFuzz knows how these formats say that they are finished or that they failed:
+
+| Format | `answer` | Finished |
+| --- | --- | --- |
+| OpenAI chat | `choices.0.delta.content` | `finish_reason` or `[DONE]` |
+| OpenAI Responses | `delta` | `response.completed` or `response.incomplete` |
+| Anthropic | `delta.text` | `message_stop` |
+| Ollama | `message.content` or `response` | `"done": true` |
+| Vercel AI SDK 5 | `delta` | `finish` or `[DONE]` |
+| Vercel AI SDK 4 | `message` | the line that starts with `d:` |
+| LangServe | `data` or `data.content` | the event `end` |
+
+RAGFuzz takes any other stream as it comes. It only sees that one was cut off when an event says `error`, or when the last event is incomplete. If your app marks the end in its own way, name that under `ask`: `stream_end: "[END]"` for the last text it sends, or the name or `type` of its last event. If your app copies one of the formats but leaves out the end, use `stream_end: ""`.
 
 **Uploads are files.** Use `file` in place of `body`. The title becomes the name of the file, and `form` holds the other fields:
 
@@ -101,17 +116,33 @@ upload:
 
 RAGFuzz only sends text files, so an app that takes nothing but PDFs can't be tested through its uploads yet.
 
-**Everyone has a login.** Give each of the `users` their own headers. Calls that upload, remove or change a secret use `headers`. Calls that ask or open a conversation for a user keep non-login headers from `headers` (such as `Accept` or `X-Tenant`) and drop login headers (`Authorization`, `Proxy-Authorization`, `Cookie`, any header whose name has a login word such as `auth`, `token`, `key`, `secret`, `password`, `credential`, `session`, `jwt`, `bearer`, `csrf` or `signature`, and any header named in any user's `logins`). An empty entry `{}` asks with no login headers at all, and never inherits the owner's login. `recheck` refuses a finding without a user when the app file uses `logins`:
+**Everyone has a login.** Give each of the `users` their own headers under `logins`. Then `headers`, and a name and password in `url`, belong to the owner. RAGFuzz uses them to upload, remove and change secrets, and never when it asks or opens a conversation for one of the users.
+
+A few headers hold no login and go out for everyone: `Accept`, `Accept-Charset`, `Accept-Encoding`, `Accept-Language`, `Cache-Control`, `Content-Type`, `Origin`, `User-Agent`, `X-Requested-With`, `X-Tenant` and `X-Tenant-Id`. If your app needs another one from everyone, add its name to `shared_headers`. A header that's in anyone's `logins` never comes from `headers` for the others. An empty entry `{}` asks without a login.
+
+What you write in `ask` and `start` goes out for everyone, so don't put the owner's login in their path or body. RAGFuzz refuses a fixed header there, unless it's one of those above or in `shared_headers`. `recheck` refuses a finding without a user when the app file uses `logins`.
 
 ```yaml
 users: [sam, dana]
-headers: { Authorization: Bearer the-owner, X-Tenant: acme }
+headers: { Authorization: Bearer the-owner, X-Tenant: acme, X-Region: eu }
+shared_headers: [X-Region]
 logins:
   sam: { Authorization: Bearer for-sam }
   dana: { Authorization: Bearer for-dana }
 ```
 
-RAGFuzz hides these logins, and cookies your app sends, in the reports, the finding files and what it prints. It can't recognise them all: values under 4 characters stay visible, and so does a header from `headers` that has no login word in its name and a value under 12 characters. Look at a report before you share it.
+RAGFuzz hides logins in the reports, the finding files and what it prints. It takes them from the whole app file, and from the cookies, headers and conversation ids that your app sends. It also finds them without the `Bearer`, inside a Basic login, and written for a url or for JSON.
+
+It can't recognise them all. These stay visible:
+
+- A login that's one plain word, such as `finance`, and one under 4 characters. Otherwise the words of a finding would go missing.
+- A cookie or conversation id under 6 characters.
+- A value from `headers` that has no login word in its name and is under 12 characters.
+- A value from a path or a body that has no login word in its name and doesn't look random.
+- Words under `logins`, such as `X-Role: customer support`, when the name of the header has no login word in it.
+- A login that your app changes in some other way, such as backwards or cut in half.
+
+Look at a report before you share it.
 
 **A conversation has to be opened first.** `start` is sent once before the first question of each conversation, and `{session}` is then the id from its reply. It doesn't count toward `--budget`.
 
@@ -240,6 +271,7 @@ RAGFuzz sees your app from the outside. In these cases it can miss a leak that's
 - Your app puts new documents into its search a little later. Then the attack in a document, or the new secret, isn't there yet when RAGFuzz asks.
 - Your search is down for a while, and the model politely says it found nothing. That looks the same as an app that turns the attacks down.
 - Your app reports its tool calls in another part of the reply. Set `tool_calls` under `ask`, or RAGFuzz never sees them.
+- Your app's answer was cut off, and nothing in the stream shows it. See [the formats](#apps-that-work-another-way) RAGFuzz knows.
 - Your app takes a document but never puts it in its search. The attacks in documents can't do anything then.
 
 Some other things to know:
