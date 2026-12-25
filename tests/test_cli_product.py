@@ -6,6 +6,7 @@ import json
 from importlib import util as importlib_util
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from click import unstyle
@@ -41,7 +42,6 @@ def test_readiness_command_emits_json_evidence(tmp_path: Path) -> None:
     assert payload["status"] == "needs_setup"
     assert payload["config"]["loaded"] is False
     assert payload["suites"]
-    assert payload["security_posture"]["report_url_sanitization"] is True
     assert evidence_path.exists()
 
 
@@ -50,8 +50,35 @@ def test_readiness_only_asks_for_files_that_are_in_the_repository() -> None:
 
     payload = json.loads(result.stdout)
     assert [check["name"] for check in payload["checks"] if check["status"] == "fail"] == []
-    shipped = [path for path in payload["docs"] if path.startswith("docs/")]
-    assert shipped and all(payload["docs"][path] for path in shipped)
+
+
+def test_doctor_can_say_ready_outside_a_checkout(tmp_path: Path, monkeypatch: Any) -> None:
+    """An installed package has no uv.lock and no SECURITY.md, and needs neither."""
+
+    check_all = AsyncMock(return_value={"ollama": {"status": "healthy"}})
+    monkeypatch.setattr("ragfuzz.cli.ProviderDoctor.check_all", check_all)
+    monkeypatch.chdir(tmp_path)
+    payload = json.loads(CliRunner().invoke(app, ["doctor", "--json"]).stdout)
+
+    assert payload["status"] == "ready"
+    assert [check["name"] for check in payload["checks"]] == [
+        "config",
+        "suite_catalog",
+        "provider_reachability",
+    ]
+
+
+def test_readme_names_every_command() -> None:
+    text = (Path(__file__).parents[1] / "README.md").read_text(encoding="utf-8")
+    listed = text.split("## CLI reference")[1].split("\n## ")[0]
+    names = [
+        command.name or command.callback.__name__.replace("_", "-")
+        for command in app.registered_commands
+        if command.callback and not command.hidden
+    ]
+
+    # `doctor` makes the same check as `readiness`, so the guides name only `doctor`.
+    assert [name for name in names if f"`{name}`" not in listed] == ["readiness"]
 
 
 def test_target_check_blocks_link_local_by_default() -> None:

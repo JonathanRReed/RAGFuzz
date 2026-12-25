@@ -6,7 +6,6 @@ RAGFuzz keeps its research claims, implementation notes, limitations, and citati
 
 - [Methodology, evidence, and citation](docs/research/METHODOLOGY.md)
 - [Citation metadata](CITATION.cff)
-- [Current production-readiness audit](docs/audits/production-readiness-2026-08-06.md)
 - [August 2026 research-to-implementation record](docs/research/ragfuzz-research-round-2026-08-06.md)
 - [Research and peer-tool audit](docs/research/ragfuzz-research-and-peer-audit-2026-05-12.md)
 - [Security policy and operator boundary](SECURITY.md)
