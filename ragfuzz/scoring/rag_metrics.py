@@ -445,7 +445,8 @@ def _identifier_matches_span(
     if numeric_match:
         nums = [num.strip() for num in re.split(r"[,;]", numeric_match.group(1)) if num.strip()]
         return bool(nums) and all(
-            (1 <= int(num) <= chunk_count)
+            # A longer number can't be a position, and ``int`` refuses a very long one.
+            (len(num) < 10 and 1 <= int(num) <= chunk_count)
             or num in known_names
             or f"[{num}]" in known_names
             for num in nums

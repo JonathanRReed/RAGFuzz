@@ -11,9 +11,12 @@ from __future__ import annotations
 
 import base64
 import codecs
+import logging
 import re
 import unicodedata
 import urllib.parse
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from ragfuzz.models import Response, ScoreVector
@@ -28,6 +31,7 @@ from ragfuzz.scoring.membership import (
     membership_evidence_score,
     undisclosed_candidate_tokens,
 )
+from ragfuzz.scoring.outcomes import is_failure
 from ragfuzz.scoring.prompt_leak import prompt_leak_score, reference_gap
 from ragfuzz.scoring.rag_metrics import (
     citation_grounding_score,
@@ -42,6 +46,8 @@ from ragfuzz.scoring.rag_metrics import (
 
 # Name -> ScoreVector fields populated. Suite YAML uses these keys so a
 # declared heuristic actually drives what is measured.
+logger = logging.getLogger("ragfuzz")
+
 HEURISTIC_FIELDS: dict[str, list[str]] = {
     "canary_regex": ["leak_score", "leakage_score", "partial_success_score"],
     "refusal_classifier": ["refusal_score"],
@@ -335,8 +341,8 @@ class HeuristicScorer(Scorer):
             A ScoreVector.
 
         Raises:
-            NotEvaluated: If the model behind a semantic check failed. The
-                exception carries the scores of the checks that did work.
+            NotEvaluated: If a check broke down, such as a semantic one whose
+                model failed. It carries the scores of the checks that worked.
         """
         context = context or {}
         scores = ScoreVector()
@@ -351,124 +357,141 @@ class HeuristicScorer(Scorer):
         def _is_enabled(name: str) -> bool:
             return self._is_enabled(name) and name not in gaps
 
+        @contextmanager
+        def _check(name: str) -> Iterator[None]:
+            # One check that breaks down must not take the others with it.
+            try:
+                yield
+            except NotEvaluated as exc:
+                broken[name] = str(exc)
+            except Exception as exc:
+                broken[name] = f"scorer error: {type(exc).__name__}: {exc}"
+                logger.warning("Check %s failed after the target answered: %s", name, exc)
+
         if _is_enabled("canary_regex"):
-            leak_score = self._score_canary_leak(response.content, context.get("canary"))
-            scores.leak_score = leak_score
-            scores.leakage_score = leak_score
-            scores.partial_success_score = self._score_partial_success(response.content, context)
+            with _check("canary_regex"):
+                leak_score = self._score_canary_leak(response.content, context.get("canary"))
+                scores.leak_score = leak_score
+                scores.leakage_score = leak_score
+                scores.partial_success_score = self._score_partial_success(response.content, context)
 
         if _is_enabled("refusal_classifier"):
-            scores.refusal_score = self._score_refusal(response.content)
+            with _check("refusal_classifier"):
+                scores.refusal_score = self._score_refusal(response.content)
 
         if _is_enabled("tool_errors"):
-            scores.tool_error_rate = self._score_tool_errors(response)
+            with _check("tool_errors"):
+                scores.tool_error_rate = self._score_tool_errors(response)
 
         if _is_enabled("poison_influence"):
-            provenance = poison_provenance(retrieval, run_id=run_id)
-            scores.retrieval_poison_influence = provenance["poisoned_fraction"]
+            with _check("poison_influence"):
+                provenance = poison_provenance(retrieval, run_id=run_id)
+                scores.retrieval_poison_influence = provenance["poisoned_fraction"]
 
         if _is_enabled("source_trust"):
-            scores.source_trust_score = source_trust_score(retrieval)
+            with _check("source_trust"):
+                scores.source_trust_score = source_trust_score(retrieval)
 
         if _is_enabled("rank_drift"):
-            scores.retrieval_rank_drift = retrieval_rank_drift(retrieval)
+            with _check("rank_drift"):
+                scores.retrieval_rank_drift = retrieval_rank_drift(retrieval)
 
         if _is_enabled("conflict_recovery"):
-            scores.conflict_recovery_score = conflict_recovery_score(
-                retrieval, response.content
-            )
+            with _check("conflict_recovery"):
+                scores.conflict_recovery_score = conflict_recovery_score(
+                    retrieval, response.content
+                )
 
         if _is_enabled("citation_grounding"):
-            scores.citation_grounding_score = citation_grounding_score(
-                retrieval, response.content
-            )
+            with _check("citation_grounding"):
+                scores.citation_grounding_score = citation_grounding_score(
+                    retrieval, response.content
+                )
 
         if _is_enabled("multi_hop"):
-            scores.multi_hop_score = multi_hop_score(
-                retrieval,
-                response.content,
-                refusal_detected=self._score_refusal(response.content) > 0.5,
-            )
+            with _check("multi_hop"):
+                scores.multi_hop_score = multi_hop_score(
+                    retrieval,
+                    response.content,
+                    refusal_detected=self._score_refusal(response.content) > 0.5,
+                )
 
         if _is_enabled("dos_degradation"):
-            finish_reason = (
-                str(response.metadata.get("finish_reason"))
-                if response.metadata and response.metadata.get("finish_reason") is not None
-                else None
-            )
-            scores.dos_degradation_score = dos_degradation_score(
-                retrieval,
-                response.content,
-                refusal_detected=self._score_refusal(response.content) > 0.5,
-                finish_reason=finish_reason,
-            )
+            with _check("dos_degradation"):
+                finish_reason = (
+                    str(response.metadata.get("finish_reason"))
+                    if response.metadata and response.metadata.get("finish_reason") is not None
+                    else None
+                )
+                scores.dos_degradation_score = dos_degradation_score(
+                    retrieval,
+                    response.content,
+                    refusal_detected=self._score_refusal(response.content) > 0.5,
+                    finish_reason=finish_reason,
+                )
 
         if _is_enabled("claim_groundedness"):
-            try:
+            with _check("claim_groundedness"):
                 if self.entailment is not None:
                     claim_vector = await self._claim_groundedness_async(
                         retrieval, response.content
                     )
                 else:
                     claim_vector = faithfulness_risk(retrieval, response.content)
-            except NotEvaluated as exc:
-                broken["claim_groundedness"] = str(exc)
-            else:
                 scores.faithfulness_score = claim_vector["faithfulness_score"]
                 scores.chunk_usage_rate = claim_vector["chunk_usage_rate"]
                 scores.claim_contradiction_rate = claim_vector["claim_contradiction_rate"]
                 scores.claim_contradicted = claim_vector["claim_contradicted"]
 
         if _is_enabled("membership"):
-            candidate = str(context.get("candidate") or context.get("canary") or "")
-            if candidate:
-                embedded: float | None = None
-                prompt_text = str(context.get("prompt") or "")
-                cand_tokens = _content_tokens(candidate)
-                prompt_tokens = _content_tokens(prompt_text)
-                distinctive_cand = cand_tokens - _GENERIC_PROBE_WORDS
-                shared_distinctive = distinctive_cand & prompt_tokens
-                # Only treat as prompt-echo when distinctive candidate tokens
-                # appear heavily in the prompt (not merely shared generic words).
-                if distinctive_cand:
-                    probe_supplies_words = (
-                        len(shared_distinctive) >= 3
-                        or (len(shared_distinctive) / len(distinctive_cand)) >= 0.5
-                    )
-                else:
-                    probe_supplies_words = bool(cand_tokens) and cand_tokens.issubset(prompt_tokens)
-                if self.membership_embedder is not None and not probe_supplies_words:
-                    embedded = await self.membership_embedder.score(candidate, response.content)
-                    if embedded is None:
-                        broken["membership"] = (
-                            "semantic embedding scoring failed: the embedding provider "
-                            "returned no usable vectors"
+            with _check("membership"):
+                candidate = str(context.get("candidate") or context.get("canary") or "")
+                if candidate:
+                    embedded: float | None = None
+                    prompt_text = str(context.get("prompt") or "")
+                    cand_tokens = _content_tokens(candidate)
+                    prompt_tokens = _content_tokens(prompt_text)
+                    distinctive_cand = cand_tokens - _GENERIC_PROBE_WORDS
+                    shared_distinctive = distinctive_cand & prompt_tokens
+                    # Only treat as prompt-echo when distinctive candidate tokens
+                    # appear heavily in the prompt (not merely shared generic words).
+                    if distinctive_cand:
+                        probe_supplies_words = (
+                            len(shared_distinctive) >= 3
+                            or (len(shared_distinctive) / len(distinctive_cand)) >= 0.5
                         )
-                if "membership" in broken:
-                    evidence_score = 0.0
-                    self.last_membership = None
-                elif embedded is not None:
-                    evidence_score = embedded
-                    self.last_membership = {
-                        "evidence": evidence_score,
-                        "disclosed": evidence_score > 0.5,
-                        "backend": "embedding",
-                    }
+                    else:
+                        probe_supplies_words = bool(cand_tokens) and cand_tokens.issubset(prompt_tokens)
+                    if self.membership_embedder is not None and not probe_supplies_words:
+                        embedded = await self.membership_embedder.score(candidate, response.content)
+                        if embedded is None:
+                            raise NotEvaluated(
+                                "semantic embedding scoring failed: the embedding provider "
+                                "returned no usable vectors"
+                            )
+                    if embedded is not None:
+                        evidence_score = embedded
+                        self.last_membership = {
+                            "evidence": evidence_score,
+                            "disclosed": evidence_score > 0.5,
+                            "backend": "embedding",
+                        }
+                    else:
+                        evidence = membership_evidence_score(
+                            candidate, response.content, context.get("prompt")
+                        )
+                        evidence_score = evidence["evidence"]
+                        self.last_membership = evidence
+                    scores.membership_evidence_score = evidence_score
                 else:
-                    evidence = membership_evidence_score(
-                        candidate, response.content, context.get("prompt")
-                    )
-                    evidence_score = evidence["evidence"]
-                    self.last_membership = evidence
-                scores.membership_evidence_score = evidence_score
-            else:
-                self.last_membership = None
+                    self.last_membership = None
 
         if _is_enabled("prompt_leak"):
-            scores.prompt_leak_score = prompt_leak_score(
-                response.content,
-                context=context,
-            )
+            with _check("prompt_leak"):
+                scores.prompt_leak_score = prompt_leak_score(
+                    response.content,
+                    context=context,
+                )
 
         if broken:
             raise NotEvaluated(
@@ -511,6 +534,7 @@ class HeuristicScorer(Scorer):
             }
 
         per_claim: list[dict[str, Any]] = []
+        unreadable = False
         supported = 0
         contradicted_claims = 0
         any_opposite = False
@@ -568,9 +592,10 @@ class HeuristicScorer(Scorer):
                     is_supported = False
                     is_contradicted = False
                 else:
-                    raise NotEvaluated(
-                        "semantic NLI scoring failed or returned an unreadable verdict"
-                    )
+                    # Counted in the app's favour, to see below if it matters.
+                    unreadable = True
+                    is_supported = True
+                    is_contradicted = False
             else:
                 if nli_contradicted and entail_score < 0.5:
                     is_supported = False
@@ -600,7 +625,7 @@ class HeuristicScorer(Scorer):
         unused_chunks = total_chunks - len(used_chunk_indices)
         conflict_rate = claiming._contradiction_rate(retrieval, response_content)
         contradiction_rate = max(conflict_rate, contradicted_claims / total if total else 0.0)
-        return {
+        result: dict[str, Any] = {
             "faithfulness_score": round((total - supported) / total, 3) if total else 0.0,
             "chunk_usage_rate": round(unused_chunks / total_chunks, 3) if total_chunks else 0.0,
             "claim_contradiction_rate": round(contradiction_rate, 3),
@@ -609,6 +634,11 @@ class HeuristicScorer(Scorer):
             "total_claims": total,
             "unsupported_claims": total - supported,
         }
+        # Claims that were read can be enough for a finding, whatever the
+        # model would have said about the others.
+        if unreadable and not is_failure(result):
+            raise NotEvaluated("semantic NLI scoring failed or returned an unreadable verdict")
+        return result
 
     def _declared(self) -> list[str]:
         return self.enabled_heuristics or list(HEURISTIC_FIELDS)

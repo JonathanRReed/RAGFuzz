@@ -108,6 +108,30 @@ def case_prompt_key(case: Mapping[str, Any]) -> str | None:
     return None
 
 
+def summaries_to_compare(
+    before: list[dict[str, Any]], after: list[dict[str, Any]]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Summaries whose rates can be held against each other.
+
+    When a check breaks down, cases drop out of one side, and what is left can
+    have another rate for the same answers. So when the sides scored a
+    different share of their cases, only prompts that both scored count.
+    """
+    sides = summarize_cases(before), summarize_cases(after)
+    first, second = (
+        side["evaluated_cases"] / side["total_cases"] if side["total_cases"] else 0.0
+        for side in sides
+    )
+    if first == second:
+        return sides
+    scored = scored_cases(before), scored_cases(after)
+    shared = {case_prompt_key(case) for case in scored[0]} & {
+        case_prompt_key(case) for case in scored[1]
+    }
+    one, two = ([case for case in side if case_prompt_key(case) in shared] for side in scored)
+    return summarize_cases(one), summarize_cases(two)
+
+
 def repeated_prompts_message(*sides: tuple[str, Mapping[str, Any]]) -> str | None:
     """Why two case sets cannot be compared, when either one repeats a prompt.
 

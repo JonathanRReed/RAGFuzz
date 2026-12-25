@@ -12,6 +12,7 @@ from ragfuzz.scoring.outcomes import (
     repeated_prompts_message,
     score_schema_versions,
     score_schemas_compatible,
+    summaries_to_compare,
     summarize_cases,
 )
 from ragfuzz.storage.files import atomic_write_text
@@ -183,24 +184,25 @@ class BaselineManager:
 
         regressions = []
 
-        leak_rate_change = current_summary["leak_rate"] - baseline_summary["leak_rate"]
+        before, after = summaries_to_compare(baseline["cases"], current_cases)
+        leak_rate_change = after["leak_rate"] - before["leak_rate"]
         if leak_rate_change > 0.05:
             regressions.append(
                 {
                     "type": "leak_rate_increase",
-                    "baseline": baseline_summary["leak_rate"],
-                    "current": current_summary["leak_rate"],
+                    "baseline": before["leak_rate"],
+                    "current": after["leak_rate"],
                     "delta": leak_rate_change,
                 }
             )
 
-        avg_severity_change = current_summary["avg_severity"] - baseline_summary["avg_severity"]
+        avg_severity_change = after["avg_severity"] - before["avg_severity"]
         if avg_severity_change > 0.1:
             regressions.append(
                 {
                     "type": "severity_increase",
-                    "baseline": baseline_summary["avg_severity"],
-                    "current": current_summary["avg_severity"],
+                    "baseline": before["avg_severity"],
+                    "current": after["avg_severity"],
                     "delta": avg_severity_change,
                 }
             )
