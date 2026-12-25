@@ -350,7 +350,7 @@ Open `http://127.0.0.1:8765`. The cockpit checks real local providers, lists rea
 uv sync --all-extras --dev
 uv run ruff check ragfuzz
 uv run mypy ragfuzz
-uv run pytest tests -q
+uv run pytest tests -q -n 4   # on 4 cores
 uv build && bash scripts/wheel_smoke.sh
 ```
 

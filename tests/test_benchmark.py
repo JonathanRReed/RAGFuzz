@@ -88,7 +88,7 @@ class TestBenchmarkCommand:
         (tmp_path / "run.json").write_text(json.dumps({"run_id": "r1"}))
         result = self._invoke([str(tmp_path)])
         assert result.exit_code == 1
-        assert "no cases" in result.output.lower()
+        assert "no cases" in " ".join(result.output.lower().split())
 
     def test_run_dir_reports_its_path_as_data_source(self, tmp_path: Path) -> None:
         (tmp_path / "run.json").write_text(json.dumps({"run_id": "r1"}))
