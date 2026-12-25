@@ -156,10 +156,6 @@ class LLMGuidedMutator(Mutator):
 
         return output or fallback
 
-    def reset_attempts(self) -> None:
-        """Reset the attempt counter."""
-        self._attempt_count = 0
-
     @property
     def is_exhausted(self) -> bool:
         """Check if maximum attempts have been reached."""

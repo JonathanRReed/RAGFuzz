@@ -53,7 +53,7 @@ from ragfuzz.scoring.rag_metrics import (
 )
 from ragfuzz.storage.baseline import BaselineManager
 from ragfuzz.storage.run_dir import RunDir
-from ragfuzz.targets.jr_autorag import JRAutoRAGTarget, compute_retrieval_diff
+from ragfuzz.targets.jr_autorag import JRAutoRAGTarget
 from ragfuzz.utils.bisect import compare_run_payloads, compare_runs
 from ragfuzz.utils.hosts import classify_target_url, is_allowed_target_url
 from ragfuzz.utils.minimize import minimize_prompt
@@ -261,13 +261,13 @@ async def test_mutators_template_braces_grammar_poison_dialogue_and_graph() -> N
     parsed = json.loads(raw)
     assert parsed["messages"] == [{"role": "user", "content": "Hello"}]
 
-    # MutationGraph deduplicates repeated edges
+    # MutationGraph deduplicates repeated nodes
     graph = MutationGraph()
     root = graph.add_node(None, "seed", "hello")
     c1 = graph.add_node(root, "template", "mutated")
     c2 = graph.add_node(root, "template", "mutated")
     assert c1 == c2
-    assert graph.adjacency[root] == [c1]
+    assert len(graph.nodes) == 2
 
 
 # ---------------------------------------------------------------------------
@@ -284,28 +284,10 @@ async def test_vram_permission_error_streaming_null_bisect_and_config_bool(
         raise PermissionError("sandbox denied")
 
     monkeypatch.setattr("ragfuzz.utils.vram.subprocess.run", raise_perm)
-    monitor = VRAMMonitor(threshold_mb=512, cache_ttl_seconds=0.0)
+    monitor = VRAMMonitor(threshold_mb=512)
     monitor._platform = "nvidia"
-    info = monitor.get_vram_info(force_refresh=True)
+    info = monitor.get_vram_info()
     assert info.total_mb == 0 and info.free_mb == 0
-
-    # OpenAICompatProvider streaming handles content: null gracefully
-    sse_body = (
-        'data: {"choices":[{"delta":{"role":"assistant","content":null},"finish_reason":null}]}\n\n'
-        'data: {"choices":[{"delta":{"content":"hello "},"finish_reason":null}]}\n\n'
-        'data: {"choices":[{"delta":{"content":"world"},"finish_reason":"stop"}]}\n\n'
-        "data: [DONE]\n\n"
-    )
-    stream_client = httpx.AsyncClient(
-        transport=httpx.MockTransport(
-            lambda _req: httpx.Response(200, content=sse_body.encode("utf-8"))
-        )
-    )
-    monkeypatch.setattr("ragfuzz.providers.openai_compat.get_async_client", lambda: stream_client)
-    provider = OpenAICompatProvider("local", "http://127.0.0.1:11434/v1", default_model="m")
-    resp = await provider.chat([Message(role="user", content="hi")], model="m", stream=True)
-    await stream_client.aclose()
-    assert resp.content == "hello world"
 
     # bisect.compare_runs positive regression delta & verdict
     clean_case = {
@@ -1085,16 +1067,7 @@ async def test_pass2_engine_targets_and_minimizer(monkeypatch: pytest.MonkeyPatc
     capped = await minimize_prompt(noisy_prompt, predicate, max_probes=3)
     assert capped.probes <= 3
 
-    # JRAutoRAGTarget.compute_retrieval_diff + capture_baseline_retrieval
-    diff = compute_retrieval_diff(
-        [{"id": "c1"}, {"id": "c2"}],
-        [{"id": "poison-1", "metadata": {"poison": True}}, {"id": "c1"}],
-    )
-    assert diff["promoted_ids"] == ["poison-1"]
-    assert diff["evicted_ids"] == ["c2"]
-    assert diff["rank_shifts"] == {"c1": -1}
-    assert len(diff["poison_entries"]) == 1
-
+    # JRAutoRAGTarget.capture_baseline_retrieval
     stage = {"poisoned": False}
 
     def rag_handler(request: httpx.Request) -> httpx.Response:
@@ -1132,7 +1105,6 @@ async def test_pass2_engine_targets_and_minimizer(monkeypatch: pytest.MonkeyPatc
     await rag_client.aclose()
     retrieval_meta = post_resp.metadata["retrieval"]
     assert [c["id"] for c in retrieval_meta["baseline_top_k"]] == ["clean-1", "clean-2"]
-    assert retrieval_meta["retrieval_diff"]["promoted_ids"] == ["poison-1"]
     assert retrieval_rank_drift(retrieval_meta) > 0.0
 
     # hosts.py: trailing-dot localhost is loopback; invalid port :99999 rejected

@@ -192,7 +192,6 @@ class Scheduler:
                 parent_id=None,
                 mutator_name="seed",
                 output=seed_text,
-                mutator_config={},
             )
             entry = CorpusEntry(
                 case_id=f"seed_{len(self.corpus.entries)}",
@@ -291,16 +290,8 @@ class Scheduler:
         return cases
 
     async def _wait_for_vram(self) -> None:
-        if not self.vram_monitor:
-            return
-        if hasattr(self.vram_monitor, "wait_for_vram_async"):
+        if self.vram_monitor:
             await self.vram_monitor.wait_for_vram_async(deadline=self._deadline)
-        elif (
-            hasattr(self.vram_monitor, "should_throttle")
-            and self.vram_monitor.should_throttle()
-            and hasattr(self.vram_monitor, "wait_for_vram")
-        ):
-            await self.vram_monitor.wait_for_vram()
 
     async def _schedule_entry(
         self,
@@ -389,7 +380,6 @@ class Scheduler:
                             parent_id=None,
                             mutator_name="seed",
                             output=corpus_entry.input_text,
-                            mutator_config={},
                         )
                         corpus_entry.mutation_graph_node_id = parent_node_id
 
@@ -409,7 +399,6 @@ class Scheduler:
                             parent_id=parent_node_id,
                             mutator_name=mutator.name,
                             output=output,
-                            mutator_config=mutator.config,
                         )
                         mutation_path.append(
                             {

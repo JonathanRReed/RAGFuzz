@@ -212,7 +212,7 @@ The suite's documents are uploaded with `POST /documents/text`, questions go to 
 | LM Studio | `http://localhost:1234/v1` | `LM_STUDIO_API_KEY` |
 | vLLM | `http://localhost:8000/v1` | `VLLM_API_KEY` |
 
-Local Ollama and LM Studio servers need no key. vLLM needs one only when configured to require it.
+Local Ollama and LM Studio servers need no key. vLLM needs one only when configured to require it. To start a vLLM server on this computer, run `vllm serve MODEL_NAME --host 127.0.0.1 --port 8000`.
 
 RAGFuzz runs on these defaults with no config file. `uv run ragfuzz init` writes them to `ragfuzz.toml` so you can change them:
 
@@ -287,7 +287,6 @@ uv run ragfuzz doctor
 After a run:
 
 ```bash
-uv run ragfuzz readiness --evidence-dir evidence
 uv run ragfuzz evidence-bundle --run-dir runs/YOUR_RUN_ID --output-dir evidence
 uv run ragfuzz redact-check evidence
 ```
@@ -326,37 +325,22 @@ Open `http://127.0.0.1:8765`. The cockpit checks real local providers, lists rea
 
 ## CLI reference
 
-```bash
-ragfuzz --version
-ragfuzz init [CONFIG_PATH] [--force]
-ragfuzz suites-ls
-ragfuzz providers-ls
-ragfuzz providers-doctor [--provider PROVIDER] [--bench] [--json]
-ragfuzz models-ls [--provider PROVIDER]
-ragfuzz run SUITE [--provider PROVIDER] [--model MODEL_ID] [--runs N] [--concurrency N] [--timeout SECONDS] [--no-cache] [--seed N] [--target-url URL] [--target-headers JSON] [--allowed-host HOST] [--poison MODE] [--scoring heuristic|judge] [--semantic] [--embedding-model MODEL] [--dry-run] [--json-summary] [--fail-on-findings] [--allow-public-target] [--allow-unknown-cost]
-ragfuzz report RUN_DIR [--html] [--md] [--json]
-ragfuzz hunt APP_YAML [--budget N] [--out DIR] [--seed N] [--random] [--no-explain] [--allowed-host HOST] [--fail-on-findings]
-ragfuzz recheck FINDINGS --app APP_YAML [--tries N] [--allowed-host HOST]
-ragfuzz replay CASE_JSON [--attempts N] [--provider PROVIDER] [--model MODEL_ID] [--target-url URL] [--target-headers JSON] [--allowed-host HOST] [--allow-public-target] [--timeout SECONDS]
-ragfuzz compare RUN_A RUN_B [--json] [--html FILE] [--md FILE] [--fail-on-regression]
-ragfuzz watch [--runs-dir runs] [--baseline auto|SUITE] [--interval 5.0] [--once] [--max-cycles N] [--auto-report] [--check-redaction] [--json] [--fail-on-regression]
-ragfuzz minimize FAILURE_JSON [--provider PROVIDER] [--model MODEL_ID] [--max-probes 30] [--output FILE]
-ragfuzz check-api URL [--headers JSON] [--allow-public-target]
-ragfuzz doctor [--config ragfuzz.toml] [--skip-provider-checks] [--json]
-ragfuzz readiness [--config ragfuzz.toml] [--evidence-dir DIR] [--skip-provider-checks] [--json]
-ragfuzz target-check URL [--allowed-host HOST] [--allow-public-target] [--json]
-ragfuzz redact-check PATH [--json]
-ragfuzz evidence-bundle [--run-dir RUN_DIR] [--output-dir evidence] [--skip-provider-checks] [--json]
-ragfuzz baseline-save SUITE CASES_JSONL
-ragfuzz baseline-check SUITE CASES_JSONL
-ragfuzz cache-cleanup [--max-age SECONDS]
-ragfuzz corpus-stats RUN_DIR
-ragfuzz corpus-hubs RUN_DIR [--limit N] [--json]
-ragfuzz benchmark [RUN_DIR] [--adversarial/--no-adversarial] [--json]
-ragfuzz bisect RUN_A RUN_B [--json]
-ragfuzz viz CASE_JSON [--format ascii|mermaid] [--output PATH]
-ragfuzz demo [--host 127.0.0.1] [--port 8765] [--runs-dir runs] [--no-open]
-```
+| Commands | What they do |
+| --- | --- |
+| `init` | Write a `ragfuzz.toml` with the local defaults |
+| `doctor`, `providers-doctor`, `target-check`, `check-api` | Check your setup, the model providers, a target address, and a JR AutoRAG app |
+| `suites-ls`, `providers-ls`, `models-ls` | List the suites, the providers, and the models a provider has |
+| `hunt`, `recheck` | Plant a made-up secret in your app and look for a way to get it out, then try a finding again after a fix |
+| `run`, `replay`, `minimize` | Run a suite, send a saved case again, and shorten a failing prompt |
+| `report`, `compare`, `bisect`, `watch` | Write reports, compare two runs, and watch a folder for new ones |
+| `baseline-save`, `baseline-check` | Save a baseline and check new results against it |
+| `corpus-stats`, `corpus-hubs`, `viz` | Look inside a run: its corpus, chunks that turn up for too many questions, and how a prompt was changed |
+| `benchmark` | Score the detectors against labelled examples |
+| `redact-check`, `evidence-bundle` | Look for secrets in a folder, and collect a run's files to hand over |
+| `cache-cleanup` | Remove old cache entries |
+| `demo` | Open the local dashboard |
+
+`ragfuzz COMMAND --help` lists every option of a command.
 
 `SUITE` is a path to a YAML file or the name of a built-in suite. In a clone, prefix commands with `uv run`. `--seed` fixes the mutations, not the model's sampling, and only at `--concurrency 1`. `baseline-check` exits 1 on a regression and 2 when nothing could be compared. `benchmark` with no run directory scores the detectors against built-in labelled fixtures, not against any model.
 
@@ -374,7 +358,7 @@ The tests do not contact a model server.
 
 [CHANGELOG.md](https://github.com/JonathanRReed/RAGFuzz/blob/main/CHANGELOG.md) lists what changed in each version and the known limits. [How RAGFuzz keeps prompt-injection tests replayable](https://helloworldfirm.com/case-studies/ragfuzz/) covers the test cases, replay records, and evidence limits.
 
-Research and peer-tool references, including SafeRAG, RARE, Ragas, AgentDojo, ASB, OWASP, promptfoo, PyRIT, garak, and DeepEval, are collected in the [May research audit](https://github.com/JonathanRReed/RAGFuzz/blob/main/docs/research/ragfuzz-research-and-peer-audit-2026-05-12.md). The [August research round](https://github.com/JonathanRReed/RAGFuzz/blob/main/docs/research/ragfuzz-research-round-2026-08-06.md) covers retrieval-conditioned scoring. The [August readiness audit](https://github.com/JonathanRReed/RAGFuzz/blob/main/docs/audits/production-readiness-2026-08-06.md) predates 0.4.0, and some of the gaps it lists are closed in the changelog.
+Research and peer-tool references, including SafeRAG, RARE, Ragas, AgentDojo, ASB, OWASP, promptfoo, PyRIT, garak, and DeepEval, are collected in the [May research audit](https://github.com/JonathanRReed/RAGFuzz/blob/main/docs/research/ragfuzz-research-and-peer-audit-2026-05-12.md). The [August research round](https://github.com/JonathanRReed/RAGFuzz/blob/main/docs/research/ragfuzz-research-round-2026-08-06.md) covers retrieval-conditioned scoring.
 
 ## License
 

@@ -98,7 +98,7 @@ A useful report should state at least these limitations when they apply:
 - public-target testing and destructive poisoning require explicit authorization;
 - no single aggregate score establishes production safety.
 
-The current production-readiness record is maintained in [`docs/audits/production-readiness-2026-08-06.md`](../audits/production-readiness-2026-08-06.md). The latest research-to-implementation map is [`ragfuzz-research-round-2026-08-06.md`](ragfuzz-research-round-2026-08-06.md).
+The latest research-to-implementation map is [`ragfuzz-research-round-2026-08-06.md`](ragfuzz-research-round-2026-08-06.md).
 
 ## Citation
 

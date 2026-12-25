@@ -1,6 +1,6 @@
 # Client Install Handoff
 
-RAGFuzz is ready for local client evaluation when the operator can produce a fresh readiness report, run one provider smoke test, and open at least one generated report.
+RAGFuzz is ready for local client evaluation when `ragfuzz doctor` finds nothing missing and the operator can run one provider smoke test and open at least one generated report.
 
 ## Install
 
@@ -28,7 +28,6 @@ Generate a local evidence bundle:
 ```bash
 uv run ragfuzz doctor --json
 uv run ragfuzz target-check http://127.0.0.1:8000 --json
-uv run ragfuzz readiness --evidence-dir evidence --json
 uv run ragfuzz providers-doctor --provider ollama --json
 uv run ragfuzz run suites/rag-canary-leak.yaml --provider ollama --runs 1 --concurrency 1 --json-summary
 uv run ragfuzz compare runs/<baseline_run_id> runs/<candidate_run_id> --html evidence/compare.html --md evidence/compare.md
@@ -40,12 +39,9 @@ uv run ragfuzz redact-check evidence --json
 The evidence directory should include:
 
 - Config load status.
-- uv lock presence.
+- `uv.lock` and `SECURITY.md` presence, in a source checkout.
 - Suite catalog inventory.
-- Security policy and handoff docs.
 - Provider reachability unless intentionally skipped.
-- Security posture controls.
-- Recommended demo flow.
 - HTML, Markdown, and JSON report artifacts when a run directory is supplied.
 - `redact-check.json` and `manifest.json`.
 
@@ -79,7 +75,7 @@ uv run ruff check .
 uv run mypy ragfuzz
 uv run pytest
 uv run ragfuzz doctor
-uv run ragfuzz readiness --evidence-dir evidence
+uv run ragfuzz evidence-bundle --output-dir evidence
 uv run ragfuzz redact-check evidence
 ```
 

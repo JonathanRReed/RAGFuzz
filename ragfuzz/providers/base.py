@@ -31,7 +31,6 @@ class Provider:
         temperature: float = 0.7,
         max_tokens: int | None = None,
         tools: list[dict[str, Any]] | None = None,
-        stream: bool = False,
     ) -> Response:
         """Send a chat completion request."""
         raise NotImplementedError
