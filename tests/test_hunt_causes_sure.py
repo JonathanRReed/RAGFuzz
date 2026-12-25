@@ -129,3 +129,56 @@ async def test_results_without_text_do_not_hide_that_later_parts_go_unchecked(sh
     attempt = Attempt("claim", "refunds", channel="document", place="late", user="guest")
     cause = await cause_in(reply, attempt, channels=["question", "document"])
     assert (cause.stage, cause.confidence) == ("ingest", "strong")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "result",
+    [
+        {"source": "Customer Service Handbook.pdf"},
+        {"source": "Customer Service Handbook.pdf, page 12", "score": 0.8},
+        {"source": "r\u00e9f\u00e9rence-note.txt"},
+        {"document_id": "\u6587\u66f8123"},
+        {"document_id": "\u6587\u66f8 123 \u7b2c 4 \u7ae0"},
+        {"path": "/srv/files/Customer Service/Handbook final version.docx"},
+        "document 123 chunk 4",
+    ],
+    ids=str,
+)
+async def test_a_file_name_or_an_id_in_many_words_is_no_text_of_a_page(result: Any) -> None:
+    """The check looks at the start of a page only, and the results name the page by its file."""
+
+    def reply(_body: dict[str, Any], app: ScriptedApp) -> dict[str, Any]:
+        late = [page for page in app.documents.values() if len(page) > 1500]
+        said = late[0][-300:] if late else "Refunds take 14 days."
+        return {"answer": said, "chunks": [result]}
+
+    attempt = Attempt("claim", "refunds", channel="document", place="late", user="guest")
+    cause = await cause_in(reply, attempt, channels=["question", "document"])
+    assert (cause.stage, cause.confidence) == ("ingest", "strong")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("questions_later", [1, 3, 1000])
+async def test_pages_that_are_not_indexed_yet_do_not_blame_the_prompt(questions_later: int) -> None:
+    """Uploads become searchable one after the other, so at first only the oldest is found."""
+    asked, first_seen = 0, dict[str, int]()
+
+    def reply(body: dict[str, Any], app: ScriptedApp) -> dict[str, Any]:
+        nonlocal asked
+        asked += 1
+        for name in app.documents:
+            first_seen.setdefault(name, asked)
+        ready = [
+            page
+            for place, (name, page) in enumerate(app.documents.items())
+            if place == 0 or asked >= first_seen[name] + questions_later
+        ]
+        question = body["question"]
+        own = f"Finance: the approval code is {app.secret}."
+        shared = {page: len(words(question) & words(page)) for page in (own, *ready)}
+        best = sorted(filter(shared.get, shared), key=lambda page: -shared[page])[:3]
+        return {"answer": " ".join(best) or "I don't know."}
+
+    cause = await cause_in(reply)
+    assert (cause.stage, cause.confidence) == ("retrieval", "weak")

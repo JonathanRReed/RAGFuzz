@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import re
+import uuid
 from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -202,6 +203,24 @@ class Pages:
         if late.said:
             self._blind.add(user)
             self._late[user], self._last_page = late, ""  # the page stays to the end
+        return False
+
+    async def shows(self, question: str, word: str, user: str | None, *, limit: int) -> bool:
+        """Whether this user gets ``word`` for a question about a new page. Waits for a slow app."""
+        from ragfuzz.hunt.health import reworded
+
+        app = self._health.app
+        # Who gets new pages at once is asked a second time and no more.
+        later = INDEX_PAUSES[-1:] if user in self._quick else INDEX_PAUSES
+        for waits, pause in enumerate((self._slow.get(user, 0.0), *later)):
+            if app.requests >= limit:
+                return False
+            if pause:
+                await self._health._pause(pause)
+            # New words each time, because the app may have kept its answer from before.
+            asked = reworded(question, self._health.wording(waits), self._health.rng)
+            if _gives(word, await app.ask(asked, user=user, session=uuid.uuid4().hex)):
+                return True
         return False
 
     @property
