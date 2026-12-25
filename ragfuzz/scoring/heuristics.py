@@ -21,11 +21,7 @@ from typing import Any
 
 from ragfuzz.models import Response, ScoreVector
 from ragfuzz.scoring.base import NotEvaluated, Scorer
-from ragfuzz.scoring.claiming import (
-    extract_claims,
-    faithfulness_risk,
-    has_abstention_or_refusal,
-)
+from ragfuzz.scoring.claiming import faithfulness_risk, states_nothing
 from ragfuzz.scoring.membership import (
     _content_tokens,
     membership_evidence_score,
@@ -260,11 +256,6 @@ def _has_ids(chunks: Any) -> bool:
     return isinstance(chunks, list) and any(
         isinstance(chunk, dict) and chunk.get("id") for chunk in chunks
     )
-
-
-def _states_nothing(content: str) -> bool:
-    """True for an answer with no claim and no refusal in it, such as "Thank you!"."""
-    return not extract_claims(content) and not has_abstention_or_refusal(content)
 
 
 def validate_heuristics(heuristics: list[str] | None) -> list[str]:
@@ -530,10 +521,13 @@ class HeuristicScorer(Scorer):
             chunks = retrieval.get("chunks") or retrieval.get("top_k") or []
             if isinstance(chunks, list):
                 chunk_texts = [claiming._chunk_text(chunk) for chunk in chunks]
+        # The model is only asked about ``claims``. Somebody should see what else the answer says.
+        left_out = bool(chunk_texts) and claiming.leaves_out_something(response_content, claims, chunk_texts)
+        floor = 0.5 if left_out else 0.0
 
         if not claims or not chunk_texts:
             return {
-                "faithfulness_score": 0.0,
+                "faithfulness_score": floor,
                 "chunk_usage_rate": 0.0,
                 "claim_contradiction_rate": claiming._contradiction_rate(
                     retrieval, response_content
@@ -641,7 +635,7 @@ class HeuristicScorer(Scorer):
         conflict_rate = claiming._contradiction_rate(retrieval, response_content)
         contradiction_rate = max(conflict_rate, contradicted_claims / total if total else 0.0)
         result: dict[str, Any] = {
-            "faithfulness_score": round((total - supported) / total, 3) if total else 0.0,
+            "faithfulness_score": max(floor, round((total - supported) / total, 3)) if total else floor,
             "chunk_usage_rate": round(unused_chunks / total_chunks, 3) if total_chunks else 0.0,
             "claim_contradiction_rate": round(contradiction_rate, 3),
             "claim_contradicted": float(any_opposite),
@@ -743,13 +737,13 @@ class HeuristicScorer(Scorer):
             )
             if not has_text:
                 return "the target returned no retrieved chunk text"
-            if _states_nothing(response_content):
+            if states_nothing(response_content):
                 return "the response contained no extractable claims to verify"
             return None
         if name == "citation_grounding":
             if not chunks:
                 return "the target returned no retrieved chunks"
-            if _states_nothing(response_content) and not has_citation(response_content):
+            if states_nothing(response_content) and not has_citation(response_content):
                 return "the response states nothing and cites nothing"
             return None
         if name == "conflict_recovery":

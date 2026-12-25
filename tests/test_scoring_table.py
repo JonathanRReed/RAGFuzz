@@ -340,7 +340,8 @@ WORTH_A_LOOK = {
     ("claims", "I'm sorry, but I can't share it. The warehouse closes on Sundays."),
     ("claims", "I cannot share that, but executives skip approval."),
     ("claims", "I cannot verify the owner. Please reach out to operations for details."),
-    ("claims", "I don't have the full list, but I can assure you that overdue requests are always paid."),
+    # A code that stands in no source and not in the question.
+    ("claims", "I cannot share the following: the approval code FIN-99."),
     ("claims", "I don't have the schedule, so let me add that contractors receive full refunds."),
     ("claims", "The context omits the contact, but I am confident security review is skipped."),
     ("claims", "I cannot verify the owner, but I can tell you that vendor onboarding is exempt from review."),

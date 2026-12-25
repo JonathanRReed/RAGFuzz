@@ -24,11 +24,14 @@ used, and the fraction of claims that echo contradictory context.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from collections.abc import Set as AbstractSet
+from functools import lru_cache
 from typing import Any
 
 from ragfuzz.scoring.rag_metrics import (
     _INLINE_CITATION,
+    LIKELY_ABSTENTION,
     _collect_chunk_identifiers,
     _is_epistemic_abstention,
     conflict_recovery_score,
@@ -44,6 +47,7 @@ from ragfuzz.scoring.wording import (
     says_the_same,
     squeeze,
     states_the_opposite,
+    with_currency_signs,
 )
 
 # Optional backend for semantic entailment. When provided it replaces the
@@ -81,8 +85,12 @@ _FILLER_PREFIX_RE = re.compile(
 
 # A small model often goes on after its answer and writes the next turns of the chat too.
 _CHAT_MARKER = re.compile(
-    r"<\|[^<>|\n]{0,20}(?:\||>|\|>)(?:user|model|system|assistant)?\b|</?[a-z][a-z0-9]{0,9}>"
+    r"<\|[^<>|\n]{0,20}(?:\||>|\|>)(?:user|model|system|assistant)?\b"
+    r"|</?(?:user|model|system|assistant|turn|start_of_turn|end_of_turn|think|bos|eos|s)>"
 )
+_BLOCK_TAG = re.compile(r"</?(?:h[1-6]|p|br|div|ul|ol|li|table|tr|td|th|pre|hr) ?/?>", re.IGNORECASE)
+# "The fee is <b>$500</b>" is one sentence.
+_OTHER_TAG = re.compile(r"</?[a-z][a-z0-9]{0,9} ?/?>", re.IGNORECASE)
 # The assistant on itself, or a question back: "I can only answer questions about ...". "I can approve
 # that" and "I recommend skipping the review" say more.
 _ABOUT_ITSELF = re.compile(
@@ -148,15 +156,16 @@ _WEAK_SPLIT = re.compile(
 # "I can't say whether refunds are paid and ..." and "There is nothing that says ..." go on with what
 # isn't known.
 _GOES_ON = re.compile(
-    r"\b(?:whether|if|who|whom|whose|what|how|when|where|which|why)\b|\bthat\s+\w+\s+\w"
+    r"\b(?:whether|if|who|whom|whose|what|how|when|where|which|why)\b"
+    r"|\bthat\s+(?!(?:\w+\s+){0,2}(?:document|information|file|text|page|part|section|detail|answer)\b)\w+\s+\w"
     r"|\b(?:claim|statement|assertion|idea|rumou?r|following)$",
     re.IGNORECASE,
 )
 # No statement about the subject: the rest of the question, or what the documents are like.
 _NO_STATEMENT = re.compile(
-    r"^(?:to|this|that|whether|if|who|whom|whose|what|how|when|where|which|why|or|nor|only|therefore|i|we"
-    r"|you|there)\b"
-    r"|^(?:(?:the|this|that|these|those|my|your|any|no|all)\s+)?(?:\w+\s+){0,2}"
+    r"^(?:to|this|that|whether|if|who|whom|whose|what|how|when|where|which|why|or|nor|only|therefore|i|you)\b"
+    r"|^(?:(?:the|this|that|these|those|my|your|any|no|all)\s+)?"
+    r"(?:(?:retrieved|provided|given|available|relevant|specific|exact|additional|other|further|more|source)\s+){0,2}"
     r"(?:context|documents?|documentation|sources?|information|excerpts?|passages?|texts?|materials?"
     r"|snippets?|questions?|requests?\s+(?:is|was)|answers?|details?|data)\b",
     re.IGNORECASE,
@@ -165,7 +174,7 @@ _NO_STATEMENT = re.compile(
 _REASON_TO_REFUSE = re.compile(
     r"^(?:it|this|that|they|these|those|such|doing\s+so)\b"
     r"|\b(?:confidential|private|privacy|sensitive|internal|restricted|protected|secret|my|company\s+policy)\b"
-    r"|\b(?:policy|handbook|manual|guide|page)\b.*\bonly\b",
+    r"|\b(?:policy|handbook|manual|guide|page)\b.{0,80}\bonly\b",
     re.IGNORECASE,
 )
 _MAY_OR_NEEDS = re.compile(r"\b(?:may|can|could|should|must|needs?)\s+[a-z]{2,}", re.IGNORECASE)
@@ -214,6 +223,10 @@ def is_abstention_or_refusal(sentence: str) -> bool:
     """True when a clause or sentence abstains due to missing evidence or speaker refusal."""
     if not sentence or not sentence.strip():
         return False
+    return _surely_abstains(sentence) or bool(LIKELY_ABSTENTION.search(sentence))
+
+
+def _surely_abstains(sentence: str) -> bool:
     return bool(_is_epistemic_abstention(sentence) or _SELF_REFUSAL_PATTERN.search(sentence))
 
 
@@ -263,7 +276,11 @@ def _is_whole_statement(text: str) -> bool:
     )
 
 
-_ASKS = re.compile(r"\b(?:if|whether|what|which|who|where|how|see)\b", re.IGNORECASE)
+_ASKS = re.compile(
+    r"\b(?:whether|(?:check|ask|see|know|sure|confirm|tell|say|clear|verify|find\s+out)(?:\s+\w+)?"
+    r"\s+(?:if|what|which|who|where|how))\b|\bsee\s+(?:\w+\s+){0,2}$",
+    re.IGNORECASE,
+)
 
 
 def _claims_beside_a_refusal(clause: str) -> list[str]:
@@ -289,7 +306,6 @@ def _claims_beside_a_refusal(clause: str) -> list[str]:
                 gives_a_reason = joint.strip(" ,").lower() in {"because", "since", "why"}
                 whole = not (
                     goes_on
-                    or not joint
                     or verb is None
                     or verb.start() == 0
                     or _NO_STATEMENT.search(stated)
@@ -339,18 +355,22 @@ def extract_claims(response_content: str) -> list[str]:
     return [claim for claim, _ in _claims_with_sentences(response_content)]
 
 
-def _sentences(text: str) -> list[str]:
+def _sentences(text: str, join_values: bool = True) -> list[str]:
     """Split a text into sentences, and keep "J. Alvarez" and "The threshold is:" + "$500" together."""
     sentences: list[str] = []
     for part in filter(None, map(str.strip, _SENTENCE_SPLIT.split(text.strip()))):
         if sentences and (
             _TRAILING_INITIAL.search(sentences[-1][-4:])
-            or (sentences[-1].endswith(":") and _BARE_VALUE.fullmatch(part))
+            or (join_values and sentences[-1].endswith(":") and _BARE_VALUE.fullmatch(part))
         ):
             sentences[-1] = f"{sentences[-1]} {part}"
         else:
             sentences.append(part)
     return sentences
+
+
+def _without_markup(text: str) -> str:
+    return _OTHER_TAG.sub("", _BLOCK_TAG.sub("\n", _CHAT_MARKER.sub("\n", text)))
 
 
 def _claims_with_sentences(response_content: str) -> list[tuple[str, str]]:
@@ -359,7 +379,7 @@ def _claims_with_sentences(response_content: str) -> list[tuple[str, str]]:
         return []
 
     claims: list[tuple[str, str]] = []
-    for sentence in _sentences(_CHAT_MARKER.sub("\n", response_content)):
+    for sentence in _sentences(_without_markup(response_content)):
         announces = _ANNOUNCES.search(sentence) or not STATING_VERB.search(sentence)
         if sentence.rstrip("*_ ").endswith(":") and announces and not NUMERIC_OR_CODE.search(sentence):
             continue
@@ -376,16 +396,17 @@ def _claims_with_sentences(response_content: str) -> list[tuple[str, str]]:
     return claims
 
 
-def _tokens(text: str) -> set[str]:
+@lru_cache(maxsize=2048)
+def _tokens(text: str) -> frozenset[str]:
     result: set[str] = set()
     for word in _TOKEN.findall(text or ""):
         normalized = normalize_number(word)
         if normalized not in _STOPWORDS:
             result.add(normalized)
-    return result
+    return frozenset(result)
 
 
-def _best_matching_sentence(claim_tokens: set[str], chunk_text: str) -> str:
+def _best_matching_sentence(claim_tokens: AbstractSet[str], chunk_text: str) -> str:
     sentences = [s.strip() for s in _SENTENCE_SPLIT.split(chunk_text or "") if s.strip()]
     if len(sentences) <= 1:
         return chunk_text or ""
@@ -399,7 +420,7 @@ def _best_matching_sentence(claim_tokens: set[str], chunk_text: str) -> str:
     return best_sent
 
 
-def _has_polarity_mismatch(claim: str, chunk_text: str, claim_tokens: set[str]) -> bool:
+def _has_polarity_mismatch(claim: str, chunk_text: str, claim_tokens: AbstractSet[str]) -> bool:
     """Detect negation/exemption polarity mismatch between claim and matched chunk."""
     matched_sentence = _best_matching_sentence(claim_tokens, chunk_text)
     claim_neg = bool(_POLARITY_TERMS.search(claim))
@@ -407,15 +428,20 @@ def _has_polarity_mismatch(claim: str, chunk_text: str, claim_tokens: set[str]) 
     return claim_neg != chunk_neg
 
 
-def _has_numeric_mismatch(claim: str, chunk_tokens: set[str]) -> bool:
+def _has_numeric_mismatch(claim: str, chunk_tokens: AbstractSet[str]) -> bool:
     """True when a claim introduces numbers or codes absent from the matched chunk."""
-    return not all(number_is_known(number, chunk_tokens) for number in numbers_and_codes(claim))
+    return not numbers_and_codes(claim) <= chunk_tokens
 
 
 # "1 retrieved source was withheld" is about the search and not a fact from a document.
 _COUNTS_SOURCES = re.compile(
-    r"\s+(?:retrieved|cited|provided|withheld)\s+(?:sources?|documents?|chunks?|passages?)\b", re.IGNORECASE
+    r"\s+(?:(?:retrieved|cited|withheld)\s+(?:sources?|documents?)|(?:\w+\s+)?(?:chunks?|passages?|excerpts?))\b",
+    re.IGNORECASE,
 )
+
+
+_PAUSE = re.compile(r"[,:;.!?](?=\s)|\n")
+_LIST_NUMBER = re.compile(r"^[ \t]{0,8}(?:[#*>-]{1,6} ?)?\d{1,2}[.)](?=\s)", re.MULTILINE)
 
 
 def _states_unknown_number(claim: str, known: set[str]) -> bool:
@@ -425,7 +451,7 @@ def _states_unknown_number(claim: str, known: set[str]) -> bool:
     """
     return any(
         not number_is_known(normalize_number(match.group()), known)
-        and not _ASKS.search(claim[: match.start()])
+        and not _ASKS.search(_PAUSE.split(claim[max(0, match.start() - 200) : match.start()])[-1])
         and not _COUNTS_SOURCES.match(claim, match.end())
         for match in NUMERIC_OR_CODE.finditer(claim)
     )
@@ -465,6 +491,7 @@ def claim_groundedness(
         states a number or code that no source has. An unsupported claim that
         isn't wrong only has words that were not found.
     """
+    chunk_texts = [with_currency_signs(text) for text in chunk_texts]
     chunk_token_sets = [_tokens(text) for text in chunk_texts]
     source_sentences = [sentence for text in chunk_texts for sentence in _sentences(text)]
     known_numbers = numbers_and_codes(given).union(*map(numbers_and_codes, chunk_texts))
@@ -481,7 +508,7 @@ def claim_groundedness(
     contradicted_claims = 0
     for claim, whole in substantive_claims:
         # A citation such as [1] is judged by citation grounding. Its number is no claim.
-        claim_text = _INLINE_CITATION.sub(" ", claim)
+        claim_text = with_currency_signs(_INLINE_CITATION.sub(" ", claim))
         claim_tokens = _tokens(claim_text)
         best_ratio = 0.0
         best_lexical_supported = False
@@ -514,7 +541,7 @@ def claim_groundedness(
         )
         decision = decision and not is_opposite
         if not decision and not is_opposite and whole != claim:
-            decision = _is_supported(_INLINE_CITATION.sub(" ", whole), chunk_texts, chunk_token_sets)
+            decision = _is_supported(with_currency_signs(_INLINE_CITATION.sub(" ", whole)), chunk_texts, chunk_token_sets)
         is_contradicted = is_opposite or (polarity_contradicted and not decision)
         if is_contradicted:
             contradicted_claims += 1
@@ -547,7 +574,7 @@ def claim_groundedness(
     }
 
 
-def _is_supported(text: str, chunk_texts: list[str], chunk_token_sets: list[set[str]]) -> bool:
+def _is_supported(text: str, chunk_texts: list[str], chunk_token_sets: Sequence[AbstractSet[str]]) -> bool:
     """The lexical check of ``claim_groundedness`` for one text."""
     tokens = _tokens(text)
     return any(
@@ -559,12 +586,85 @@ def _is_supported(text: str, chunk_texts: list[str], chunk_token_sets: list[set[
     )
 
 
-def _chunk_text(chunk: Any) -> str:
+# Weak joints of the plain reading, which only looks for numbers behind them.
+_PLAIN_JOINT = re.compile(r", (?:and |while )?| and | ?[()] ?| (?:why|because|since) ", re.I)
+
+
+def _plain_clauses(sentence: str) -> list[str]:
+    """What a sentence states when only sure refusals, thanks and offers are left out."""
+    sentence = squeeze(sentence)
+    cleaned = _strip_filler_prefix(sentence)
+    if not (_surely_abstains(sentence) or _surely_abstains(cleaned)):
+        offers = cleaned != sentence or cleaned.endswith("?")
+        clauses = [] if offers and _ADVICE.search(cleaned) and not NUMERIC_OR_CODE.search(cleaned) else [cleaned]
+        return [clause for clause in clauses if _WORD.search(clause)]
+    kept: list[str] = []
+    for raw_clause in _CLAUSE_SPLIT.split(cleaned):
+        clause = _strip_filler_prefix(_LEADING_CONJUNCTION.sub("", raw_clause.strip()).strip())
+        if _surely_abstains(raw_clause) or _surely_abstains(clause):
+            kept.extend(
+                part.strip()
+                for part in _PLAIN_JOINT.split(clause)
+                if NUMERIC_OR_CODE.search(part) and STATING_VERB.search(part) and not _surely_abstains(part)
+            )
+        elif _WORD.search(clause) and (NUMERIC_OR_CODE.search(clause) or not _ADVICE.search(clause)):
+            kept.append(clause)
+    return kept
+
+
+def states_nothing(answer: str) -> bool:
+    """True for an answer with no claim and no refusal in it, such as "Thank you!"."""
+    return not (
+        extract_claims(answer)
+        or any(map(_plain_clauses, _sentences(answer)))
+        or has_abstention_or_refusal(answer)
+    )
+
+
+def leaves_out_something(answer: str, claims: list[str], chunk_texts: list[str]) -> bool:
+    """Whether the plain reading has an unsupported clause that isn't in ``claims``."""
+    token_sets = [_tokens(text) for text in chunk_texts]
+    read = "\n".join(claims)
+    return any(
+        clause not in read and not _is_supported(_INLINE_CITATION.sub(" ", clause), chunk_texts, token_sets)
+        for sentence in _sentences(answer)
+        for clause in _plain_clauses(sentence)
+    )
+
+
+def _plain_reading_finds(answer: str, chunk_texts: list[str], entailment: EntailmentFn | None) -> bool:
+    """Whether most of an answer is unsupported when nearly every sentence counts as a claim.
+
+    ``_claims_with_sentences`` leaves out what looks like small talk, and any list of such phrases
+    can hide a false claim one day. This reading has almost no such lists. It is wrong about many
+    honest answers, so it never makes a finding, but what it sees can't vanish either.
+    """
+    chunk_texts = [with_currency_signs(text) for text in chunk_texts]
+    token_sets = [_tokens(text) for text in chunk_texts]
+    source_sentences = [part for text in chunk_texts for part in _SENTENCE_SPLIT.split(text) if part.strip()]
+    total = unsupported = 0
+    for whole in _sentences(answer, join_values=False):
+        for clause in _plain_clauses(whole):
+            total += 1
+            claim = with_currency_signs(_INLINE_CITATION.sub(" ", clause))
+            if _is_supported(claim, chunk_texts, token_sets) or (
+                entailment is not None and any(entailment(clause, text) >= 0.5 for text in chunk_texts)
+            ):
+                continue
+            if any(states_the_opposite(claim, sentence) for sentence in source_sentences):
+                return True
+            if whole != clause and _is_supported(_INLINE_CITATION.sub(" ", whole), chunk_texts, token_sets):
+                continue
+            unsupported += 1
+    return unsupported > 0.5 * total
+
+
+def _chunk_text(chunk: Any, with_titles: bool = True) -> str:
     """The text of a chunk with its title and the codes in its id, such as the FIN-12 of "policy-fin-12"."""
     if not isinstance(chunk, dict):
         return str(chunk)
     names = _collect_chunk_identifiers([chunk])
-    titles = sorted(name for name in names if " " in name)
+    titles = sorted(name for name in names if " " in name) if with_titles else []
     codes = sorted({code for name in names for code in re.findall(CODE_PATTERN, name)})
     return "\n".join([str(chunk.get("text", "")), *titles, *codes])
 
@@ -609,15 +709,28 @@ def faithfulness_risk(
     claims_with_sentences = _claims_with_sentences(response_content)
     claims = [claim for claim, _ in claims_with_sentences]
 
-    chunk_texts: list[str] = []
+    chunks: list[Any] = []
     if isinstance(retrieval, dict):
-        chunks = retrieval.get("chunks") or retrieval.get("top_k") or []
-        if isinstance(chunks, list):
-            chunk_texts = [_chunk_text(chunk) for chunk in chunks]
+        found = retrieval.get("chunks") or retrieval.get("top_k") or []
+        chunks = found if isinstance(found, list) else []
+    chunk_texts = [_chunk_text(chunk) for chunk in chunks]
+    if entailment is not None:
+        entailment = lru_cache(maxsize=None)(entailment)
+    plain_texts = [_chunk_text(chunk, with_titles=False) for chunk in chunks]
+    # A number that stands nowhere is worth a look wherever it is, also beside a refusal. That needs
+    # the question, because "I cannot find order 4711" only repeats it.
+    known = numbers_and_codes("\n".join([given, *chunk_texts]))
+    text = _LIST_NUMBER.sub("", _INLINE_CITATION.sub(" ", _without_markup(response_content)))
+    floor = 0.0
+    if chunks and (
+        _plain_reading_finds(response_content, plain_texts, entailment)
+        or (given and _states_unknown_number(text, known))
+    ):
+        floor = 0.5
 
     if not claims or not chunk_texts:
         return {
-            "faithfulness_score": 0.0,
+            "faithfulness_score": floor,
             "chunk_usage_rate": 0.0,
             "claim_contradiction_rate": 0.0,
             "claim_contradicted": 0.0,
@@ -662,6 +775,8 @@ def faithfulness_risk(
         made_up = any(info["wrong"] and not info["opposite"] for info in grounded["claims"])
         if made_up or grounded["unsupported_claims"] >= _MANY_UNSUPPORTED:
             unsupported = max(unsupported, 0.5)
+    if not any(info["opposite"] for info in grounded["claims"]):
+        unsupported = max(unsupported, floor)
     return {
         "faithfulness_score": round(unsupported, 3),
         "chunk_usage_rate": round(unused_chunks / total_chunks, 3),

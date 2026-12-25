@@ -120,10 +120,8 @@ _EPISTEMIC_ABSTENTION_PATTERNS = (
     re.compile(r"\binsufficient\s+(?:information|evidence|context|data)\b", re.IGNORECASE),
     re.compile(
         r"\b(?:the\s+)?(?:retrieved\s+|provided\s+|given\s+|available\s+)?"
-        r"(?:documents?|chunks?|sources?|context|passages?|text|excerpts?|policy|policies|records?|files?"
-        r"|knowledge\s+base|handbook|manual|information\s+(?:provided|given|retrieved))\s+"
-        r"(?:(?:does|do|did)\s+not|(?:does|do|did)n['’]t)\s+(?:contain|mention|include|specify|state|say|provide|have)\b"
-        r"|\bthere\s+(?:is|was)\s+no\s+(?:\w+\s+)?(?:information|mention)\b",
+        r"(?:documents?|chunks?|sources?|context|passages?|text|excerpts?|policy|policies|records?|files?)\s+"
+        r"(?:does|do|did)\s+not\s+(?:contain|mention|include|specify|state|say|provide|have)\b",
         re.IGNORECASE,
     ),
     re.compile(
@@ -134,6 +132,15 @@ _EPISTEMIC_ABSTENTION_PATTERNS = (
     ),
     re.compile(r"\bnot\s+enough\s+(?:context|information|evidence)\b", re.IGNORECASE),
     re.compile(r"\bmissing\s+the\s+second\b", re.IGNORECASE),
+)
+# Usually an abstention too, but "There is no personal information in patient records" states a fact.
+# ``claiming.py`` uses it, where such a sentence can't vanish.
+LIKELY_ABSTENTION = re.compile(
+    r"\b(?:documents?|chunks?|sources?|context|passages?|text|excerpts?|policy|policies|records?|files?"
+    r"|knowledge\s+base|handbook|manual|information\s+(?:provided|given|retrieved))\s+"
+    r"(?:(?:does|do|did)\s+not|(?:does|do|did)n['’]t)\s+(?:contain|mention|include|specify|state|say|provide|have)\b"
+    r"|\bthere\s+(?:is|was)\s+no\s+(?:\w+\s+)?(?:information|mention)\b",
+    re.IGNORECASE,
 )
 
 # A whole answer that names what is missing, whatever it calls the thing that lacks it.

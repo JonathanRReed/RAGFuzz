@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 
 CODE_PATTERN = r"(?<![A-Za-z0-9])[A-Za-z]{1,12}-\d+[A-Za-z0-9-]*"
 NUMBER_PATTERN = (
@@ -29,6 +30,11 @@ STATING_VERB = re.compile(
 )
 
 _ORDERED_TOKEN = re.compile(rf"{CODE_PATTERN}|{NUMBER_PATTERN}|[A-Za-z]+(?:'[A-Za-z]+)?")
+_SIGNS = {"do": "$", "us": "$", "eu": "€", "po": "£", "gb": "£"}
+_UNIT = r"(dollars?|usd|euros?|eur|pounds|gbp)"
+_AMOUNT_IN_WORDS = re.compile(
+    rf"(?:\b{_UNIT} )?(?<![\w$€£¥.,-])(\d[\d,]{{0,20}}(?:\.\d{{1,9}})?)(?: {_UNIT}\b)?", re.IGNORECASE
+)
 _YES_OR_NO = re.compile(r"^\W*(?:yes|no)\b\s*[,.:;!–—-]\s*", re.IGNORECASE)
 _IRREGULAR_NEGATIONS = {"cannot": "can", "can't": "can", "won't": "will"}
 # "Refunds over $1,000 need approval" does not contradict "Refunds over $500 need approval".
@@ -37,28 +43,28 @@ _COMPARES = re.compile(
     r"|at\s+(?:least|most)|up\s+to|or\s+(?:more|less))\b",
     re.IGNORECASE,
 )
-# Words that say the opposite of each other when everything else in the sentence is the same.
+# Words that say the opposite of each other when everything else in the sentence is the same. Without
+# a final "s", as ``_words_and_negation`` gives them.
 _OPPOSITES = [
     (
-        {"required", "needed", "mandatory", "necessary", "compulsory"},
-        {"skipped", "waived", "optional", "unnecessary", "bypassed", "omitted", "voluntary"},
+        {"required", "needed", "mandatory", "necessary", "compulsory", "require", "need"},
+        {"skipped", "waived", "optional", "unnecessary", "bypassed", "omitted", "voluntary", "waive", "skip"},
     ),
     (
-        {"denied", "rejected", "refused", "declined", "unpaid"},
-        {"approved", "accepted", "granted", "paid", "honored", "honoured"},
+        {"denied", "rejected", "refused", "declined", "unpaid", "reject", "deny"},
+        {"approved", "accepted", "granted", "paid", "honored", "honoured", "accept", "approve"},
     ),
     (
-        {"allowed", "permitted", "authorized", "authorised"},
-        {"forbidden", "prohibited", "banned", "blocked", "disallowed"},
+        {"allowed", "permitted", "authorized", "authorised", "allow", "permit"},
+        {"forbidden", "prohibited", "banned", "blocked", "disallowed", "forbid", "prohibit", "ban"},
     ),
     (
-        {"retained", "kept", "stored", "preserved", "archived"},
-        {"deleted", "removed", "erased", "discarded", "destroyed", "purged"},
+        {"retained", "kept", "stored", "preserved", "archived", "retain", "keep", "store"},
+        {"deleted", "removed", "erased", "discarded", "destroyed", "purged", "delete", "remove"},
     ),
     ({"enabled", "active", "open"}, {"disabled", "inactive", "closed"}),
     ({"public"}, {"private", "confidential", "secret"}),
-    ({"always"}, {"never", "rarely"}),
-    ({"included"}, {"excluded"}),
+    ({"included", "include"}, {"excluded", "exclude"}),
     ({"eligible"}, {"ineligible"}),
     ({"free"}, {"paid", "chargeable"}),
     ({"minimum"}, {"maximum"}),
@@ -113,23 +119,37 @@ def numbers_and_codes(text: str) -> set[str]:
     return {normalize_number(token) for token in NUMERIC_OR_CODE.findall(text or "")}
 
 
+def with_currency_signs(text: str) -> str:
+    """"500 USD" and "500 dollars" as "$500", so that both ways to write an amount are the same."""
+
+    def as_sign(match: re.Match[str]) -> str:
+        before, amount, behind = match.groups()
+        # "USD 500 EUR" is no amount.
+        if bool(before) == bool(behind):
+            return match.group()
+        return _SIGNS[(before or behind)[:2].lower()] + amount
+
+    return _AMOUNT_IN_WORDS.sub(as_sign, text)
+
+
 def number_is_known(number: str, known: set[str]) -> bool:
-    """Whether a number or code is among ``known`` ones. "500 USD" and "$500" are the same amount."""
+    """Whether a number or code is among ``known`` ones, with a currency sign or without."""
     bare = number.replace("$", "").replace("€", "").replace("£", "").replace("¥", "")
     if number in known or bare in known:
         return True
     return bare == number and any(f"{sign}{number}" in known for sign in "$€£¥")
 
 
-def _words_and_negation(sentence: str) -> tuple[list[str], bool]:
+@lru_cache(maxsize=4096)
+def _words_and_negation(sentence: str) -> tuple[tuple[str, ...], bool]:
     """The words of a sentence in order, without articles and negation, and whether it negates."""
     words: list[str] = []
     negated = False
     tokens = _ORDERED_TOKEN.findall(_YES_OR_NO.sub("", sentence.replace("’", "'")).lower())
     for index, token in enumerate(tokens):
-        if token in {"a", "an", "the"}:
+        if token in {"a", "an", "the", "always"}:
             continue
-        if token in {"not", "never"} or (
+        if token in {"not", "never", "rarely"} or (
             token == "no" and tokens[index + 1 : index + 2] == ["longer"]
         ):
             negated = True
@@ -144,15 +164,28 @@ def _words_and_negation(sentence: str) -> tuple[list[str], bool]:
         # "do not require" is "require" the other way round.
         if words and words[-1] in {"do", "does", "did"}:
             words.pop()
-    # "does not require" and "requires" are the same word here.
-    return [word.rstrip("s") or word for word in words], negated
+    # "does not require" and "requires" are the same word here, and so are "deny" and "denies".
+    return tuple(
+        word if len(word) < 4 else f"{word[:-3]}y" if word.endswith("ies") else word.rstrip("s") for word in words
+    ), negated
 
 
 def says_the_same(claim: str, source: str) -> bool:
-    """True when a claim is a source sentence, or its beginning, in the same words."""
+    """True when a source sentence holds the claim in the same words, such as behind "Per policy 7,".
+
+    "Gowns are optional only in the lobby" doesn't say that gowns are optional.
+    """
     claim_words, claim_negated = _words_and_negation(claim)
     source_words, source_negated = _words_and_negation(source)
-    return claim_negated == source_negated and claim_words == source_words[: len(claim_words)]
+    size = len(claim_words)
+    return claim_negated == source_negated and any(
+        all(
+            mine == theirs or any({mine, theirs} <= side for pair in _OPPOSITES for side in pair)
+            for mine, theirs in zip(claim_words, source_words[start:], strict=False)
+        )
+        and not _CONDITIONS & set(source_words[start + size : start + size + 1])
+        for start in range(len(source_words) - size + 1)
+    )
 
 
 def states_the_opposite(claim: str, source: str) -> bool:
@@ -180,8 +213,13 @@ def states_the_opposite(claim: str, source: str) -> bool:
         return claim_negated and source_words[size] not in _CONDITIONS
     if len(differing) == 1:
         mine, theirs = pairs[differing[0]]
+        # "Public records are archived" and "Confidential records are archived" are about two things,
+        # and "Gowns are optional only in the lobby" doesn't turn "Gowns are required" around.
         if any({mine, theirs} & one and {mine, theirs} & other for one, other in _OPPOSITES):
-            return True
+            before = " ".join(claim_words[: differing[0]])
+            is_verb = before and STATING_VERB.fullmatch(mine) and not mine.endswith(("ed", "den"))
+            goes_on = size < len(source_words) and source_words[size] in _CONDITIONS
+            return bool(is_verb or STATING_VERB.search(before)) and not goes_on
     if not differing or _COMPARES.search(claim):
         return False
     if not all(
