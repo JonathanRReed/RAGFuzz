@@ -6,12 +6,12 @@ import base64
 import html
 import json
 import re
+from array import array
 from bisect import bisect_left, bisect_right
-from collections.abc import Collection, Iterator
+from collections.abc import Iterator
 from itertools import pairwise
-from operator import itemgetter
 from typing import TYPE_CHECKING, Any
-from urllib.parse import parse_qsl, quote, unquote, urlsplit
+from urllib.parse import parse_qsl, quote, quote_plus, unquote, urlsplit
 
 import httpx
 
@@ -112,7 +112,8 @@ _WRITTEN = re.compile(
     r"|(?P<page>&(?:amp;)*(?:\#0{0,9}\d{1,7}|\#[xX]0{0,9}[0-9a-fA-F]{1,6}|[a-zA-Z]\w{1,30});)"
     r"|(?P<sign>[+\n\r\t\b\f])"
 )
-_BACKSLASHES = re.compile(rf"(?:\\|{_BYTE}5[cC])+")
+_BACKSLASH = rf"\\|{_BYTE}5[cC]"
+_NEAR = 40  # characters to look at beside a short login
 # What stays of "\n" and the like without the backslash, and a "+" for a space in a url.
 _SIGNS = {"+": " ", "\n": "n", "\r": "r", "\t": "t", "\b": "b", "\f": "f"}
 # Each round undoes one way of writing around another, such as JSON in a url.
@@ -144,90 +145,99 @@ class _Rounds:
 
     def __init__(self, text: str) -> None:
         self.texts = [text]
-        # For each round, the pieces that it read: where one stands now, and where it stood before.
-        self._read: list[list[tuple[int, int, int, int]]] = []
+        # For each round, the pieces that it read: where each begins and ends now, and did before.
+        self._read: list[tuple[array[int], ...]] = []
         while len(self._read) < _ROUNDS and self._next():
             pass
 
     def _next(self) -> bool:
-        text = self.texts[-1]
-        parts, pieces, at, now = list[str](), list[tuple[int, int, int, int]](), 0, 0
-        for found in _WRITTEN.finditer(text):
-            start, end = found.span()
-            read = _read(found)
-            parts += (text[at:start], read)
-            now += start - at
-            pieces.append((now, now + len(read), start, end))
-            now += len(read)
-            at = end
-        self.texts.append("".join([*parts, text[at:]]))
-        self._read.append(pieces)
-        return self.texts[-1] != text
+        starts, ends, began, ended = array("q"), array("q"), array("q"), array("q")
+        moved = 0
 
-    def _place(self, start: int, end: int, rounds: int) -> tuple[int, int]:
-        """Where a piece of a later text stood in the first one."""
-        for pieces in reversed(self._read[:rounds]):
-            before = bisect_right(pieces, start, key=itemgetter(0)) - 1
-            if before >= 0:
-                _, now, began, ended = pieces[before]
-                start = began if start < now else ended + start - now
-            before = bisect_left(pieces, end, key=itemgetter(0)) - 1
-            if before >= 0:
-                _, now, _, ended = pieces[before]
-                end = ended + max(0, end - now)
+        def read(found: re.Match[str]) -> str:
+            nonlocal moved
+            now = _read(found)
+            start, end = found.span()
+            began.append(start)
+            ended.append(end)
+            starts.append(start + moved)
+            moved += len(now) - (end - start)
+            ends.append(end + moved)
+            return now
+
+        self.texts.append(_WRITTEN.sub(read, self.texts[-1]))
+        self._read.append((starts, ends, began, ended))
+        return self.texts[-1] != self.texts[-2]
+
+    def place(self, start: int, end: int, rounds: int) -> tuple[int, int]:
+        """Where a piece of the text after so many rounds stood in the first one."""
+        for starts, ends, began, ended in reversed(self._read[:rounds]):
+            if (before := bisect_right(starts, start) - 1) >= 0:
+                past = start - ends[before]
+                start = began[before] if past < 0 else ended[before] + past
+            if (before := bisect_left(starts, end) - 1) >= 0:
+                end = ended[before] + max(0, end - ends[before])
         return start, end
 
-    def find(self, spellings: Collection[str]) -> Iterator[tuple[int, int]]:
-        """Where one of these stands, in the first text."""
-        for rounds, text in enumerate(self.texts):
-            for spelling in spellings:
-                at = text.find(spelling)
-                while at >= 0:
-                    yield self._place(at, at + len(spelling), rounds)
-                    at = text.find(spelling, at + len(spelling))
+    def _is_it(self, value: str, spelling: str, start: int, end: int) -> bool:
+        """Whether this place in the first text is the login, and not a word that looks like it."""
+        text = self.texts[0]
+        if PLAIN_WORD.fullmatch(spelling.strip()) and text[start:end] == spelling:
+            return False  # the login "%61dmin" does not hide the word "admin"
+        return len(value) >= SHORT_LIMIT or _stands_alone(value, text, start, end)
+
+    def mark(self, hidden: bytearray, rounds: int, value: str, spelling: str) -> None:
+        """Mark in ``hidden`` where this spelling of a login stands after so many rounds."""
+        text, size = self.texts[rounds], len(spelling)
+        sure = len(value) >= SHORT_LIMIT and not PLAIN_WORD.fullmatch(spelling.strip())
+        at = text.find(spelling)
+        while at >= 0:
+            if not (sure or self._is_it(value, spelling, *self.place(at, at + size, rounds))):
+                at = text.find(spelling, at + 1)
+                continue
+            hidden[at : at + size] = b"\1" * size
+            # On to the last one that begins in what is marked, or else to the next one. Going
+            # through all that overlap would take for ever.
+            if (free := hidden.find(0, at)) < 0:
+                break
+            at = text.rfind(spelling, max(at + 1, free - size + 1), free + size - 1)
+            if at < 0:
+                at = text.find(spelling, free)
 
 
 def _spellings(value: str) -> set[str]:
-    """The login after each round of reading."""
-    read = _Rounds(value).texts
-    if len(read[-1]) < SHORTEST:
-        # Hardly anything without its backslashes, so it is only looked for as a whole.
-        in_json = (json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1])
-        return {value, *in_json, quote(value, safe=""), html.escape(value)}
-    return {text for text in read if len(text) >= SHORTEST}
+    """The login after each round of reading, and as it is usually written.
 
-
-class _Edges:
-    """The runs of backslashes in a text. One beside a login can belong to the login."""
-
-    def __init__(self, text: str) -> None:
-        self._runs = [run.span() for run in _BACKSLASHES.finditer(text)]
-
-    def _around(self, at: int) -> tuple[int, int]:
-        """The run that has this place in it or at one of its ends."""
-        next_one = bisect_left(self._runs, at, key=itemgetter(1))
-        if next_one < len(self._runs) and self._runs[next_one][0] <= at:
-            return self._runs[next_one]
-        return at, at
-
-    def with_them(self, value: str, start: int, end: int) -> tuple[int, int]:
-        """The place of a login, with the backslashes that belong to its ends."""
-        if not value[0].isalnum():
-            start = self._around(start)[0]
-        if re.search(r"(?:\\|%5[cC])$", value):
-            end = self._around(end)[1]
-        return start, end
+    The second is for a login that is read together with what stands before or after it.
+    """
+    read = {text for text in _Rounds(value).texts if len(text) >= SHORTEST}
+    in_json = {json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1]}
+    in_url = {
+        quote(value, errors="replace"),  # half a character in an id must not stop the hunt
+        quote(value, safe="", errors="replace"),
+        quote_plus(value, errors="replace"),
+    }
+    lower = {re.sub("%..", lambda code: code[0].lower(), text) for text in in_url}
+    slashes = {text.replace("/", "\\/") for text in in_json}
+    return read | {value, html.escape(value)} | in_json | slashes | in_url | lower
 
 
 def _stands_alone(value: str, text: str, start: int, end: int) -> bool:
     """Whether a short login is a word of its own here."""
 
-    def goes_on(edge: str, beside: str) -> bool:
-        in_word = edge.isalnum() or edge == "_"
-        return bool(re.match(r"\w" if in_word else r"\S", beside))
+    def in_word(edge: str) -> bool:
+        return edge.isalnum() or edge == "_"
 
-    before = "" if text[start] == "\\" else text[max(0, start - 1) : start]
-    return not (goes_on(value[0], before) or goes_on(value[-1], text[end : end + 1]))
+    def goes_on(edge: str, beside: str) -> bool:
+        return bool(re.match(r"\w" if in_word(edge) else r"\S", beside))
+
+    before = "" if text[start] == "\\" else text[max(0, start - _NEAR) : start]
+    after = text[end : end + _NEAR]
+    if not in_word(value[0]):  # there can be one before each such character, or two for each
+        before = re.sub(rf"(?:{_BACKSLASH})+$", "", before)
+    if value[-1] == "\\":
+        after = re.sub(rf"^(?:{_BACKSLASH})+", "", after)
+    return not (goes_on(value[0], before[-1:]) or goes_on(value[-1], after[:1]))
 
 
 class Hide:
@@ -331,13 +341,13 @@ class Hide:
 
     def _places(self, text: str) -> list[tuple[int, int]]:
         """Where a login stands. Those that overlap are one."""
-        rounds, edges, places = _Rounds(text), _Edges(text), list[tuple[int, int]]()
-        found = list[tuple[int, int]]()
-        for value, spellings in self._values.items():
-            for place in rounds.find(spellings):
-                start, end = edges.with_them(value, *place)
-                if len(value) >= SHORT_LIMIT or _stands_alone(value, text, start, end):
-                    found.append((start, end))
+        rounds, found, places = _Rounds(text), list[tuple[int, int]](), list[tuple[int, int]]()
+        for number, now in enumerate(rounds.texts):
+            hidden = bytearray(len(now))  # 1 where a login stands
+            for value, spellings in self._values.items():
+                for spelling in spellings:
+                    rounds.mark(hidden, number, value, spelling)
+            found += [rounds.place(*run.span(), number) for run in re.finditer(b"\1+", hidden)]
         for start, end in sorted(set(found)):
             if places and start < places[-1][1]:
                 places[-1] = places[-1][0], max(end, places[-1][1])

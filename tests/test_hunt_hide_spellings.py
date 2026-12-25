@@ -87,6 +87,41 @@ def test_a_short_login_is_hidden_only_as_a_word_of_its_own() -> None:
     assert hide.text("ba7/k and a7/kb") == "ba7/k and a7/kb"
 
 
+def test_a_short_login_with_a_backslash_in_front_is_hidden() -> None:
+    hide = _hide("\\ab9", "'/<9/")
+    assert hide.text("It is \\\\ab9 or %5C%5Cab9.") == f"It is {REDACTED} or {REDACTED}."
+    assert _left(hide.text("It is \\'/<9/ here")).split() == ["It", "is", "here"]
+
+
+@pytest.mark.parametrize(
+    ("login", "text"),
+    [
+        ("u0041key/9X7Q", "C:\\\\u0041key\\/9X7Q"),  # JSON that writes "\\/"
+        ("u0041key/9X7Q", "C%3A%5Cu0041key%2F9X7Q"),
+        ("41ab/c9X7", "100%41ab\\/c9X7"),
+        ("25ab/c9X7", "100%2525ab%2Fc9X7"),
+        ("abc/9X7%25", "abc%2F9X7%252541"),
+        ("abc/9X7%", "abc%2F9X7%2541"),
+    ],
+)
+def test_the_text_right_beside_a_login_does_not_keep_it_readable(login: str, text: str) -> None:
+    shown = _hide(login).text(text)
+    assert REDACTED in shown and "9X7" not in shown and "ab" not in shown, shown
+
+
+def test_a_login_that_reads_back_to_a_word_does_not_hide_the_word() -> None:
+    hide = _hide("%61dmin", "\\password")
+    assert hide.text("It is %2561dm%69n") == f"It is {REDACTED}"
+    text = "The admin has a password, "
+    assert hide.text(text + "%61dmin and \\\\password") == f"{text}{REDACTED} and {REDACTED}"
+
+
+def test_half_a_character_in_an_id_stops_nothing() -> None:
+    hide = Hide()
+    hide.add_start_data({}, "run\ud83d9X7")
+    assert hide.text("It is run\ud83d9X7 or run\\ud83d9X7.") == f"It is {REDACTED} or {REDACTED}."
+
+
 def test_a_login_of_hardly_more_than_backslashes_does_not_hide_other_text() -> None:
     hide = _hide("\\\\\\a1")
     assert hide.text("a1 and \\a1") == "a1 and \\a1"
@@ -115,3 +150,21 @@ def test_a_long_answer_is_read_in_time(login: str, answer: str) -> None:
         f"hide.text({answer!r} * (400_000 // {len(answer)}))\n"
     )
     subprocess.run([sys.executable, "-c", code], check=True, timeout=30)
+
+
+def test_many_cookies_that_overlap_are_hidden_in_time_and_in_little_memory() -> None:
+    # 1,000 cookies that are pieces of one text, and an answer that repeats it. Keeping a note of
+    # each place for each cookie took 25 seconds and more than 1 GB.
+    code = (
+        "import resource, sys\n"
+        "from ragfuzz.hunt.hide import REDACTED, Hide\n"
+        "unit = ''.join(chr(97 + i * 7 % 26) + str(i % 10) for i in range(50))\n"
+        "hide = Hide()\n"
+        "for i in range(1000):\n"
+        "    hide.add_set_cookie(f's{i}=' + (unit * 2)[i % 100 : i % 100 + 8 + i // 100])\n"
+        "shown = hide.text('%5cu0026#92;' + 'u0026#92;' * 6 + ' ' + unit * 2000)\n"
+        "assert shown.endswith(' ' + REDACTED)\n"
+        "used = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss\n"
+        "assert used / (1 if sys.platform == 'darwin' else 1 / 1024) < 400_000_000, used\n"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=60)
