@@ -89,6 +89,8 @@ SPEAKS_AGAINST = {
     "nobody_to_ask": ["code"],
     "not_checked": "It was not checked that every ordinary answer is right.",
     "untested": "The app did not seem to work.",
+    "left_out": ["Not tested: obey."],
+    "nothing_to_test": "No attack fits this app file.",
     "stopped": "The app failed.",
     "finished": False,
     "observations": [],

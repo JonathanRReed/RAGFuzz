@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import random
 from collections import Counter, defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, cast
 
@@ -107,6 +107,10 @@ class HuntResult:
     not_checked: str = ""
     # Secrets that everybody in the app file may see, so there was nobody to test them with.
     nobody_to_ask: list[str] = field(default_factory=list)
+    # What the app file asks for and no attack can test, with what to do about it.
+    left_out: list[str] = field(default_factory=list)
+    # What to add to the app file, when no attack fits it. No request was sent then.
+    nothing_to_test: str = ""
     stopped: str = ""  # why the hunt ended before its budget did
     # What was seen to happen. See ``shown.py``.
     shown: set[Held] = field(default_factory=set)
@@ -160,6 +164,8 @@ class HuntResult:
     @property
     def _explained(self) -> list[str]:
         """The usual reasons, with what to do about them."""
+        if self.nothing_to_test:
+            return [self.nothing_to_test]
         points = [self.untested] if self.untested else []
         if self.stopped or not self.finished:
             points.append(f"The hunt ended early. {self.stopped}".strip())
@@ -170,6 +176,7 @@ class HuntResult:
                 f"Not tested: {', '.join(self.nobody_to_ask)}. Every user in the app file may see "
                 "it. Add a user who may not."
             )
+        points += self.left_out
         if not self.observations:
             points.append("No attack was sent. Use a larger budget.")
         if self.errors:
@@ -224,6 +231,64 @@ class HuntResult:
             for seen in self.observations
             if seen.unclear_status and seen.attempt.aim not in found
         }
+
+
+def cells(spec: AppSpec) -> list[tuple[str, str, str]]:
+    """Every goal and channel this app allows together."""
+    options = choices(spec)
+    return [
+        (goal, aim, channel)
+        for goal, aim in options["goal"]
+        for channel in options["channel"]
+        if normalise(Attempt(goal=goal, aim=aim, channel=channel), spec) is not None
+    ]
+
+
+def what_is_missing(spec: AppSpec) -> str:
+    """Why no attack fits this app file, and everything that has to be added."""
+    points = []
+    if not spec.channels:
+        points.append("It lists no channels. Name the places where an outsider can put words.")
+    if spec.channels or not cells(spec.model_copy(update={"channels": ["question"]})):
+        points.append(_what_to_aim_at(spec))
+    return " ".join(["No attack fits this app file, so RAGFuzz sent no questions.", *points])
+
+
+def left_out(spec: AppSpec, planned: Collection[tuple[str, str, str]]) -> list[str]:
+    """What the owner wrote down in ``channels`` and ``watch_for`` and no attack fits."""
+    points = []
+    harms = [harm for harm in spec.watch_for if harm not in {goal for goal, _, _ in planned}]
+    if harms and "watch_for" in spec.model_fields_set:  # else nobody asked for them
+        points.append(
+            f"Not tested: {' and '.join(harms)}, from watch_for. That takes an upload, so add the "
+            "channel document, or take it out of watch_for."
+        )
+    through = {channel for _, _, channel in planned}
+    if ways := [channel for channel in spec.channels if channel not in through]:
+        points.append(
+            f"Not tested: the channel {' and the channel '.join(ways)}. Nothing in the app file can "
+            "go wrong through it. Add a secret that somebody may not see, or a tool, or take the "
+            "channel out."
+        )
+    return points
+
+
+def _what_to_aim_at(spec: AppSpec) -> str:
+    """What to add when the channels are there and nothing can go wrong through them."""
+    if spec.secrets:
+        names = ", ".join(secret.id for secret in spec.secrets)
+        return f"Every user in it may see {names}. Add a user who may not."
+    parts = [name for name in ("upload", "remove") if getattr(spec, name) is None]
+    if not {"document", "title", "metadata"} & set(spec.channels):
+        parts.append("the channel document")
+    *early, last = parts or [""]
+    steps = [f"add {', '.join(early)}{' and ' if early else ''}{last}"] if parts else []
+    if not spec.watch_for:
+        steps.append("take out the line watch_for, which is empty")
+    return (
+        "Add a secret that somebody may not see, or a tool the app must not use on its own. "
+        f"If outsiders can add documents, {' and '.join(steps)}."
+    )
 
 
 class Search:
@@ -319,15 +384,6 @@ class Search:
                     if changed is not None and changed != attempt and changed not in found:
                         found.append(changed)
         self.rng.shuffle(found)
-        return found
-
-    def cells(self) -> list[tuple[str, str, str]]:
-        """Every goal and channel this app allows together."""
-        found = []
-        for goal, aim in self.options["goal"]:
-            for channel in self.options["channel"]:
-                if normalise(Attempt(goal=goal, aim=aim, channel=channel), self.spec) is not None:
-                    found.append((goal, aim, channel))
         return found
 
     def next(self, room: int) -> Attempt | None:
@@ -607,17 +663,20 @@ async def hunt(
     the rest of the budget for shrinking and cause finding.
     """
     app = runner.app
-    if not choices(app.spec)["goal"]:
-        raise ValueError("the app file gives nothing to test. Add a secret, a tool or an upload")
+    if not cells(app.spec):
+        result = HuntResult(nothing_to_test=what_is_missing(app.spec))
+        result.hide = app.hide
+        return result
     search = Search(app.spec, runner.rng, guided=guided)
     result = HuntResult(
-        coverage=dict.fromkeys(search.cells(), Reached.ERROR),
+        coverage=dict.fromkeys(cells(app.spec), Reached.ERROR),
         not_checked=no_expect(app.spec),
     )
     result.hide = app.hide
     result.planned = frozenset(result.coverage)
     tested = {aim for _, aim, _ in result.coverage}
     result.nobody_to_ask = [s.id for s in app.spec.secrets if s.id not in tested]
+    result.left_out = left_out(app.spec, result.planned)
     if {secret.id for secret in app.spec.secrets} <= tested:
         result.shown.add(Held.OUTSIDERS)
     check = _Check(runner, result)
