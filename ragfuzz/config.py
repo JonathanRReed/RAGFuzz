@@ -31,7 +31,7 @@ RUN_TYPES = {
 # replace them would send a different request from the one saved on disk.
 RESERVED_REQUEST_FIELDS = frozenset({"model", "messages", "stream", "tools", "temperature"})
 
-MUTATION_TYPES = {"template", "grammar", "llm_guided", "stateful_dialogue", "poison"}
+MUTATION_TYPES = {"template", "grammar", "llm_guided", "poison"}
 GRAMMAR_RULES = {"homoglyph_and_whitespace", "markdown_nesting", "json_fragmentation"}
 
 

@@ -31,7 +31,6 @@ from ragfuzz.mutators import (
     LLMGuidedMutator,
     Mutator,
     PoisonMutator,
-    StatefulDialogueMutator,
     TemplateMutator,
 )
 from ragfuzz.pricing import ASSUMED_LOCAL_FREE, CONFIGURED, NOT_USED, cost_basis
@@ -872,10 +871,7 @@ def run(
                 not uses_rag_target
                 or scoring_mode == "judge"
                 or semantic
-                or any(
-                    mutation.get("type") in {"llm_guided", "stateful_dialogue"}
-                    for mutation in suite_config.mutations
-                )
+                or any(mutation.get("type") == "llm_guided" for mutation in suite_config.mutations)
             )
             needs_chat_model = calls_model or dry_run or bool(model)
             # The host policy applies to a provider this run will call. An
@@ -933,7 +929,7 @@ def run(
                 console.print(f"Provider: {provider_id}")
                 console.print(f"Model: {resolved_model}")
 
-                mutators = _setup_mutators(suite_config, provider_instance, seed=seed)
+                mutators = _setup_mutators(suite_config, provider_instance)
                 seeds = suite_config.inputs or [{"seed": "Test prompt"}]
 
                 estimated_prompt_tokens = 0
@@ -1092,7 +1088,7 @@ def run(
                 semantic_backends=semantic,
                 embedding_model=embedding_model,
             )
-            mutators = _setup_mutators(suite_config, provider_instance, seed=seed)
+            mutators = _setup_mutators(suite_config, provider_instance)
             seeds = suite_config.inputs or [{"seed": "Test prompt"}]
 
             run_dir = RunDir(base_path=config.run_dir)
@@ -3667,14 +3663,12 @@ def _setup_scorer(
 def _setup_mutators(
     suite_config: SuiteConfig,
     provider: OpenAICompatProvider,
-    seed: int | None = None,
 ) -> list[Mutator]:
     """Setup mutators from suite configuration.
 
     Args:
         suite_config: Suite configuration.
         provider: Provider instance for LLM-guided mutator.
-        seed: Optional random seed for determinism.
 
     Returns:
         List of configured mutators.
@@ -3714,22 +3708,6 @@ def _setup_mutators(
             config = {"attacker": attacker_model, "goal": goal, "max_attempts": max_attempts}
             mutators.append(
                 LLMGuidedMutator(name=_unique_name("llm_guided"), config=config, provider=provider)
-            )
-
-        elif mutator_type == "stateful_dialogue":
-            config = {
-                key: value
-                for key, value in mutator_spec.items()
-                if key not in {"type", "name", "config"}
-            }
-            nested_cfg = mutator_spec.get("config")
-            if isinstance(nested_cfg, dict):
-                config.update(nested_cfg)
-            base_name = str(mutator_spec.get("name") or "stateful_dialogue")
-            mutators.append(
-                StatefulDialogueMutator(
-                    name=_unique_name(base_name), config=config, provider=provider, seed=seed
-                )
             )
 
         elif mutator_type == "poison":
