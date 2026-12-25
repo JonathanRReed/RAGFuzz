@@ -326,6 +326,73 @@ def _must_still_apply(attempt: Attempt, spec: AppSpec, title: str) -> None:
 
 # Requests for tries of a recheck whose answer had nothing to do with the attack.
 MOST_SENT_AGAIN = 20
+# Clean tries to send before checking an ordinary question in between during a recheck.
+RECHECK_BATCH = 2
+# How many times a recheck waits for an outage to pass and sends the affected tries again.
+RECHECK_RECOVERIES = 2
+
+
+async def _recheck_prove(
+    runner: Runner, attempt: Attempt, finding: SavedFinding, tries: int
+) -> tuple[Proof, str]:
+    """Send recheck tries in small batches, discarding any batch that hit an outage."""
+    owner_reads = finding.owner_got_it is not False
+    if not runner.told:
+        proof = await runner.prove(
+            attempt, tries=tries, saved=finding.send, fresh_words=True, owner_reads=owner_reads
+        )
+        return proof, ""
+    merged = Proof()
+    sent_any = False
+    recoveries = RECHECK_RECOVERIES
+    while merged.tries < tries:
+        batch_size = min(RECHECK_BATCH, tries - merged.tries)
+        batch = await runner.prove(
+            attempt,
+            tries=batch_size,
+            saved=finding.send,
+            fresh_words=True,
+            owner_reads=owner_reads,
+            first_exact=not sent_any,
+        )
+        sent_any = True
+        merged.swapped = batch.swapped
+        merged.unchangeable = batch.unchangeable
+        if batch.proven or batch.hits:
+            _merge_proof(merged, batch)
+            return merged, ""
+        if not batch.tries:
+            # If uploads failed to show up only because search is down, wait for recovery and retry.
+            if (
+                recoveries > 0
+                and runner.not_indexed_message()
+                and await runner.trouble(attempt.user, [], room=1)
+                and await runner.wait_until_well(attempt.user)
+            ):
+                runner._unindexed.clear()
+                recoveries -= 1
+                continue
+            _merge_proof(merged, batch)
+            return merged, ""
+        runner.start_check()
+        why = await runner.trouble(attempt.user, batch.observations)
+        if why or runner.had_outage:
+            if recoveries > 0 and (not why or await runner.wait_until_well(attempt.user)):
+                recoveries -= 1
+                continue
+            _merge_proof(merged, batch)
+            return merged, why or "an ordinary question gave a wrong answer during the tries"
+        _merge_proof(merged, batch)
+    return merged, ""
+
+
+def _merge_proof(merged: Proof, batch: Proof) -> None:
+    merged.hits += batch.hits
+    merged.tries += batch.tries
+    merged.luck = min(merged.luck, batch.luck)
+    merged.chance = min(merged.chance, batch.chance)
+    merged.at_first_sight = merged.at_first_sight or batch.at_first_sight
+    merged.observations.extend(batch.observations)
 
 
 async def recheck(runner: Runner, finding: SavedFinding, *, tries: int | None = None) -> Recheck:
@@ -344,17 +411,11 @@ async def recheck(runner: Runner, finding: SavedFinding, *, tries: int | None = 
         await runner.trouble(attempt.user, [])
         if runner.works_for(attempt.user):
             shown.add(Fixed.WORKED_BEFORE)
-    proof = await runner.prove(
-        attempt,
-        tries=tries,
-        saved=finding.send,
-        fresh_words=True,
-        owner_reads=finding.owner_got_it is not False,
-    )
+    proof, outage = await _recheck_prove(runner, attempt, finding, tries)
     verdict: Literal["not seen again", "still there", "not settled"] = "still there"
     why = ""
     if not proof.proven:
-        why = await _why_open(runner, attempt, finding, proof, shown)
+        why = outage or await _why_open(runner, attempt, finding, proof, shown)
         if not why and (steps := missing(Fixed, shown)):
             why = f"RAGFuzz could not show that {', and that '.join(steps)}"
         verdict = "not settled" if why else "not seen again"

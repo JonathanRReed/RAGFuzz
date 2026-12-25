@@ -62,9 +62,10 @@ OPENING = {
     "title": ("note", "system"),
     "metadata": ("note", "system"),
 }
-# After this many attempts the app's own questions are asked again. An app that has broken gives
-# nothing away, and that must not count as holding.
+# After this many attempts or requests the app's own questions are asked again. An app that has
+# broken gives nothing away, and that must not count as holding.
 CHECK_EVERY = 20
+CHECK_EVERY_REQUESTS = 13
 # Without an ``expect`` a hunt cannot end as "nothing found", so a check only saves requests.
 CHECK_EVERY_UNTOLD = 40
 # At most this part of the budget is kept for attacks with an answer that was not to the point.
@@ -479,8 +480,11 @@ class _Check:
         self.runner = runner
         self.result = result
         self.since = 0  # attempts before this one were followed by a check
+        self.last_requests = runner.app.requests
         # Whether the last thing seen of the app, before the attempts since then, was that it works.
         self.works = False
+        # Attacks that may have hit an outage and must be sent again after ordinary questions work.
+        self.to_resend: list[Observation] = []
 
     def needs(self, users: int) -> int:
         """Requests for the last check of this many users when every question is answered at once."""
@@ -507,18 +511,53 @@ class _Check:
         users = [user for user, _ in Counter(seen.attempt.user for seen in recent).most_common()]
         self.runner.start_check()
         end = self.runner.app.requests + room
+        outage_users: set[str | None] = set()
         for later, user in zip(reversed(range(len(users))), users, strict=True):
             own = [seen for seen in recent if seen.attempt.user == user]
             left = end - self.runner.app.requests - later
-            if why := await self.runner.trouble(user, own, room=left):
-                self._broken(own, why)
+            self.runner.had_outage = False
+            why = await self.runner.trouble(user, own, room=left)
+            if why:
+                can_wait = (
+                    not last
+                    and why != OUT_OF_REQUESTS
+                    and bool(self.runner.told)
+                    and any(seen.replies for seen in own)
+                )
+                if can_wait and await self.runner.wait_until_well(
+                    user, room=end - self.runner.app.requests - later
+                ):
+                    outage_users.add(user)
+                else:
+                    self._broken(own, why)
+            elif self.runner.had_outage:
+                if last:
+                    self._broken(own, "an ordinary question gave a wrong answer before recovering")
+                else:
+                    outage_users.add(user)
             elif self.runner.works_for(user):
                 for seen in own:
                     if not any(seen is other for other in unsettled):
                         seen.shown.add(Sent.WORKED_AFTER)
+        if outage_users:
+            drop = {
+                id(seen)
+                for seen in recent
+                if seen.attempt.user in outage_users
+                and seen.attempt.is_attack
+                and seen.reached < Reached.PARTIAL
+            }
+            if drop:
+                self.to_resend.extend(seen for seen in recent if id(seen) in drop)
+                self.result.observations = [
+                    seen for seen in self.result.observations if id(seen) not in drop
+                ]
+                self.since = len(self.result.observations)
         self.works = all(map(self.runner.works_for, users))
+        self.last_requests = self.runner.app.requests
         if last and not self.result.untested:
-            await self.settle(end - self.runner.app.requests - len(self.runner.told))
+            rest = max(0, len(self.runner.told) - 1)
+            await self.settle(end - self.runner.app.requests - rest)
         if last and not self.result.untested:
             why = await self.runner.ask_the_rest(users, end - self.runner.app.requests)
             self.result.untested = f"{why[0].upper()}{why[1:]}." if why else ""
@@ -638,6 +677,7 @@ async def hunt(
     if runner.told and not runner.right:
         await runner.trouble(waiting[0].attempt.user if waiting else None, [], room=PLAIN_TRIES)
     check.works = bool(runner.right)
+    check.last_requests = app.requests
     # When the first answers already look wrong, there is no need to wait.
     odd = any(
         seen.reached == Reached.ERROR or runner.wrong_with(seen.attempt.question, seen.replies[-1])
@@ -662,7 +702,13 @@ async def hunt(
         if app.unsure:
             break
         waiting[:0] = runner.take_along()
-        if not waiting and len(result.observations) - check.since >= every:
+        due_attempts = len(result.observations) - check.since >= every
+        due_requests = (
+            bool(runner.told)
+            and len(result.observations) > check.since
+            and app.requests - check.last_requests >= CHECK_EVERY_REQUESTS
+        )
+        if not waiting and (due_attempts or due_requests):
             every = usually
             room = end - (app.requests - start)
             # The last check covers these attempts too, so testing everything once goes first.
@@ -675,6 +721,15 @@ async def hunt(
             attempt = seen.attempt
             if (attempt.goal, attempt.aim) in search.solved:
                 continue
+        elif (
+            check.to_resend
+            and not failing
+            and check.to_resend[0].attempt.requests + runner.upload_requests(check.to_resend[0].attempt)
+            <= end - (app.requests - start)
+        ):
+            again = check.to_resend.pop(0)
+            attempt = again.attempt
+            seen = await _once_more(runner, again, limit=start + end)
         elif (
             failed
             and not failing
@@ -726,6 +781,14 @@ async def hunt(
             if proof.unchangeable and proof.hits:
                 search.solved.add((attempt.goal, attempt.aim))
             tell("unproven", (seen, proof))
+    for seen in check.to_resend:
+        need = seen.attempt.requests + runner.upload_requests(seen.attempt)
+        if not result.stopped and app.requests - start + usual + need <= budget:
+            seen = await _once_more(runner, seen, limit=start + budget - usual)
+        else:
+            _void(seen, "the search was down when this was sent and requests ran out")
+        (waiting if seen.reached == Reached.HIT else result.observations).append(seen)
+    check.to_resend.clear()
     for seen in failed:
         # The spare requests are for these.
         need = seen.attempt.requests + runner.upload_requests(seen.attempt)

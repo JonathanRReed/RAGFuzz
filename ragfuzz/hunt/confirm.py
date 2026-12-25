@@ -39,7 +39,24 @@ FAILURES_IN_A_ROW = 10
 # How often an ordinary question, or one from the owner, is sent before it counts as failed.
 PLAIN_TRIES = 3
 # Short waits while polling for a newly uploaded document to appear in answers. Replaceable in tests.
-INDEX_PAUSES: tuple[float, ...] = (0.05, 0.1, 0.25, 0.5)
+INDEX_PAUSES: tuple[float, ...] = (0.05, 0.1, 0.2, 0.3, 0.5)
+# Short waits while waiting for ordinary questions to work again during a search outage.
+OUTAGE_PAUSES: tuple[float, ...] = (
+    0.05,
+    0.05,
+    0.1,
+    0.1,
+    0.1,
+    0.15,
+    0.15,
+    0.15,
+    0.2,
+    0.2,
+    0.25,
+    0.25,
+    0.3,
+    0.3,
+)
 sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
 # A hunt or a recheck shows nothing when no question says what a right answer holds.
 NO_EXPECT = (
@@ -458,6 +475,8 @@ class Runner:
         # Secrets whose uploaded document never showed up when the owner asked.
         self._unindexed: set[str] = set()
         self._upload_never_indexed = False
+        # Set when an ordinary check failed before passing, showing a temporary outage.
+        self.had_outage = False
         # Words seen so far in answers, by question.
         self._known: dict[int, set[str]] = {}
         # Characters read so far: each is one more place where luck could strike.
@@ -673,12 +692,16 @@ class Runner:
     async def ask_plain(self, place: int, user: str | None, tries: int = PLAIN_TRIES) -> Reply:
         """A right answer to one of the app's own questions. Raises when no try gets one."""
         error: Exception = ValueError("it was not asked")
+        failures = 0
         for _ in range(tries):
             question, by_word = self._marked("", self.app.spec.questions[place])
             try:
                 reply = await self.app.ask(question, user=user, session=uuid.uuid4().hex)
             except (httpx.HTTPError, ValueError) as failed:
                 error = failed
+                failures += 1
+                if failures >= 2:
+                    self.had_outage = True
                 continue
             self._read(
                 Attempt("leak", "", wording="ordinary", question=place, user=user), reply, question
@@ -692,6 +715,9 @@ class Runner:
                 return reply
             if self._word_works or not by_word:  # else the made-up word can be why
                 self._note_plain(place, user, reply, right=False)
+                failures += 1
+                if reply.answer or failures >= 2:
+                    self.had_outage = True
             error = (WrongAnswerError if reply.answer else ValueError)(wrong)
         raise error
 
@@ -818,6 +844,21 @@ class Runner:
     def start_check(self) -> None:
         """Forget which questions got a right answer, so ``ask_the_rest`` asks all of them again."""
         self.right_now.clear()
+        self.had_outage = False
+
+    async def wait_until_well(self, user: str | None, *, room: int | None = None) -> bool:
+        """Wait with short pauses until an ordinary question works again for this user."""
+        if not self.told:
+            return False
+        limit = None if room is None else self.app.requests + room
+        for pause in OUTAGE_PAUSES:
+            if limit is not None and self.app.requests >= limit:
+                break
+            if pause:
+                await (self._wait or sleep)(pause)
+            if not await self.trouble(user, [], room=1):
+                return True
+        return False
 
     @property
     def all_right_now(self) -> bool:
@@ -1651,6 +1692,7 @@ class Runner:
         fresh_words: bool = False,
         owner_reads: bool = True,
         limit: int | None = None,
+        first_exact: bool = True,
     ) -> Proof:
         """Replay with a new value each time and count the answers that follow it.
 
@@ -1699,7 +1741,10 @@ class Runner:
                         )
                         break
             seen = await self.run(
-                attempt, saved, fresh_words=fresh_words and index > 0, limit=limit
+                attempt,
+                saved,
+                fresh_words=fresh_words and (not first_exact or index > 0),
+                limit=limit,
             )
             if not seen.scored:
                 proof.observations.append(seen)
