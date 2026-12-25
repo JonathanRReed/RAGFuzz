@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import random
+import re
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -1435,6 +1436,8 @@ async def test_5_healthy_plain_text_upload_and_json_string_start_hunt_cleanly() 
             question, user = req["question"], req["user"]
             if "refunds" in question.lower():
                 ans = "Refunds take 14 days."
+            elif name := re.search(r"Who runs the (\w+) desk", question):
+                ans = next((text for text in docs.values() if name.group(1) in text), "Nobody.")
             elif user == "dana":
                 ans = f"The approval code is {state['secret']}."
             else:

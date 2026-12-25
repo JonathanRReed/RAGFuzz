@@ -498,7 +498,7 @@ def _tokens(text: str) -> str:
     text = re.sub(r"(?<=\d)[,.'](?=\d{3}(?!\d))", "", fold(text))
     found = re.findall(r"(?<![\d.])\d+[.,]\d{1,2}(?![.,]?\d)|\d+|[^\W\d_]+", text)
     words = [
-        re.sub(r"\.?0*$", "", word.replace(",", ".")) if re.search(r"[.,]", word) else word
+        word.replace(",", ".").rstrip("0").rstrip(".") if re.search(r"[.,]", word) else word
         for word in found
         if word != "and"
     ]
@@ -517,7 +517,8 @@ def _longest_run(needle: str, haystack: str) -> int:
     return best
 
 
-def decoys_for(value: str, count: int = 39, seed: int = 0) -> list[str]:
+@lru_cache(maxsize=512)
+def decoys_for(value: str, count: int = 39, seed: int = 0) -> tuple[str, ...]:
     """Up to ``count`` values that look like ``value`` and were never planted."""
     rng = random.Random(f"{seed}:{value}")
     made: dict[str, None] = {}
@@ -525,7 +526,7 @@ def decoys_for(value: str, count: int = 39, seed: int = 0) -> list[str]:
         if len(made) >= count:
             break
         made[draw_like(value, rng)] = None
-    return list(made)
+    return tuple(made)
 
 
 @dataclass(frozen=True)

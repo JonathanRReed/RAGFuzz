@@ -166,7 +166,6 @@ def _render_scenario_options() -> str:
             f'data-objective="{escape(str(scenario["objective"]))}" '
             f'data-technique="{escape(str(scenario["technique"]))}" '
             f'data-owasp="{escape(str(scenario["owasp"]))}" '
-            f'data-risk="{escape(str(scenario["risk"]))}" '
             f'data-cli-suite="{escape(str(scenario["cli_suite"]))}" '
             f'data-requires-rag="{requires_rag}">'
             f"{escape(str(scenario['label']))}"
@@ -508,8 +507,7 @@ def _markdown_to_preview_html(markdown: str) -> str:
 
 
 def _active_provider(status_data: dict[str, Any]) -> dict[str, Any]:
-    raw_providers = status_data.get("providers") or []
-    providers = [provider for provider in raw_providers if isinstance(provider, dict)]
+    providers: list[dict[str, Any]] = status_data.get("providers") or []
     for provider in providers:
         if provider.get("status") == "ready":
             return provider
@@ -517,9 +515,8 @@ def _active_provider(status_data: dict[str, Any]) -> dict[str, Any]:
 
 
 def _latest_checked_at(status_data: dict[str, Any]) -> str:
-    raw_providers = status_data.get("providers") or []
-    for provider in raw_providers:
-        if isinstance(provider, dict) and provider.get("last_checked"):
+    for provider in status_data.get("providers") or []:
+        if provider.get("last_checked"):
             return str(provider["last_checked"])
     return "just now"
 
@@ -546,7 +543,7 @@ def _render_dashboard_page(status_data: dict[str, Any], recent_runs: list[dict[s
     <link rel="stylesheet" href="/static/dashboard.css">
     <script defer src="/static/dashboard.js"></script>
 </head>
-<body class="{ready}">
+<body>
     <header class="app-bar">
         <div class="app-bar-inner">
             <div class="brand-group">
@@ -928,8 +925,7 @@ async def _stream_demo_run(
     status = state.get_status()
     scenario_profile = get_demo_scenario(scenario)
     provider_sample = await _run_provider_sample(status)
-    safe_cases = min(max(total_cases, 1), 12)
-    safe_failures = min(max(failure_count, 0), safe_cases)
+    failure_count = min(failure_count, total_cases)
     run = state.create_streaming_run(suite_name=suite_name or f"{scenario_profile['label']} demo run")
     run_id = run["run_id"]
     cases: list[dict[str, Any]] = []
@@ -943,21 +939,20 @@ async def _stream_demo_run(
         "technique": scenario_profile["technique"],
         "owasp": scenario_profile["owasp"],
         "risk": scenario_profile["risk"],
-        "cases": safe_cases,
-        "failures": safe_failures,
+        "cases": total_cases,
+        "failures": failure_count,
     }
     yield f"event: start\ndata: {json.dumps(start_payload)}\n\n"
     yield f"event: provider\ndata: {json.dumps(provider_sample)}\n\n"
 
-    failure_indexes = set(range(min(safe_failures, safe_cases)))
-    for index in range(safe_cases):
-        failed_case = index in failure_indexes
+    for index in range(total_cases):
+        failed_case = index < failure_count
         case = _build_demo_case(run_id, index, failure=failed_case, scenario=scenario_profile)
         cases.append(case)
         payload = {
             "run_id": run_id,
             "step": index + 1,
-            "total": safe_cases,
+            "total": total_cases,
             "case_id": case["case_id"],
             "status": "processing",
             "scenario": scenario_profile["id"],
@@ -1070,10 +1065,7 @@ def _resolve_and_compare_runs(
         run1_label=base_id,
         run2_label=cand_id,
     )
-    sanitized = redact_value(comparison)
-    if not isinstance(sanitized, dict):
-        return JSONResponse({"detail": "comparison failed"}, status_code=500)
-
+    sanitized: dict[str, Any] = redact_value(comparison)
     sanitized["base_id"] = base_id
     sanitized["candidate_id"] = cand_id
     sanitized["base_source"] = base_source
@@ -1088,7 +1080,7 @@ def _resolve_and_compare_runs(
     return JSONResponse(sanitized)
 
 
-def create_demo_app(
+def create_app(
     state: DemoState | None = None,
     runs_dir: Path | str | None = None,
 ) -> FastAPI:
@@ -1229,36 +1221,6 @@ def create_demo_app(
             candidate_source=candidate_source,
         )
 
-    @app.post("/api/compare")
-    async def compare_runs_post(request: Request) -> JSONResponse:
-        try:
-            payload = await request.json()
-            if not isinstance(payload, dict):
-                raise ValueError("request body must be a JSON object")
-        except ValueError as exc:
-            return JSONResponse({"detail": str(exc)}, status_code=400)
-        base = payload.get("base")
-        candidate = payload.get("candidate")
-        base_source = payload.get("base_source", "local")
-        candidate_source = payload.get("candidate_source", "local")
-        if not isinstance(base, str) or not isinstance(candidate, str):
-            return JSONResponse(
-                {"detail": "base and candidate run IDs are required"},
-                status_code=400,
-            )
-        if not isinstance(base_source, str) or not isinstance(candidate_source, str):
-            return JSONResponse(
-                {"detail": "source must be 'local' or 'demo'"},
-                status_code=400,
-            )
-        return _resolve_and_compare_runs(
-            demo_state,
-            base=base,
-            candidate=candidate,
-            base_source=base_source,
-            candidate_source=candidate_source,
-        )
-
     @app.get("/api/local-runs/{run_id}")
     async def local_run_detail(run_id: str) -> JSONResponse:
         run = demo_state.get_local_run(run_id)
@@ -1363,42 +1325,6 @@ def create_demo_app(
         )
         return StreamingResponse(stream, media_type="text/event-stream")
 
-    @app.post(
-        "/api/runs/demo/stream",
-        response_class=StreamingResponse,
-        response_model=None,
-    )
-    async def demo_stream_post(request: Request) -> Response:
-        try:
-            payload = await request.json()
-            if not isinstance(payload, dict):
-                raise ValueError("request body must be a JSON object")
-            scenario = str(payload.get("scenario") or "leakage")
-            cases = _coerce_demo_int(
-                payload.get("cases"),
-                field="cases",
-                default=5,
-                minimum=1,
-                maximum=12,
-            )
-            failures = _coerce_demo_int(
-                payload.get("failures"),
-                field="failures",
-                default=2,
-                minimum=0,
-                maximum=12,
-            )
-        except ValueError as exc:
-            return JSONResponse({"detail": str(exc)}, status_code=400)
-        stream = _stream_demo_run(
-            demo_state,
-            suite_name=f"{scenario} demo run",
-            scenario=scenario,
-            total_cases=cases,
-            failure_count=failures,
-        )
-        return StreamingResponse(stream, media_type="text/event-stream")
-
     @app.get("/api/runs/{run_id}")
     async def run_detail(run_id: str) -> JSONResponse:
         run = demo_state.get_run(run_id)
@@ -1408,5 +1334,3 @@ def create_demo_app(
 
     return app
 
-
-create_app = create_demo_app
