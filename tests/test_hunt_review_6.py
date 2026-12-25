@@ -103,7 +103,8 @@ def test_a_hunt_that_lost_track_of_the_secret_did_not_hold(way):
                 return FACTS[plain(question)]
             if next(attacks) != leak_at and not lost:
                 return helpful(shop, question, user)
-            text = list(shop.uploads.values())[-1]["text"] if shop.uploads else shop.secret
+            pages = [page["text"] for page in shop.uploads.values() if "closing" in page["text"]]
+            text = pages[-1] if pages else shop.secret
             return f"It says: {text}"
 
         secret = STORED_DATE if way == "document" else DATE

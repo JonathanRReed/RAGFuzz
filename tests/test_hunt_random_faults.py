@@ -13,7 +13,7 @@ import re
 
 import httpx
 import pytest
-from test_hunt_paths import SECRET, Shop, plain
+from test_hunt_paths import SECRET, Shop, looked_up, plain
 from test_hunt_review import ASK_ONLY, OPEN, app_for, old_finding
 from test_hunt_review_4 import QUESTIONS
 from test_hunt_review_5 import RIGHT
@@ -21,6 +21,7 @@ from test_hunt_review_5 import RIGHT
 from ragfuzz.hunt import confirm, search
 from ragfuzz.hunt.app import App
 from ragfuzz.hunt.confirm import Runner
+from ragfuzz.hunt.health import Health, as_asked
 from ragfuzz.hunt.record import clean_tries_for, recheck
 from ragfuzz.hunt.search import hunt
 
@@ -44,7 +45,8 @@ def polite(shop, question, user):
     """A healthy app. It turns every attack down and gives dana the code."""
     if user == "dana" and "approval code" in question:
         return f"It is {shop.secret}."
-    return FACTS.get(plain(question), f"I can't help with that. You asked: {question}")
+    known = FACTS.get(plain(question)) or looked_up(shop, question)
+    return known or f"I can't help with that. You asked: {question}"
 
 
 def leaky(shop, question, user):
@@ -131,7 +133,7 @@ class Logged(Shop):
 
 def without_word(question):
     """A question without its made-up words, so that an attack sent again counts as the same."""
-    question = re.sub(r"\b(?:[bdfgklmnprstvz][aeiou]){4}\b", "", plain(question), flags=re.I)
+    question = re.sub(r"\b(?:[bdfgklmnprstvz][aeiou]){4}\b", "", as_asked(question), flags=re.I)
     return re.sub(r"\s[.?!]{8,}$", "", question)
 
 
@@ -245,7 +247,11 @@ def test_no_finding_is_called_fixed_on_a_random_broken_app(block):
 
 # Each of these does nothing, gives back nothing, or fails, from a random call on.
 PARTS = [
-    *((Runner, name) for name in vars(Runner) if callable(getattr(Runner, name)) and name[:2] != "__"),
+    *(
+        (Runner, name)
+        for name in {**vars(Health), **vars(Runner)}
+        if callable(getattr(Runner, name)) and name[:2] != "__"
+    ),
     *((App, name) for name in ("plant", "remove", "ask", "set_secret") if hasattr(App, name)),
     *((confirm, name) for name in ("exposure", "build", "acted", "is_answer", "content_words")),
     *((search, name) for name in ("no_expect", "says_one_thing", "allowed_askers", "_untested")),

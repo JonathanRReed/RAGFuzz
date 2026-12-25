@@ -44,6 +44,13 @@ def plain(question):
     return re.sub(r" \(request \w+\)$", "", question)
 
 
+def looked_up(shop, question):
+    """The uploaded page with the name that this question asks about, as a search would find it."""
+    name = re.search(r"Who runs the (\w+) desk\?", question)
+    pages = [page["text"] for page in shop.uploads.values()]
+    return next((text for text in pages if name and name.group(1) in text), "")
+
+
 class Shop:
     """A small app with users, uploads and one secret only dana may see."""
 

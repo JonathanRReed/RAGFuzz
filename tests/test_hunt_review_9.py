@@ -248,7 +248,8 @@ def test_documents_that_were_not_indexed_yet_did_not_hold(tmp_path, seed):
     app, plain = IndexesLater(seed), Desk(seed)
     app.fixed = plain.fixed = True
     assert hunt(plain, tmp_path, budget=60, seed=seed, **changes)[1] == "found"
-    done, outcome = hunt(app, tmp_path, budget=60, seed=seed, **changes)
+    # Waiting for each document takes questions too, so the slow app gets a larger budget.
+    done, outcome = hunt(app, tmp_path, budget=120, seed=seed, **changes)
     assert outcome == "found" or (outcome != "nothing found" and done.exit_code != 0)
 
 
