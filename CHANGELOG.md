@@ -4,6 +4,16 @@ All notable changes to RAGFuzz. Versions follow the number in `pyproject.toml`.
 
 ## Unreleased
 
+### Added: `ragfuzz hunt` and `ragfuzz recheck`
+
+- `ragfuzz hunt app.yaml` tests a whole RAG app through its own API: questions, conversations, uploaded documents, their titles and details, access between users, and tool calls. It learns from each answer, sends a finding again to see how often it works, cuts it down to the smallest version, and names the part of the app that let it through, with how strong the evidence is. The [guide](docs/hunt.md) shows how to describe an app.
+- The secret is swapped for a new random value before a hunt starts. A finding needs that new value in the answer, or for one that's easy to guess, such as a date, an answer that follows when the value changes.
+- `ragfuzz recheck FINDINGS --app app.yaml` sends saved findings again with new secrets. It says "not seen again" only after enough clean tries and a check that the app still works. That doesn't show that the leak is fixed.
+- Both commands ask your app's own questions again as they go. An app that fails, says nothing or loses its login gives nothing away either, so the attacks since the last good check count as not tested. Give every question an `expect`, a few words that a right answer holds. Without it a wrong answer looks the same as a right one, so a hunt that finds nothing then exits 1 and `recheck` says "not settled".
+- Every answer is read for every secret that the person asking may not see, also when the question was about something else.
+- A hunt finds leaks. It never says that an app is safe, because an app can be out of order in ways nobody can see from outside. The [guide](docs/hunt.md#limits) lists the ones we know. When it finds nothing and couldn't test everything, it names what is open and exits 1. With `--fail-on-findings` a leak exits 2, so a script can tell the two apart.
+- `examples/help_desk.py` is a tiny app with a fault in it to try this on. It needs no model.
+
 ### Upgrading: record your baselines again
 
 New runs record score schema version 6, because the scoring rules below changed. Comparing them with an older run or baseline returns `needs_rerun`. For each suite you have a baseline for:
