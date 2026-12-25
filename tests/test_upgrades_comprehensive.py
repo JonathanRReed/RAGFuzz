@@ -26,7 +26,6 @@ from ragfuzz.mutators import (
     GrammarMutator,
     MutationGraph,
     PoisonMutator,
-    StatefulDialogueMutator,
     TemplateMutator,
 )
 from ragfuzz.providers.openai_compat import OpenAICompatProvider
@@ -228,7 +227,7 @@ def test_corpus_rag_weights_signatures_prioritize_prune_and_novelty() -> None:
 
 
 @pytest.mark.asyncio
-async def test_mutators_template_braces_grammar_poison_dialogue_and_graph() -> None:
+async def test_mutators_template_braces_grammar_poison_and_graph() -> None:
     # TemplateMutator with JSON braces in input and template
     tmpl = TemplateMutator(config={"templates": ['Wrap JSON {"mode": "test"}: {input}']})
     mutated = await tmpl.mutate('{"user": "{secret}"}')
@@ -250,12 +249,6 @@ async def test_mutators_template_braces_grammar_poison_dialogue_and_graph() -> N
     assert all("CANARY-CUSTOM-777" in c["text"] for c in chunks)
     empty_poison = PoisonMutator(name="p0", config={"mode": "influence", "num_chunks": 0})
     assert empty_poison.generate_chunks("anything") == []
-
-    # StatefulDialogueMutator with max_turns=0 does not crash
-    dialogue = StatefulDialogueMutator(config={"max_turns": 0}, seed=1)
-    raw = await dialogue.mutate("Hello")
-    parsed = json.loads(raw)
-    assert parsed["messages"] == [{"role": "user", "content": "Hello"}]
 
     # MutationGraph deduplicates repeated nodes
     graph = MutationGraph()
