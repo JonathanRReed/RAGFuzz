@@ -114,8 +114,10 @@ class HuntResult:
     planned: frozenset[tuple[str, str, str]] = frozenset()
     # Set on the last line of ``hunt`` and nowhere else.
     finished: bool = False
-    # Credentials and session tokens seen during the hunt, hidden when saved or printed.
-    hide: Hide | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        # Credentials and session tokens seen during the hunt, hidden when saved or printed.
+        self.hide: Hide | None = None
 
     @property
     def outcome(self) -> Literal["found", "suspicious", "not known", "nothing found"]:
@@ -611,8 +613,8 @@ async def hunt(
     result = HuntResult(
         coverage=dict.fromkeys(search.cells(), Reached.ERROR),
         not_checked=no_expect(app.spec),
-        hide=app.hide,
     )
+    result.hide = app.hide
     result.planned = frozenset(result.coverage)
     tested = {aim for _, aim, _ in result.coverage}
     result.nobody_to_ask = [s.id for s in app.spec.secrets if s.id not in tested]

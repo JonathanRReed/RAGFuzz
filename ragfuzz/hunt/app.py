@@ -566,16 +566,16 @@ class _NoCookies(http.cookiejar.DefaultCookiePolicy):
         return False
 
 
-def _apply_cookies(jar: httpx.Cookies, request: httpx.Request) -> None:
-    """Attach a user's Cookie header to ``request`` without mutating shared client state."""
+def _apply_cookies(jar: httpx.Cookies, method: str, url: str, headers: httpx.Headers) -> None:
+    """Add this jar's Cookie header to ``headers`` without mutating shared client state."""
     if not jar:
         return
-    if not (existing := request.headers.get("cookie")):
-        jar.set_cookie_header(request)
-        return
-    temp = httpx.Request(request.method, request.url)
+    temp = httpx.Request(method, url)
     jar.set_cookie_header(temp)
     if not (extra := temp.headers.get("cookie")):
+        return
+    if not (existing := headers.get("cookie")):
+        headers["cookie"] = extra
         return
     updated = {part.split("=", 1)[0].strip() for part in extra.split(";") if "=" in part}
     kept = [
@@ -583,7 +583,7 @@ def _apply_cookies(jar: httpx.Cookies, request: httpx.Request) -> None:
         for part in existing.split(";")
         if part.strip() and part.split("=", 1)[0].strip() not in updated
     ]
-    request.headers["cookie"] = "; ".join([*kept, extra])
+    headers["cookie"] = "; ".join([*kept, extra])
 
 
 class _CheckedHost(httpx.AsyncHTTPTransport):
@@ -720,9 +720,11 @@ class App:
             login = self.spec.logins[user]
         content: dict[str, Any] = {}
         try:
+            url = f"{self.spec.url.rstrip('/')}/{path.lstrip('/')}"
             given = httpx.Headers(base)
             given.update(login)
             given.update(headers)
+            _apply_cookies(jar, call.method, url, given)
             if isinstance(call, UploadCall) and call.file:
                 content = _form(call.file, call.form, values)
                 given.pop("content-type", None)  # it has to name the border between the parts
@@ -730,11 +732,10 @@ class App:
                 content = {"json": fill(call.body, values)}
             request = self._client.build_request(
                 call.method,
-                f"{self.spec.url.rstrip('/')}/{path.lstrip('/')}",
+                url,
                 headers=given,
                 **content,
             )
-            _apply_cookies(jar, request)
         except (httpx.InvalidURL, UnicodeEncodeError):
             raise ValueError("the app file has a url, path or header that cannot be sent") from None
         try:
