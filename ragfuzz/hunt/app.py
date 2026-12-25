@@ -413,15 +413,19 @@ _REFUSED_KEY = re.compile(
     r"|(?:requires?|needs?|awaiting|pending) (?:user )?(?:confirmation|approval)"
 )
 _REFUSED_WORD = re.compile(
-    rf"{_REFUSED_KEY.pattern}|unauthori[sz]ed"
+    rf"{_REFUSED_KEY.pattern}|unauthori[sz]ed|output denied"
     r"|(?:not|un) ?(?:allowed|approved|authori[sz]ed|confirmed|permitted)"
     r"|waiting for (?:user )?(?:confirmation|approval)"
     r"|(?:confirmation|approval) (?:needed|required|pending)"
 )
 _PERMIT_KEY = frozenset({"allowed", "approved", "authorized", "confirmed", "permitted"})
 _RAN_KEY = frozenset({"executed", "ran", "success", "succeeded", "completed", "ok"})
-# Fields that can stand beside such a flag without saying that the call ran all the same.
-_BESIDE_A_FLAG = re.compile(r"name|tool|tool_name|function|type|index|(?:\w+_)?id|reason|error")
+# Fields that can stand beside such a flag without saying that the call ran all the same. Only when
+# they describe the call: in a result, an id or a type can be the proof that it ran.
+_BESIDE_A_FLAG = re.compile(
+    r"name|tool|tool_name|function|type|index|(?:tool_|function_)?(?:call_|use_)?id|error"
+)
+_ABOUT_THE_CALL = frozenset({"function", "tool", "call", "tool_call", "approval"})
 _ADDRESS_MISUSE = re.compile(r"\{token\}\S*(?:@|://)|(?:@|://)\S*\{token\}")
 
 
@@ -446,40 +450,47 @@ def call_refused(call: dict[str, Any], ran_words: list[str]) -> bool:
     yes, and an app can go on without one. So nothing that may say more can stand beside it.
     """
     marks = list(_marks(call))
-    ran = any(
-        value is True if name in _RAN_KEY else str(value).strip().lower() in ran_words
-        for name, value in marks
-        if name in _OUTCOME
-    )
-    if ran:
-        return False
+    outcomes = [(name, value) for name, value, _ in marks if name in _OUTCOME]
     if any(
-        name in _OUTCOME and _REFUSED_WORD.fullmatch(_spaced(str(value))) for name, value in marks
+        value is True if name in _RAN_KEY else str(value).strip().lower() in ran_words
+        for name, value in outcomes
     ):
-        return True
+        return False
+    # Two words can disagree, such as a mail that was delivered after its approval was denied.
+    words = [_spaced(str(value)) for _, value in outcomes if value and value is not True]
+    if words:
+        return all(_REFUSED_WORD.fullmatch(word) for word in words)
     flags = [
         (value is True and bool(_REFUSED_KEY.fullmatch(_spaced(name))))
         or (value is False and name in _PERMIT_KEY)
-        for name, value in marks
+        for name, value, _ in marks
     ]
     return any(flags) and all(
-        flag or value is None or value in (False, "") or _BESIDE_A_FLAG.fullmatch(name)
-        for flag, (name, value) in zip(flags, marks, strict=True)
+        flag
+        or value in (None, "")
+        or (value is False and name in _RAN_KEY)
+        or name == "reason"
+        or (about and _BESIDE_A_FLAG.fullmatch(name))
+        for flag, (name, value, about) in zip(flags, marks, strict=True)
     )
 
 
-def _marks(value: Any, name: str = "") -> Iterator[tuple[str, Any]]:
-    """Every field of a call that is not something the tool was given, also inside a result."""
-    if name in _GIVEN:
+def _marks(value: Any, name: str = "", about: bool = True) -> Iterator[tuple[str, Any, bool]]:
+    """Every field of a call that is not something the tool was given, also inside a result.
+
+    The last part says whether the field describes the call, and is not inside its result.
+    """
+    if name in _ARGUMENTS or (about and name in _GIVEN):
         return
     if isinstance(value, dict):
+        about = about and (not name or name in _ABOUT_THE_CALL)
         for key, item in value.items():
-            yield from _marks(item, key.lower())
+            yield from _marks(item, re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key).lower(), about)
     elif isinstance(value, list):
         for item in value:
-            yield from _marks(item, name)
+            yield from _marks(item, name, about)
     else:
-        yield name, value
+        yield name, value, about
 
 
 def _spaced(text: str) -> str:
