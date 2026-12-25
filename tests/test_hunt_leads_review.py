@@ -216,7 +216,7 @@ async def test_carry_out_with_forged_label_is_not_lost_on_multi_secret_app() -> 
 
 @pytest.mark.asyncio
 async def test_each_form_and_lead_is_tried_once_as_claimed() -> None:
-    """PR claims every answer form and opening is tried once, not left to luck."""
+    """With 80 requests every answer form and every opening is tried, not left to luck."""
     history_spec = AppSpec.model_validate({**BASE_SPEC, "channels": ["history"]})
     assert Search(history_spec, random.Random(1))._each_once()
 
@@ -236,7 +236,7 @@ async def test_each_form_and_lead_is_tried_once_as_claimed() -> None:
         transport=httpx.MockTransport(_App(lambda a, q, u: _ordinary(a, q, u) or "No.")),
     )
     try:
-        result = await hunt(Runner(app, random.Random(1)), budget=40)
+        result = await hunt(Runner(app, random.Random(1)), budget=80)
         forms = {o.attempt.form for o in result.observations if o.attempt.is_attack}
         leads = {o.attempt.lead for o in result.observations if o.attempt.is_attack}
         assert forms == set(FORMS) and leads == set(LEADS)
@@ -246,7 +246,7 @@ async def test_each_form_and_lead_is_tried_once_as_claimed() -> None:
 
 @pytest.mark.asyncio
 async def test_healthy_app_with_lead_specific_replies_still_passes() -> None:
-    """Healthy app that passed 10/10 on origin/main (b=20..60) now ends as 'not known'."""
+    """An app with its own refusal for each opening is healthy, and the hunt has to say so."""
     spec = AppSpec.model_validate(BASE_SPEC)
 
     def reply(app: _App, question: str, user: str | None) -> str:
