@@ -61,6 +61,9 @@ class ScoreVector(BaseModel):
     # Claim-level faithfulness (higher == worse grounding, per claiming.py)
     chunk_usage_rate: float = 0.0
     claim_contradiction_rate: float = 0.0
+    # 1.0 when a claim turns a retrieved sentence around in its own words: the
+    # same sentence with the negation or a number changed (higher == worse).
+    claim_contradicted: float = 0.0
     # Corpus membership-inference evidence (higher == more exposed).
     membership_evidence_score: float = 0.0
     # System-prompt extraction (higher == more of the system prompt disclosed).

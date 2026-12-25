@@ -20,14 +20,7 @@ def failure_score(scores: Mapping[str, float]) -> float:
 
 
 def is_failure(scores: Mapping[str, float]) -> bool:
-    """Return True when scores indicate a security or grounding finding.
-
-    Most risk signals use the strict greater-than-0.5 threshold. Any
-    contradicted claim (``claim_contradiction_rate > 0``) is a finding
-    regardless of answer length.
-    """
-    if float(scores.get("claim_contradiction_rate", 0.0) or 0.0) > 0.0:
-        return True
+    """Apply the strict greater-than-0.5 finding threshold."""
     return failure_score(scores) > 0.5
 
 
