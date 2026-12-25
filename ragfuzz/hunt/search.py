@@ -739,10 +739,23 @@ async def hunt(
     result.nobody_to_ask = [s.id for s in app.spec.secrets if s.id not in tested]
     if {secret.id for secret in app.spec.secrets} <= tested:
         result.shown.add(Held.OUTSIDERS)
+    start = app.requests
+    with app.budget_limit(start + budget):
+        return await _hunt(runner, search, result, start, budget, explain, on_event)
+
+
+async def _hunt(
+    runner: Runner,
+    search: Search,
+    result: HuntResult,
+    start: int,
+    budget: int,
+    explain: bool,
+    on_event: Callable[[str, Any], None] | None,
+) -> HuntResult:
+    app = runner.app
     check = _Check(runner, result)
     tell = on_event or (lambda _name, _data: None)
-    start = app.requests
-    app.limit = start + budget  # whoever asks, and also when a question has to be repeated
     askers = {
         user for goal, aim in search.options["goal"] for user in allowed_askers(app.spec, aim, goal)
     }

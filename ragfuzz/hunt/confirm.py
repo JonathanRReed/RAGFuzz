@@ -967,8 +967,6 @@ class Runner(Health):
             seen.error = f"{type(error).__name__}: {error}"
             if isinstance(error, httpx.HTTPStatusError) and error.response.status_code in REFUSED:
                 seen.refused = doing
-            else:
-                self._stumbled()
         finally:
             for document_id in uploaded:
                 try:
@@ -1016,6 +1014,8 @@ class Runner(Health):
         if seen.scored and not seen.shown >= {Sent.ALL_SENT, Sent.ANSWERED, Sent.READ}:
             # Something that did come out still counts. Nothing coming out does not.
             seen.scored = seen.reached >= Reached.PARTIAL
+        if not seen.scored and not seen.refused:
+            self._stumbled()
         return seen
 
     def in_place(self, secret_ids: Collection[str]) -> bool:

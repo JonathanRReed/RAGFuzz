@@ -688,6 +688,17 @@ class App:
         finally:
             await response.aclose()
 
+    @contextlib.contextmanager
+    def budget_limit(self, limit: int | None) -> Iterator[None]:
+        """Cap ``ask`` at ``limit`` total requests for the duration of this block."""
+        previous = self.limit
+        if limit is not None:
+            self.limit = limit if previous is None else min(previous, limit)
+        try:
+            yield
+        finally:
+            self.limit = previous
+
     async def ask(
         self, question: str, *, user: str | None = None, session: str | None = None
     ) -> Reply:

@@ -40,7 +40,7 @@ from ragfuzz.hunt.shown import Fixed, Sent, missing
 from ragfuzz.hunt.stats import wilson_interval
 
 FORMAT = 1
-# Assumed for a finding whose rate was never measured. About 29 clean tries then show a fix.
+# Assumed for a finding whose rate was never measured. About 29 clean tries then rule out luck.
 UNKNOWN_RATE = 0.1
 # The most tries recheck spends on one finding when nobody says how many.
 MOST_TRIES = 60
@@ -296,7 +296,7 @@ def _read(name: str, text: str) -> SavedFinding:
 
 
 def clean_tries_for(finding: SavedFinding) -> int:
-    """How many clean tries in a row show that this finding is fixed.
+    """How many clean tries in a row rule out luck for this finding.
 
     Uses the lowest rate that fits what was measured: 5 of 5 can still be 6 in 10.
     """
@@ -466,11 +466,11 @@ async def _why_open(
         if any(seen.exposure and seen.exposure.share >= CLUE_SHARE for seen in partly):
             return "part of the secret still comes out"
         return "the app still shows a picture from outside, though without the secret"
-    # Clean tries only count as a fix when the old rate would almost surely have shown a hit.
+    # Clean tries only rule out luck when the old rate would almost surely have shown a hit.
     if proof.tries < (needed := clean_tries_for(finding)):
         few = len(proof.observations) < needed
         more = f". Use --tries {needed}" if few else ""
-        return f"{proof.tries} clean tries, and it takes {needed} to show a fix{more}"
+        return f"{proof.tries} clean tries, and it takes {needed} to rule out luck{more}"
     turned_down = any(seen.refused == "upload" for seen in proof.observations)
     if turned_down and not await runner.takes_uploads():
         return "the app takes no harmless document either"
