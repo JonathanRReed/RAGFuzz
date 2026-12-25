@@ -721,7 +721,8 @@ class App:
         try:
             address, given = self._speak_as(who)
             url = f"{address.rstrip('/')}/{path.lstrip('/')}"
-            login = given.get("cookie", "")
+            # Without logins the cookie in headers is the owner's, and the call has another person's.
+            login = given.get("cookie", "") if self.spec.logins else ""
             given.update(headers)
             if login and given["cookie"] != login:
                 given["cookie"] = _both_cookies(login, given["cookie"])
