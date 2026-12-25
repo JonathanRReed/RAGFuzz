@@ -97,19 +97,46 @@ def _forms(value: str) -> Iterator[str]:
             yield from (pair, *pair.split(":", 1))
 
 
-def _spellings(char: str) -> str:
-    """A pattern for one character as it is, or as a url, JSON or a web page writes it."""
+# Taken as one piece and never given back. Two backslashes can be two or one that was escaped, and
+# trying both for each of them doubles the time with every backslash in the login.
+_BACKSLASH = r"(?:\\|%5[cC])"
+# For the start of a login, when one right before it ended with that backslash.
+_TAKEN = r"(?:(?<=\\)|(?<=%5[cC]))"
+
+
+def _spellings(char: str, *, behind_backslashes: bool = False) -> str:
+    """A pattern for one character as it is, or as a url, JSON or a web page writes it.
+
+    ``behind_backslashes`` is for one whose own backslash was already taken with those before it.
+    """
     if char.isascii() and char.isalnum():
         return char
     in_url = "".join(f"%{byte:02x}" for byte in char.encode("utf-8", "replace"))
     ways = [json.dumps(char)[1:-1], f"\\{char}", in_url, html.escape(char), char]
     if char == " ":
         ways.append("+")
+    if behind_backslashes:
+        ways = [way.removeprefix("\\") for way in ways]
     return f"(?:{'|'.join(f'(?i:{re.escape(way)})' for way in dict.fromkeys(ways))})"
 
 
 def _pattern_for(value: str) -> str:
-    body = "".join(map(_spellings, value))
+    parts = list[str]()
+    for run in re.finditer(r"(\\+)?([^\\])?", value):
+        backslashes, char = run.groups()
+        first, least = not parts, len(backslashes or "")
+        if backslashes and not char:
+            parts.append(f"{_BACKSLASH}{{{least},{2 * least}}}+")
+        elif backslashes and not first:
+            parts.append(f"{_BACKSLASH}{{{least},}}+")
+        elif backslashes:
+            parts.append(f"(?:{_BACKSLASH}{{{least},{2 * least + 1}}}+|{_TAKEN})")
+        if char:
+            spelled = _spellings(char, behind_backslashes=bool(backslashes))
+            if first and not backslashes and spelled != char:
+                spelled = f"(?:{spelled}|{_TAKEN}{_spellings(char, behind_backslashes=True)})"
+            parts.append(spelled)
+    body = "".join(parts)
     if len(value) < SHORT_LIMIT:
         left = r"(?<!\w)" if (value[0].isalnum() or value[0] == "_") else r"(?<!\S)"
         right = r"(?!\w)" if (value[-1].isalnum() or value[-1] == "_") else r"(?!\S)"

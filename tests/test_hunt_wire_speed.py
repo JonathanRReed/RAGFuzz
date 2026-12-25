@@ -5,11 +5,14 @@ The time limits are far above what this takes, which is well under a second for 
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
+from urllib.parse import quote
 
 import pytest
 
+from ragfuzz.hunt.hide import REDACTED, Hide
 from ragfuzz.hunt.wire import PlainText, Stream, pick, read
 
 
@@ -38,10 +41,33 @@ def test_picking_from_a_stream_of_many_small_events_does_not_copy_the_list_each_
         "stream = read(b'data: {\"m\": \"a\"}\\n\\n' * 300_000, 'text/event-stream')\n"
         "assert len(pick(stream, 'm')) == 300_000"
     )
-    subprocess.run([sys.executable, "-c", code], check=True, timeout=30)
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=10)
     # The list that an event holds is still taken apart, and never changed.
     first = {"m": ["a", "b"]}
     stream = Stream([("message", first), ("message", {"m": "c"})])
     assert pick(stream, "m") == ["a", "b", "c"]
     assert first == {"m": ["a", "b"]}
     assert pick(stream, "other") is None
+
+
+@pytest.mark.parametrize("piece", ["\\", '\\"'])
+def test_a_cookie_with_many_backslashes_is_looked_for_in_time(piece: str) -> None:
+    # The tested app chooses both the cookie and the answer.
+    code = (
+        "from ragfuzz.hunt.hide import Hide\n"
+        f"value = {piece!r} * 40\n"
+        "hide = Hide()\n"
+        "hide.add_set_cookie(f'sid={value}X1')\n"
+        "hide.text('The code is ' + value.replace(chr(92), 2 * chr(92)) + '.')\n"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=30)
+
+
+@pytest.mark.parametrize("value", ["ab\\cd9X", '\\"ab"\\', "a\\\\b\\é7", "\\\\srv\\key 7"])
+def test_a_login_with_backslashes_is_hidden_in_every_spelling(value: str) -> None:
+    hide = Hide()
+    hide.add(value)
+    in_json = json.dumps(value)[1:-1]
+    for said in (value, in_json, json.dumps(value, ensure_ascii=False)[1:-1], quote(value), in_json * 2):
+        shown = hide.text(f"It is {said} here")
+        assert shown.replace(REDACTED, "").split() == ["It", "is", "here"], (said, shown)
