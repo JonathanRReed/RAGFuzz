@@ -84,6 +84,7 @@ ask:
   body: { question: "{question}", user: "{user}" }
   answer: delta # data: {"delta": "14 days"}
   chunks: sources # event: sources
+  sources: null
 ```
 
 For an app that copies the OpenAI format that's `answer: choices.0.delta.content`. When the events or the whole reply are plain text, use `answer: message`. A stream that ends with an error counts as a failed try.

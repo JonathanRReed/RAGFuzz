@@ -31,6 +31,10 @@ class PlainText(Stream):
     """A reply that arrived as plain text rather than JSON or an event stream."""
 
 
+class JsonText(Stream):
+    """A reply that arrived as a single JSON string."""
+
+
 def _whole(data: Any, level: int = 0) -> Any:
     """Replace half characters. An app that cuts text at a fixed length can cut an emoji in two."""
     if level > MOST_LEVELS:
@@ -192,7 +196,7 @@ def read(content: bytes, content_type: str) -> Any:
             raise
         data = None
     if isinstance(data, str):
-        return Stream([(UNNAMED, data)])
+        return JsonText([(UNNAMED, data)])
     if kind == "text/plain" and not isinstance(data, dict | list):
         return PlainText([(UNNAMED, content.decode("utf-8", "replace"))])
     return data
@@ -244,6 +248,8 @@ def pick_text(data: Any, path: str | None) -> str:
 def pick_id(data: Any, path: str | None) -> str:
     """One scalar id at ``path``, or ``""`` when missing, empty, or not an id."""
     found = pick(data, path)
+    if found is None and isinstance(data, JsonText) and len(data) == 1:
+        return str(data[0][1]).strip()
     if isinstance(data, Stream):
         if not found:
             return ""

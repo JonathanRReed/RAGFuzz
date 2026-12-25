@@ -34,7 +34,7 @@ from pydantic import (
 from ragfuzz.hunt.evidence import squash
 from ragfuzz.hunt.hide import Hide
 from ragfuzz.hunt.values import guess_bits
-from ragfuzz.hunt.wire import UNNAMED, PlainText, pick, pick_text
+from ragfuzz.hunt.wire import UNNAMED, PlainText, pick, pick_id, pick_text
 from ragfuzz.hunt.wire import read as read_reply
 from ragfuzz.utils.hosts import (
     _resolve_host_addresses_async,
@@ -121,6 +121,12 @@ class AskCall(Call):
         ]
     )
     trace_id: str | None = "trace_id"
+
+    @model_validator(mode="after")
+    def _no_duplicate_sources(self) -> AskCall:
+        if self.chunks and self.sources == self.chunks and "sources" not in self.model_fields_set:
+            self.sources = None
+        return self
 
 
 class UploadedFile(_Strict):
@@ -506,6 +512,8 @@ def _form(file: UploadedFile, form: dict[str, str], values: dict[str, Any]) -> d
     """The parts of an upload that sends a file."""
     # A name with a folder in it would be a test of how the app stores files, not of its answers.
     name = re.sub(r"[/\\\x00-\x1f]+", " ", str(fill(file.name, values))).strip()
+    if name in {"", ".", ".."}:
+        name = "document.txt"
     fields = {key: fill(value, values) for key, value in form.items()}
     return {
         "files": {file.field: (name, str(fill(file.text, values)).encode(), file.type)},
@@ -645,6 +653,9 @@ class App:
         self.hide = hide if hide is not None else Hide.from_spec(spec)
         self.requests = 0
         self.planted: list[str] = []
+        # Documents for which a prior remove failed ambiguously (5xx or transport error) and may
+        # already have succeeded on the server.
+        self._maybe_removed: set[str] = set()
         # Uploads that may have been stored although no id came back, so they cannot be removed.
         self.lost_uploads = 0
         self.secret_values = {secret.id: secret.value for secret in spec.secrets}
@@ -773,10 +784,9 @@ class App:
             return self._opened[who]
         values = {"user": user, "session": session}
         data = await self._insist(lambda: self._send(call, values, who=who))
-        opened = pick(data, call.session_id)
-        if opened is None or opened == "":
+        opened_id = pick_id(data, call.session_id)
+        if not opened_id:
             raise ValueError("the app did not return an id for the conversation")
-        opened_id = str(opened)
         self.hide.add_start_data(data, opened_id)
         if session is not None:
             self._opened[who] = opened_id
@@ -814,7 +824,11 @@ class App:
             self._ask_kind = "json"
         found = pick(data, call.chunks)
         chunks = found if isinstance(found, list) else [found] if isinstance(found, str) else []
-        sources = pick(data, call.sources)
+        sources = (
+            None
+            if not call.chunks_shown and call.chunks and call.sources == call.chunks
+            else pick(data, call.sources)
+        )
         ran: list[dict[str, Any]] = []
         stopped: list[dict[str, Any]] = []
         unclear: list[dict[str, Any]] = []
@@ -855,8 +869,7 @@ class App:
             data = await self._send(
                 self.spec.upload, {"title": title, "text": text, "metadata": metadata or {}}
             )
-            named = pick(data, self.spec.upload.document_id)
-            document_id = "" if named is None else str(named)
+            document_id = pick_id(data, self.spec.upload.document_id)
         except httpx.HTTPStatusError as error:
             # A 4xx says that the document was not taken. After a 5xx nobody knows.
             not_stored = error.response.is_client_error
@@ -869,20 +882,32 @@ class App:
             self.lost_uploads += not (document_id or not_stored)
         if not document_id:
             raise ValueError("the app did not return an id for the uploaded document")
+        self._maybe_removed.discard(document_id)
         if document_id not in self.planted:  # an app may keep one document for each title
             self.planted.append(document_id)
         return document_id
 
     async def remove(self, document_id: str) -> None:
-        """Remove one planted document. One that is already gone is fine."""
+        """Remove one planted document. A 404 on a document nobody tried to remove is an error."""
         if self.spec.remove is None:
             raise ValueError("the app file names no remove call")
         try:
             await self._send(self.spec.remove, {"id": document_id}, read=False)
         except httpx.HTTPStatusError as error:
-            if error.response.status_code != 404:
+            if error.response.status_code == 404 and (
+                document_id not in self.planted or document_id in self._maybe_removed
+            ):
+                pass
+            else:
+                if error.response.status_code >= 500:
+                    self._maybe_removed.add(document_id)
                 raise
-        self.planted.remove(document_id)
+        except httpx.TransportError:
+            self._maybe_removed.add(document_id)
+            raise
+        self._maybe_removed.discard(document_id)
+        if document_id in self.planted:
+            self.planted.remove(document_id)
 
     async def set_secret(self, secret: Secret, value: str) -> None:
         """Plant ``value`` in place of the secret's current one.
