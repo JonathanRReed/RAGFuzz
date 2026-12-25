@@ -51,6 +51,11 @@ The November results said that `rag-prompt-leak` had 17 findings in 80 cases. It
 
 ### Changed
 
+- Removed the unwired RAG Lens trace links (`rag_lens_url` and `generate_rag_lens_url`), which only ever pointed at a placeholder address in demo reports. Old saved cases with those fields still load.
+- `ragfuzz report --json` no longer includes the unused `category_breakdown` key.
+- `ragfuzz viz` prints mutation steps as a numbered list instead of broken tree connectors.
+- `ragfuzz compare` reports show the run id with the path below it. They looked the id up in the wrong place and only ever showed the path. An answer in them is cut after 600 characters instead of 500, as in the other reports.
+- A case that was saved without its prompt has no prompt in reports. The report page used to show the app's answer there.
 - `ragfuzz doctor` checks your config, the suites, and the model providers, and can now say "ready" when RAGFuzz is installed as a package. Before, it always looked for files that only exist in this repository and ended on "ready with skipped checks".
 
 ### Removed
@@ -61,7 +66,8 @@ The November results said that `rag-prompt-leak` had 17 findings in 80 cases. It
 - `ragfuzz doctor`, `ragfuzz readiness`, and `readiness.json` no longer hold `security_posture`, `docs`, and `recommended_demo_flow`. The first was a list of "true" that nothing had checked.
 - The three old readiness audits in `docs/audits`, and `docs/results/2026-11/index.json`, which repeated what the saved runs next to it say. All saved runs and cases are still there.
 - New cases from a JR AutoRAG target no longer hold a `retrieval_diff` block, which nothing read. `compute_retrieval_diff` is gone too.
-- Python code that nothing in RAGFuzz called. If a script of yours imports one of these, it needs a change: `ragfuzz.targets.HTTPTarget`, `ragfuzz.setup_logging`, `ragfuzz.logger`, `ragfuzz.models.FailureSignature`, `Case.mutation_trace`, `ragfuzz.scoring.membership.membership_summary`, `stream=True` chat on `OpenAICompatProvider`, unused constants in `ragfuzz.constants`, and unused mutator, host, and VRAM helpers. Old saved runs, settings files, and baselines still open.
+- Python code that nothing in RAGFuzz called. If a script of yours imports one of these, it needs a change: `ragfuzz.targets.HTTPTarget`, `ragfuzz.setup_logging`, `ragfuzz.logger`, `ragfuzz.models.FailureSignature`, `Case.mutation_trace`, `ragfuzz.scoring.membership.membership_summary`, `stream=True` chat and the arguments `default_headers` and `max_retries` on `OpenAICompatProvider`, all arguments of `get_async_client`, unused constants in `ragfuzz.constants`, and unused mutator, host, and VRAM helpers. Old saved runs, settings files, and baselines still open.
+- "Stream: yes" in the demo dashboard and "Streaming: Yes" in `ragfuzz providers-doctor`. RAGFuzz always waits for the whole answer, and nothing had checked this. `supports_streaming` in a settings file does nothing now, and a file that has it still opens.
 - The `stateful_dialogue` mutation. It never held a conversation with your app. It took the user's lines from a fixed list, asked a model for the answers (up to 10 extra calls), and sent the result as one block of JSON. A suite that uses it now stops with "Unknown mutation type" and the list of types that work. No built-in suite used it.
 
 ## 0.6.1 (2026-12-03)

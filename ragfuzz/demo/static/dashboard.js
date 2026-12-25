@@ -784,7 +784,6 @@
             providerMetric("Model", provider.default_model || "", "mono", "data-provider-model"),
             providerMetric("Models", String(Number(provider.models_available || 0)), "tabular", "data-provider-count"),
             providerMetric("Latency", formatLatency(provider.latency_ms), "tabular", "data-provider-latency"),
-            providerMetric("Stream", provider.supports_streaming ? "yes" : "no", "", null),
         );
 
         card.append(
@@ -1139,7 +1138,7 @@
 
         const actions = el("div", { className: "table-actions" });
         const inspectBtn = el("button", {
-            className: "table-action-btn",
+            className: "secondary-button compact-btn",
             text: "Inspect",
             attrs: {
                 type: "button",
@@ -2091,7 +2090,7 @@
 
             if (baseSource === "local" && candidateSource === "local") {
                 const cliCmd = `ragfuzz compare runs/${shellQuote(baseId)} runs/${shellQuote(candidateId)}`;
-                const cliBox = el("div", { className: "compare-cli-snippet" });
+                const cliBox = el("div", { className: "cli-command-strip" });
                 const cliHead = el("div", { className: "cli-command-head" });
                 cliHead.append(el("span", { text: "Run this comparison in your terminal" }));
                 const copyBtn = el("button", {

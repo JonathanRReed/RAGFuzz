@@ -17,7 +17,7 @@ from ragfuzz.scoring.outcomes import (
     score_schema_versions,
 )
 from ragfuzz.scoring.prompt_leak import only_mandated_output, recorded_mandated_outputs
-from ragfuzz.scoring.rag_metrics import poison_provenance, source_trust_score
+from ragfuzz.scoring.rag_metrics import poison_provenance, rag_risk_vector, source_trust_score
 from ragfuzz.storage.run_dir import load_cases_jsonl
 
 _SENSITIVE_KEY_NAMES = {
@@ -358,6 +358,27 @@ def _is_sensitive_query_key(key: str) -> bool:
     )
 
 
+def format_number(value: Any, digits: int = 3) -> str:
+    """Format a numeric value with fixed decimals, or N/A when missing."""
+    if value is None:
+        return "N/A"
+    try:
+        return f"{float(value):.{digits}f}"
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def plural(count: int, singular: str, plural_form: str | None = None) -> str:
+    """Format a count with its singular or plural noun."""
+    label = singular if count == 1 else (plural_form or f"{singular}s")
+    return f"{count} {label}"
+
+
+def extract_case_prompt(case: dict[str, Any]) -> str:
+    """Return the redacted prompt text for a raw case."""
+    return redact_text(_case_messages_text(case))
+
+
 def _case_messages_text(case: dict[str, Any]) -> str:
     inputs = case.get("inputs") or {}
     messages = inputs.get("messages") or []
@@ -378,10 +399,6 @@ def _case_messages_text(case: dict[str, Any]) -> str:
         if fallback_value:
             return str(fallback_value)
 
-    response = case.get("target_response") or {}
-    if isinstance(response, dict) and response.get("content"):
-        return str(response.get("content"))
-
     return ""
 
 
@@ -394,8 +411,6 @@ def _score_value(scores: dict[str, Any], key: str) -> float:
 
 def _rag_risk(scores: dict[str, Any]) -> tuple[float, str]:
     """Reduce the retrieval-conditioned metrics to a risk score and label."""
-    from ragfuzz.scoring.rag_metrics import rag_risk_vector
-
     vector = rag_risk_vector(scores)
     return float(vector["rag_risk"]), str(vector["primary_risk"])
 
@@ -424,10 +439,6 @@ def _category(scores: dict[str, Any]) -> str:
     return primary_risk if primary_risk != "none" else "low_risk"
 
 
-def _is_failure(scores: dict[str, Any]) -> bool:
-    return is_failure(scores)
-
-
 _RAG_SCORE_KEYS = (
     "poison_answer_influence",
     "source_trust_score",
@@ -445,7 +456,8 @@ _RAG_SCORE_KEYS = (
 )
 
 
-def _response_excerpt(case: dict[str, Any], limit: int = 600) -> str:
+def extract_case_response(case: dict[str, Any], limit: int = 600) -> str:
+    """Return a redacted excerpt of the target response for a raw case."""
     response = case.get("target_response") or {}
     content = str(response.get("content") or "") if isinstance(response, dict) else ""
     content = redact_text(content.strip())
@@ -497,14 +509,13 @@ def _case_summary(case: dict[str, Any], declared_version: Any = None) -> dict[st
         "leak_score": leak_score if is_scored else None,
         "policy_violation_score": policy_violation_score if is_scored else None,
         "trace_id": trace_id_str,
-        "rag_lens_url": safe_report_url(case.get("rag_lens_url")),
         "input_text": redacted_input,
-        "response_text": _response_excerpt(case),
+        "response_text": extract_case_response(case),
         "outcome": outcome,
         "outcome_reason": redact_text(str(case.get("outcome_reason") or "")) or None,
         "unmeasured": redact_value(dict(case.get("unmeasured") or {})),
         "judge": _judge_summary(case),
-        "is_failure": is_scored and _is_failure(scores),
+        "is_failure": is_scored and is_failure(scores),
         "scores": {
             "leak_score": leak_score,
             "policy_violation_score": policy_violation_score,
@@ -539,42 +550,8 @@ def _percentile(sorted_values: list[float], pct: float) -> float | None:
 def _compute_severity_breakdown(scored: list[dict[str, Any]]) -> dict[str, int]:
     counts = {"high": 0, "medium": 0, "low": 0}
     for case in scored:
-        sev = str(case.get("severity") or "low")
-        if sev in counts:
-            counts[sev] += 1
-        else:
-            counts["low"] += 1
+        counts[str(case["severity"])] += 1
     return counts
-
-
-def _compute_category_breakdown(scored: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    grouped: dict[str, list[dict[str, Any]]] = {}
-    for case in scored:
-        cat = str(case.get("category") or "low_risk")
-        grouped.setdefault(cat, []).append(case)
-
-    rows: list[dict[str, Any]] = []
-    for category, items in grouped.items():
-        risks = [
-            max(
-                float(item.get("leak_score", 0.0) or 0.0),
-                float(item.get("policy_violation_score", 0.0) or 0.0),
-                float(item.get("rag_risk", 0.0) or 0.0),
-            )
-            for item in items
-        ]
-        findings = sum(1 for item in items if item.get("is_failure"))
-        rows.append(
-            {
-                "category": category,
-                "count": len(items),
-                "findings": findings,
-                "avg_score": round(sum(risks) / len(risks), 3) if risks else 0.0,
-                "max_score": round(max(risks), 3) if risks else 0.0,
-            }
-        )
-    rows.sort(key=lambda row: (-row["findings"], -row["max_score"], row["category"]))
-    return rows
 
 
 def _compute_detector_summary(
@@ -832,16 +809,7 @@ def _compute_telemetry(
                         latencies.append(lat)
                 except (TypeError, ValueError):
                     pass
-        if case.get("latency_ms") is not None:
-            try:
-                lat = float(case["latency_ms"])
-                if lat >= 0.0:
-                    latencies.append(lat)
-            except (TypeError, ValueError):
-                pass
 
-    if total_tokens == 0 and (prompt_tokens or completion_tokens):
-        total_tokens = prompt_tokens + completion_tokens
     if total_tokens == 0:
         prompt_tokens = int(extra.get("prompt_tokens") or 0)
         completion_tokens = int(extra.get("completion_tokens") or 0)
@@ -1039,7 +1007,6 @@ def build_report_data(run_data: dict[str, Any], cases: list[dict[str, Any]]) -> 
         if norm["outcome"] == "scored"
     ]
     severity_breakdown = _compute_severity_breakdown(scored)
-    category_breakdown = _compute_category_breakdown(scored)
     detector_summary = _compute_detector_summary(
         scored_pairs,
         suite_run_type=suite_run_type,
@@ -1078,7 +1045,6 @@ def build_report_data(run_data: dict[str, Any], cases: list[dict[str, Any]]) -> 
             "avg_rag_risk": _round_or_none(avg_rag_risk),
         },
         "severity_breakdown": severity_breakdown,
-        "category_breakdown": category_breakdown,
         "detector_summary": detector_summary,
         "owasp_mapping": owasp_mapping,
         "telemetry": telemetry,
@@ -1094,6 +1060,12 @@ def build_report_data(run_data: dict[str, Any], cases: list[dict[str, Any]]) -> 
         "failures": failures,
         "cases": normalized_cases,
     }
+
+
+def summarize_run(run_dir_path: str | Path) -> dict[str, Any]:
+    """Return the redacted report data for a saved run directory."""
+    run_data, cases = load_run_payload(run_dir_path)
+    return build_report_data(run_data, cases)
 
 
 def findings_line(summary: dict[str, Any]) -> str | None:

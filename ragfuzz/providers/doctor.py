@@ -110,7 +110,6 @@ class ProviderDoctor:
 
         report["models_available"] = len(models)
         report["models_sample"] = models[:5] if models else []
-        report["supports_streaming"] = provider.supports_streaming()
         report["supports_tools"] = provider.supports_tools()
         report["max_context_estimate"] = provider.max_context_estimate()
 
@@ -194,8 +193,6 @@ class ProviderDoctor:
                 if report.get("models_sample"):
                     lines.append(f"   Sample: {', '.join(report['models_sample'])}")
 
-            if "supports_streaming" in report:
-                lines.append(f"   Streaming: {'Yes' if report['supports_streaming'] else 'No'}")
             if "supports_tools" in report:
                 lines.append(f"   Tools: {'Yes' if report['supports_tools'] else 'No'}")
 

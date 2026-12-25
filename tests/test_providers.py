@@ -91,3 +91,13 @@ cache_dir = "custom-cache"
         provider = config.get_provider("nonexistent")
 
         assert provider is None
+
+
+def test_a_settings_file_from_before_streaming_was_removed_still_opens(tmp_path: Path) -> None:
+    path = tmp_path / "ragfuzz.toml"
+    path.write_text(
+        '[providers.local]\ntype = "openai_compat"\nbase_url = "http://localhost:1/v1"\n'
+        'default_model = "m"\nsupports_streaming = true\nsupports_tools = false\n'
+    )
+    provider = Config.load(path).providers["local"]
+    assert (provider.default_model, provider.supports_tools) == ("m", False)

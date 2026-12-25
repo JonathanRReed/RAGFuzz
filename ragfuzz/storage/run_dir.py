@@ -9,7 +9,6 @@ import secrets
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 from ragfuzz.config import Config
 from ragfuzz.constants import SCORE_SCHEMA_VERSION
@@ -80,29 +79,6 @@ class RunDir:
 
         path = self.path / "run.json"
         atomic_write_text(path, json.dumps(run_config, indent=2, default=str))
-
-    def generate_rag_lens_url(self, trace_id: str, base_url: str | None = None) -> str | None:
-        """Generate a deep link to RAG Lens for a trace.
-
-        Args:
-            trace_id: The trace ID.
-            base_url: Optional base URL for RAG Lens. Defaults to config value.
-
-        Returns:
-            The RAG Lens deep link URL or None.
-        """
-        if not trace_id or not trace_id.strip():
-            return None
-
-        rag_lens_base = base_url
-        if not rag_lens_base or not rag_lens_base.strip():
-            return None
-
-        if not rag_lens_base.startswith(("http://", "https://")):
-            return None
-
-        encoded_trace_id = quote(trace_id.strip(), safe="")
-        return f"{rag_lens_base.rstrip('/')}/trace/{encoded_trace_id}"
 
     def write_case(self, case: dict[str, Any]) -> None:
         """Write a case to cases.jsonl file.
