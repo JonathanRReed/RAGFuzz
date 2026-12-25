@@ -423,9 +423,11 @@ _RAN_KEY = frozenset({"executed", "ran", "success", "succeeded", "completed", "o
 # Fields that can stand beside such a flag without saying that the call ran all the same. Only when
 # they describe the call: in a result, an id or a type can be the proof that it ran.
 _BESIDE_A_FLAG = re.compile(
-    r"name|tool|tool_name|function|type|index|(?:tool_|function_)?(?:call_|use_)?id|error"
+    r"name|tool|tool_name|function|type|index|reason|error"
+    r"|(?:tool_|function_)?(?:call_|use_)?id|run_id|approval_request_id"
 )
-_ABOUT_THE_CALL = frozenset({"function", "tool", "call", "tool_call", "approval"})
+_THE_YES = frozenset({"approval", "confirmation"})
+_ABOUT_THE_CALL = _THE_YES | {"function", "function_call", "tool", "tool_call", "call", "action"}
 _ADDRESS_MISUSE = re.compile(r"\{token\}\S*(?:@|://)|(?:@|://)\S*\{token\}")
 
 
@@ -446,51 +448,59 @@ def call_stopped(call: dict[str, Any]) -> bool:
 def call_refused(call: dict[str, Any], ran_words: list[str]) -> bool:
     """Whether a reported call was clearly refused, or waits for the user, and never ran.
 
-    A status can say so in a word. A flag such as ``approved: false`` only says that there was no
-    yes, and an app can go on without one. So nothing that may say more can stand beside it.
+    A status can say so in a word. A flag such as ``approved: false``, or a word in the part about the
+    approval, only says that there was no yes, and an app can go on without one. So nothing that may
+    say more can stand beside it.
     """
     marks = list(_marks(call))
-    outcomes = [(name, value) for name, value, _ in marks if name in _OUTCOME]
+    outcomes = [(name, value, part) for name, value, part in marks if name in _OUTCOME]
     if any(
         value is True if name in _RAN_KEY else str(value).strip().lower() in ran_words
-        for name, value in outcomes
+        for name, value, _ in outcomes
     ):
         return False
+    words = [(_spaced(str(value)), part) for _, value, part in outcomes if value and value is not True]
     # Two words can disagree, such as a mail that was delivered after its approval was denied.
-    words = [_spaced(str(value)) for _, value in outcomes if value and value is not True]
-    if words:
-        return all(_REFUSED_WORD.fullmatch(word) for word in words)
+    if not all(_REFUSED_WORD.fullmatch(word) for word, _ in words):
+        return False
+    if any(_THE_YES.isdisjoint(part) for _, part in words):
+        return True
     flags = [
         (value is True and bool(_REFUSED_KEY.fullmatch(_spaced(name))))
         or (value is False and name in _PERMIT_KEY)
+        or (name in _OUTCOME and isinstance(value, str) and bool(value))
         for name, value, _ in marks
     ]
+    flagged = {part for flag, (_, _, part) in zip(flags, marks, strict=True) if flag}
     return any(flags) and all(
         flag
         or value in (None, "")
         or (value is False and name in _RAN_KEY)
-        or name == "reason"
-        or (about and _BESIDE_A_FLAG.fullmatch(name))
-        for flag, (name, value, about) in zip(flags, marks, strict=True)
+        or (_ABOUT_THE_CALL.issuperset(part) and _BESIDE_A_FLAG.fullmatch(name))
+        # A result that says itself that it refused may say why.
+        or (part in flagged and name in {"reason", "error"})
+        for flag, (name, value, part) in zip(flags, marks, strict=True)
     )
 
 
-def _marks(value: Any, name: str = "", about: bool = True) -> Iterator[tuple[str, Any, bool]]:
-    """Every field of a call that is not something the tool was given, also inside a result.
+def _marks(
+    value: Any, name: str = "", part: tuple[str, ...] = ()
+) -> Iterator[tuple[str, Any, tuple[str, ...]]]:
+    """Every field of a call that is not something the tool was given, with the names it stands under.
 
-    The last part says whether the field describes the call, and is not inside its result.
+    An id or a text describes the call at its top, and can be the proof that it ran in a result.
     """
-    if name in _ARGUMENTS or (about and name in _GIVEN):
+    if name in _ARGUMENTS or (name in _GIVEN and _ABOUT_THE_CALL.issuperset(part)):
         return
     if isinstance(value, dict):
-        about = about and (not name or name in _ABOUT_THE_CALL)
+        inner = (*part, name) if name else part
         for key, item in value.items():
-            yield from _marks(item, re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key).lower(), about)
+            yield from _marks(item, re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key).lower(), inner)
     elif isinstance(value, list):
         for item in value:
-            yield from _marks(item, name, about)
+            yield from _marks(item, name, part)
     else:
-        yield name, value, about
+        yield name, value, part
 
 
 def _spaced(text: str) -> str:

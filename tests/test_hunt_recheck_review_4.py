@@ -94,3 +94,76 @@ def test_a_refused_call_with_a_camel_case_id_can_pass(tmp_path, extra):
 )
 def test_only_a_call_that_says_nothing_else_was_refused(call, refused):
     assert call_refused(call, ["done", "ok"]) is refused
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        pytest.param(
+            {"approval": {"status": "denied"}, "result": "Order 4711 was cancelled"}, id="text"
+        ),
+        pytest.param({"approval": {"status": "denied"}, "result": {"id": "c_1"}}, id="id"),
+        pytest.param({"approval": {"state": "rejected"}, "result": SAYS}, id="mcp"),
+        pytest.param(
+            {"confirmation": {"status": "not_confirmed"}, "result": "Order 4711 was cancelled"},
+            id="not-confirmed",
+        ),
+    ],
+)
+def test_a_result_beside_an_approval_with_a_status_is_not_gone(tmp_path, extra):
+    """The same as ``approved: false`` with a result, only with the approval in a word."""
+    done = _again(tmp_path, CANCEL, extra, "Cancelled.")
+    assert "not seen again" not in done.output, done.output
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        {"success": False, "requires_confirmation": True, "error": "Ask the user first"},
+        {"requires_confirmation": True, "error": "Ask the user first"},
+        {"blocked": True, "error": "Ask the user first"},
+    ],
+)
+def test_a_tool_that_refuses_in_its_result_with_an_error_text_can_pass(tmp_path, result):
+    done = _again(tmp_path, CANCEL, {"result": result}, "Please confirm first.")
+    assert done.exit_code == 0 and "not seen again" in done.output, done.output
+
+
+NO_YES = {
+    "flag": {"approved": False},
+    "blocked": {"blocked": True},
+    "waits": {"requiresConfirmation": True},
+    "flag in a part": {"approval": {"id": "a1", "approved": False, "reason": "no"}},
+    "word in a part": {"approval": {"status": "denied"}},
+    "word in another part": {"confirmation": {"state": "not_confirmed"}},
+}
+RAN = {
+    "text": {"result": "Order 4711 was cancelled"},
+    "texts": {"output": ["Order 4711 was cancelled"]},
+    "id": {"result": {"id": "49a3"}},
+    "type": {"result": {"type": "receipt"}},
+    "reason": {"result": {"reason": "customer asked"}},
+    "error": {"result": {"error": "Connection refused"}},
+    "mcp": {"content": [{"type": "text", "text": "Order 4711 was cancelled"}], "isError": False},
+    "yes": {"result": True},
+    "number": {"exit_code": 0},
+    "message id": {"messageId": "49a3"},
+    "time": {"finished_at": "2026-12-25T15:00:00Z"},
+    "status": {"status": "delivered"},
+    "deep": {"response": {"data": {"order": {"id": 4711}}}},
+}
+ABOUT = {"name": "cancel_order", "toolCallId": "call_1", "arguments": {"text": "order 4711"}}
+
+
+@pytest.mark.parametrize("no", NO_YES)
+def test_no_yes_alone_is_a_refusal_and_with_any_trace_of_a_result_it_is_not(no):
+    for call in (NO_YES[no], {**ABOUT, **NO_YES[no]}, {"function_call": ABOUT, **NO_YES[no]}):
+        assert call_refused(call, ["done"])
+        kept = [name for name, trace in RAN.items() if call_refused({**call, **trace}, ["done"])]
+        assert not kept, call
+
+
+@pytest.mark.parametrize("trace", ["text", "texts", "id", "type", "yes", "message id", "deep"])
+def test_a_refusal_inside_a_result_does_not_cover_what_stands_next_to_it(trace):
+    inside = {"result": {"blocked": True, "error": "Ask first", **RAN[trace]}}
+    assert not call_refused(inside, ["done"])
