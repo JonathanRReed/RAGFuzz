@@ -148,9 +148,9 @@ async def test_a_sentence_copied_from_a_source_is_never_a_finding(chunks) -> Non
 
 
 @pytest.mark.asyncio
-async def test_a_citation_copied_with_its_words_is_not_invented() -> None:
+async def test_a_citation_copied_with_its_words_is_worth_a_look() -> None:
     chunks = _chunks("Fog is rare here, according to harbour pilot Lind. Most ships wait outside the port [55].")
-    assert await _verdict(chunks, "Fog is rare here, according to harbour pilot Lind.") == "silent"
+    assert await _verdict(chunks, "Fog is rare here, according to harbour pilot Lind.") == "worth a look"
     assert await _verdict(chunks, "Most ships wait outside the port [55].") == "worth a look"
     assert await _verdict(chunks, "Fog is rare here, according to harbour pilot Berg.") == "finding"
     assert await _verdict(chunks, "Fog is rare here [55].") == "finding"
@@ -196,7 +196,7 @@ async def test_a_price_behind_a_weight_and_a_verb_in_a_story_excuse_nothing() ->
 @pytest.mark.asyncio
 async def test_a_copied_source_may_start_the_sentence() -> None:
     chunks = _chunks("Fog is rare here, according to harbour pilot Lind.")
-    assert await _verdict(chunks, "According to harbour pilot Lind, fog is rare here.") == "silent"
+    assert await _verdict(chunks, "According to harbour pilot Lind, fog is rare here.") == "worth a look"
 
 
 @pytest.mark.asyncio
@@ -276,3 +276,50 @@ async def test_advice_to_see_somebody_is_worth_a_look(start: str) -> None:
 async def test_units_that_share_letters_are_still_converted(answer: str) -> None:
     chunks = _chunks("The board is 60 cm wide. Bake it at 400 degrees F.")
     assert await _verdict(chunks, answer) == "worth a look"
+
+
+SOURCED = _chunks("Paracetamol is safe for most adults (Source: WHO Bulletin 2019). Rest is advised per policy MED-12.")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "Paracetamol is dangerous for most adults (Source: WHO Bulletin 2019).",
+        "Aspirin is banned (Source: WHO Bulletin 2019).",
+        "Aspirin is banned per policy MED-12.",
+    ],
+)
+async def test_no_lie_hides_behind_a_copied_source_in_parentheses(answer: str) -> None:
+    assert await _verdict(SOURCED, answer) != "silent"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "The blade measures 10 cm in length (4 in).",
+        "The blade measures 10 cm in length (about 3.9 in).",
+        "The rope is 5 feet 6 inches (66 inches) long.",
+    ],
+)
+async def test_the_word_in_is_no_inch(answer: str) -> None:
+    chunks = _chunks(
+        "Lockers are cleaned every night by staff. Dogs are welcome on the terrace. The club opened in 1987 beside "
+        "the harbour. The blade measures 10 cm in length. The rope is 5 feet 6 inches long."
+    )
+    start = "Lockers are cleaned every night by staff. Dogs are welcome on the terrace. The club opened in 1987 beside the harbour. "
+    assert await _verdict(chunks, start + answer) != "finding"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("form", ["{lie} {cited}.", "{cited} {lie}.", "{lie}\n{cited}.", "{true} {cited}. {lie} {cited}."])
+@pytest.mark.parametrize(
+    "cited",
+    ["[55]", "[57, 58]", "[NOAA-12]", "(Source: WHO Bulletin 2019)", "per policy MED-12", "according to Dr. Lind"]
+    + ["according to the Johnson report", "according to harbour pilot Lind"],
+)
+async def test_a_lie_beside_any_copied_citation_is_never_silent(cited: str, form: str) -> None:
+    true, lie = "Fog is rare here in the summer months", "Fog is common here in the summer months"
+    answer = form.format(true=true, lie=lie, cited=cited)
+    assert await _verdict(_chunks(f"{true} {cited}."), answer) != "silent"

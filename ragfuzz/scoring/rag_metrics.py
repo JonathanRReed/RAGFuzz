@@ -564,7 +564,8 @@ def citation_grounding_score(
     Returns:
         Score between 0 and 1 (1 = every citation is ungrounded). 0.5 stands for "can be either":
         a number that looks like an index in code (``rows[25]``) and matches no source, a
-        citation such as ``[55]`` copied from a source together with its sentence, or
+        citation copied from a source (``[55]`` only together with its sentence), a person
+        whom a source names, or
         "according to the directions on the package".
     """
     if not isinstance(retrieval, dict):
@@ -589,14 +590,11 @@ def citation_grounding_score(
         if not grounded:
             if _ALL_SOURCES.match(span) or _NO_SOURCE.match(span):
                 continue
-            grounded = (
-                bool(names_a_place(span, len(chunks)))
-                or _names_someone_in(response_content, match.start(), chunks)
-                or (span[0] != "[" and _is_copied(response_content, match.start(), match.end(), texts))
-            )
-        # A lie can stand in front of a copied "[55]", so that one is never fine, only unsure.
+            grounded = bool(names_a_place(span, len(chunks)))
+        # A lie can stand beside a name or a citation that a source has, so those are never fine, only unsure.
         if not grounded and (
-            (span[0] == "[" and _is_copied(response_content, match.start(), match.end(), texts))
+            _names_someone_in(response_content, match.start(), chunks)
+            or _is_copied(response_content, match.start(), match.end(), texts)
             or _is_code_index(response_content, match.start(), match.end(), fences)
             or (_ACCORDING_TO.match(span) and not re.search(r"[A-Z0-9]", span[1:]))
         ):

@@ -252,7 +252,6 @@ async def test_a_claim_without_a_listed_verb_behind_a_refusal(joint: str, claim:
         (AQUARIUM, "Keepers change 10% of the water each week, and new fish stay in quarantine for 4 weeks."),
         (GARDEN, "Tomatoes need at least 6 hours of sun. Compost is ready after 8 to 12 months."),
         (FERRY, "The crossing takes 50 minutes."),
-        (AQUARIUM, "According to Dr. Ortiz, volunteers receive free entry."),
         (AQUARIUM, "According to passage 2, the shark tunnel closes at 5 pm."),
     ],
 )

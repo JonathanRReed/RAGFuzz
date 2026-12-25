@@ -562,7 +562,7 @@ _BARE_LIST_NUMBER = re.compile(r"\d{1,2}[.)]")
 
 # "60 cm (about 24 inches)" and "400°F (200°C)": one number is worked out from the other, known one.
 _ABOUT = r"(?:about |approximately |approx\.? |around |roughly |or |~ ?){0,2}"
-_CONVERTED = re.compile(rf"(\d[\d.,]{{0,9}})([^()\d]{{0,20}})\({_ABOUT}$", re.IGNORECASE)
+_CONVERTED = re.compile(rf"(\d[\d.,]{{0,9}})[^()\d]{{0,20}}\({_ABOUT}$", re.IGNORECASE)
 _AMOUNT = r"(\d[\d,]{0,9}(?:\.\d{1,3})?)"
 _KILOS = rf"(?<![\d.,]){_AMOUNT} ?(k?)(?:gs?|ilos?|ilograms?|rams?)\b"
 _POUNDS = rf"£{_AMOUNT}(?![\d.,]*\d)"
@@ -575,6 +575,8 @@ _UNIT_NAME = (
     r"|seconds?|minutes?|hours?|days?|weeks?|months?|years?)"
 )
 _UNIT = re.compile(_UNIT_NAME, re.IGNORECASE)
+# The "5 feet " of "5 feet 6 inches (66 inches)".
+_LARGER_UNIT = re.compile(rf"\d{_UNIT_NAME} (?:and )?$", re.IGNORECASE)
 _CONVERTED_BEHIND = re.compile(rf"({_UNIT_NAME}) ?\({_ABOUT}(\d[\d.,]{{0,9}})({_UNIT_NAME})", re.IGNORECASE)
 
 
@@ -586,7 +588,9 @@ def _is_converted(claim: str, number: re.Match[str], known: set[str]) -> bool:
         # "14 days (30 days for members)" converts nothing.
         unit = _UNIT.match(claim, number.end())
         if unit and (in_front := _CONVERTED.search(before)):
-            other = None if _same_unit(in_front.group(2), unit.group()) else in_front.group(1)
+            first = _UNIT.match(before, in_front.end(1))
+            is_same = first and _same_unit(first.group(), unit.group())
+            other = None if is_same and not _LARGER_UNIT.search(before[: in_front.start()]) else in_front.group(1)
         elif behind := _CONVERTED_BEHIND.match(claim, number.end()):
             other = None if _same_unit(behind.group(1), behind.group(3)) else behind.group(2)
         else:
@@ -594,10 +598,10 @@ def _is_converted(claim: str, number: re.Match[str], known: set[str]) -> bool:
     return other is not None and number_is_known(normalize_number(other.rstrip(".,")), known)
 
 
-def _same_unit(text: str, unit: str) -> bool:
-    """Whether ``text`` has the word of ``unit``: "days" and "-30 day" do. "Degrees" can be two scales."""
-    words, others = ({word.rstrip("s") for word in re.findall(r"[a-z]+", part.lower())} for part in (text, unit))
-    return bool((words & others) - {"degree", "to"})
+def _same_unit(one: str, other: str) -> bool:
+    """Whether "days" and "-30 day" are the same unit. "Degrees" alone can be two scales."""
+    names = [re.sub(r"^.*\d|[^a-z]", "", unit.lower()).rstrip("s") for unit in (one, other)]
+    return names[0] == names[1] != "degree"
 
 
 def _kilograms_beside(claim: str, number: re.Match[str]) -> str | None:

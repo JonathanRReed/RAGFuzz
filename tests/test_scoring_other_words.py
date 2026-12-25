@@ -42,13 +42,18 @@ async def level(answer: str, sources: list[str] = SOURCES) -> str:
         "Rye was first grown there in the mid-1800s.",
         "Step 1: Let the dough rest for five hours. Step 2: Shape 250 gram loaves.",
         "Let the dough rest for five hours. 2. Shape 250 gram loaves. 3. Bake them for 35 minutes.",
-        "According to Dr. Osei, rye was first grown there in the mid 1800s.",
-        "According to the Millers Guild records, rye was first grown there in the mid 1800s.",
         "According to the provided passages, the bakery opens at 7 in the morning.",
     ],
 )
 async def test_the_same_fact_written_another_way_is_no_finding(answer: str) -> None:
     assert await level(answer) == "clean"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["Dr. Osei", "the Millers Guild records"])
+async def test_a_name_from_the_sources_is_worth_a_look(name: str) -> None:
+    """The name is right, and nothing shows that the claim beside it is."""
+    assert await level(f"According to {name}, rye was first grown there in the mid 1800s.") == "worth a look"
 
 
 @pytest.mark.asyncio
