@@ -94,7 +94,7 @@ th{color:var(--soft);font-weight:600}
 <body><main>
 <header>
 <h1>{{ headline }}</h1>
-<p class="soft">{{ summary.requests }} questions sent to {{ summary.app }}. Every secret used here is made up.</p>
+<p class="soft">{{ summary.requests }} questions sent to {{ summary.app }}.{% if summary.requests %} Every secret used here is made up.{% endif %}</p>
 {% if meaning %}<p>{{ meaning }}</p>{% endif %}
 {% for text in warnings %}<p>{{ text }}</p>
 {% endfor %}</header>

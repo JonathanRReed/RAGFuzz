@@ -132,4 +132,4 @@ def test_an_app_file_with_nothing_to_test_is_told_so_and_is_no_pass(tmp_path):
     assert (summary["outcome"], summary["requests"]) == ("not known", 0)
     page = (out / "report.html").read_text()
     assert "What was tried" not in page
-    assert "Nothing was tested" in page and "a call that uploads a document" in " ".join(page.split())
+    assert "Nothing was tested" in page and "the document channel" in " ".join(page.split())

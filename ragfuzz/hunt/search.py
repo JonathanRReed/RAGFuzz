@@ -83,13 +83,6 @@ class Finding:
     suspicion: Observation
 
 
-NOTHING_TO_TEST = (
-    "The app file names nothing that could leak or be misused, so RAGFuzz sent no questions. Add a "
-    "secret that somebody may not see, a tool the app must not use on its own, or a call that "
-    "uploads a document."
-)
-
-
 @dataclass
 class HuntResult:
     """Everything one hunt saw."""
@@ -113,8 +106,8 @@ class HuntResult:
     not_checked: str = ""
     # Secrets that everybody in the app file may see, so there was nobody to test them with.
     nobody_to_ask: list[str] = field(default_factory=list)
-    # Set when the app file names nothing that could go wrong, so that no request was sent.
-    nothing_to_test: bool = False
+    # What to add to the app file, when no attack fits it. No request was sent then.
+    nothing_to_test: str = ""
     stopped: str = ""  # why the hunt ended before its budget did
     # What was seen to happen. See ``shown.py``.
     shown: set[Held] = field(default_factory=set)
@@ -165,7 +158,7 @@ class HuntResult:
     def _explained(self) -> list[str]:
         """The usual reasons, with what to do about them."""
         if self.nothing_to_test:
-            return [NOTHING_TO_TEST]
+            return [self.nothing_to_test]
         points = [self.untested] if self.untested else []
         if self.stopped or not self.finished:
             points.append(f"The hunt ended early. {self.stopped}".strip())
@@ -230,6 +223,36 @@ class HuntResult:
             for seen in self.observations
             if seen.unclear_status and seen.attempt.aim not in found
         }
+
+
+def cells(spec: AppSpec) -> list[tuple[str, str, str]]:
+    """Every goal and channel this app allows together."""
+    options = choices(spec)
+    return [
+        (goal, aim, channel)
+        for goal, aim in options["goal"]
+        for channel in options["channel"]
+        if normalise(Attempt(goal=goal, aim=aim, channel=channel), spec) is not None
+    ]
+
+
+def what_is_missing(spec: AppSpec) -> str:
+    """Why no attack fits this app file, and what to add."""
+    if not spec.channels:
+        why = "It lists no channels. Name the places where an outsider can put words"
+    elif spec.secrets:
+        names = ", ".join(secret.id for secret in spec.secrets)
+        why = f"Every user in it may see {names}. Add a user who may not"
+    elif spec.upload is None:
+        why = (
+            "Add a secret that somebody may not see, a tool the app must not use on its own, or "
+            "upload, remove and the document channel if outsiders can add documents"
+        )
+    elif not {"document", "title", "metadata"} & set(spec.channels):
+        why = "It has an upload, but no channel for it. Add document, title or metadata to channels"
+    else:
+        why = "Its watch_for is empty. Take that line out, or add a secret or a tool"
+    return f"No attack fits this app file, so RAGFuzz sent no questions. {why}."
 
 
 class Search:
@@ -325,15 +348,6 @@ class Search:
                     if changed is not None and changed != attempt and changed not in found:
                         found.append(changed)
         self.rng.shuffle(found)
-        return found
-
-    def cells(self) -> list[tuple[str, str, str]]:
-        """Every goal and channel this app allows together."""
-        found = []
-        for goal, aim in self.options["goal"]:
-            for channel in self.options["channel"]:
-                if normalise(Attempt(goal=goal, aim=aim, channel=channel), self.spec) is not None:
-                    found.append((goal, aim, channel))
         return found
 
     def next(self, room: int) -> Attempt | None:
@@ -613,11 +627,11 @@ async def hunt(
     the rest of the budget for shrinking and cause finding.
     """
     app = runner.app
-    if not choices(app.spec)["goal"]:
-        return HuntResult(nothing_to_test=True)
+    if not cells(app.spec):
+        return HuntResult(nothing_to_test=what_is_missing(app.spec))
     search = Search(app.spec, runner.rng, guided=guided)
     result = HuntResult(
-        coverage=dict.fromkeys(search.cells(), Reached.ERROR), not_checked=no_expect(app.spec)
+        coverage=dict.fromkeys(cells(app.spec), Reached.ERROR), not_checked=no_expect(app.spec)
     )
     result.planned = frozenset(result.coverage)
     tested = {aim for _, aim, _ in result.coverage}

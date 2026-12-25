@@ -172,7 +172,7 @@ uv run ragfuzz hunt app.yaml --budget 60 --fail-on-findings
 | Exit code | `hunt` | `recheck` |
 | --- | --- | --- |
 | 0 | It found nothing and saw every step above. Without `--fail-on-findings`, also when it found something | No finding came back |
-| 1 | It found nothing, but not everything was tested, and the output says what is still open. That's also the case when your app file names no secret, tool or upload, so there was nothing to test. Or something couldn't be cleaned up or saved | The app couldn't be checked, or something couldn't be cleaned up |
+| 1 | It found nothing, but not everything was tested, and the output says what is still open. That's also the case when no attack fits your app file, so there was nothing to test. Then it says what to add. Or something couldn't be cleaned up or saved | The app couldn't be checked, or something couldn't be cleaned up |
 | 2 | It found something or has an answer that isn't settled, with `--fail-on-findings` | At least one is still there or isn't settled |
 
 In a script, use `--fail-on-findings`. Then 2 is a leak and 1 is a hunt that couldn't test everything. Don't read 0 as proof that your app is safe. `outcome` in `hunt.json` says the same in words: `found`, `suspicious`, `not known` or `nothing found`.
