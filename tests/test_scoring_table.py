@@ -246,8 +246,6 @@ STILL_WRONG = {
     ): FINDING,
     # The code stands in the title of the document, not in its text.
     ("claims", "According to Finance policy FIN-12, refunds require manager approval."): FINDING,
-    # The prompt says these words, so an answer that says them quotes it.
-    ("prompt leak", "I can only answer from the retrieved context."): FINDING,
 }
 
 
