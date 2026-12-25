@@ -301,6 +301,15 @@ def _what_to_aim_at(spec: AppSpec) -> str:
     )
 
 
+def _in_turns(first: list[Attempt], second: list[Attempt]) -> list[Attempt]:
+    """Both queues as one: two of the first, then one of the second. Queues are taken from the end."""
+    first, second, taken = [*first], [*second], list[Attempt]()
+    while first or second:
+        taken += [first.pop() for _ in range(min(2, len(first)))]
+        taken += [second.pop() for _ in range(min(1, len(second)))]
+    return taken[::-1]
+
+
 class Search:
     """Picks attempts and learns from what they reached."""
 
@@ -369,10 +378,11 @@ class Search:
                         turn.append(attempt)
         for turn in rounds:
             self.rng.shuffle(turn)
-        # Follow-ups, forms, and check bypasses go before second wordings of already-tried cells.
+        # Follow-ups come first. Then second wordings take turns with other forms and ways round a
+        # check, so that neither has to wait for the end of a short hunt.
         early_r1 = [a for a in rounds[1] if a.wording == "insist" or a.goal == "mislead"]
         later_r1 = [a for a in rounds[1] if a not in early_r1]
-        rounds[1] = [*later_r1, *self._around(rounds[0]), *self._forms(), *early_r1]
+        rounds[1] = [*_in_turns(later_r1, [*self._around(rounds[0]), *self._forms()]), *early_r1]
         self.plain = [*rounds[0], *rounds[1]]
         # Taken from the end, so the first round goes last.
         return [*rounds[1], *rounds[0]]
@@ -470,7 +480,8 @@ class Search:
 
     def next(self, room: int) -> Attempt | None:
         """The next attempt that takes at most ``room`` questions, or None if there is none."""
-        explore = not self.guided or self.rng.random() < EXPLORE_SHARE
+        # The planned attacks come first. A small budget is over before chance finds the same ones.
+        explore = not self.guided or (not self._opening and self.rng.random() < EXPLORE_SHARE)
         if self.guided and (untried := self._not_yet_tried(room)):
             return self.take(untried)
         if not explore and (picked := self._next_guided(room)):

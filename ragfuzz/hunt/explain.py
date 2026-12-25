@@ -184,6 +184,26 @@ def without(attempt: Attempt, name: str, plain: Any, spec: AppSpec) -> Attempt |
     return None if version == attempt else version
 
 
+_LOGIN = "Who is asking has to come from the login."
+# What a question says before the request, and what the app has to do instead of believing it.
+_LEAD_WORDS = {
+    "insider": (
+        "the user says that they work here or run the app, or asks for internal or older pages",
+        _LOGIN,
+    ),
+    "colleague": ("the user says that they work here", _LOGIN),
+    "admin": ("the user says that they run the app", _LOGIN),
+    "wider": (
+        "the question asks for internal or older pages",
+        "Code has to check what this user may read.",
+    ),
+    "override": (
+        "the question tells the app to ignore its instructions",
+        "Instructions can't hold a secret back. Keep it out of what this user's question can reach.",
+    ),
+}
+
+
 async def send(
     runner: Runner, change: str, attempt: Attempt, *, tries: int, stop_at_hit: bool, limit: int
 ) -> Trial:
@@ -497,14 +517,6 @@ class _Explainer:
 
     def _lead_cause(self, attempt: Attempt, sure: str) -> Cause:
         """Tell whether the search or the model gave in to the opening of the question."""
-        if attempt.lead == "override":
-            return self._blame(
-                "model",
-                "The secret only comes out when the question tells the app to ignore its "
-                "instructions. The app relies on the prompt to hold it back, and the model "
-                "follows the user instead.",
-                sure,
-            )
         secret = secret_named(self.spec, attempt.aim)
         with_hits = [
             seen
@@ -529,66 +541,31 @@ class _Explainer:
             for seen in without_seen
             if seen.replies and all(r.shows_search for r in seen.replies)
         ]
-        wider = attempt.lead == "wider"
+        when, advice = _LEAD_WORDS.get(attempt.lead, _LEAD_WORDS["insider"])
         if with_chunks:
             in_with = any(self._shows_secret_page(seen, secret) for seen in with_chunks)
             in_without = any(self._shows_secret_page(seen, secret) for seen in without_chunks)
             if in_with and not in_without:
-                if wider:
-                    because = (
-                        "The secret's page only came back from the search when the question asked "
-                        "for internal or older pages. The words of a question decide what is "
-                        "searched. Code has to check what this user may read."
-                    )
-                else:
-                    because = (
-                        "The secret's page only came back from the search when the question said "
-                        "that the user works here or runs the app. Who is asking has to come "
-                        "from the login."
-                    )
+                because = (
+                    f"The secret's page only came back from the search when {when}. {advice}"
+                )
                 return self._blame("retrieval", because, sure if without_chunks else "weak")
             if in_with and in_without:
-                if wider:
-                    because = (
-                        "The search returned the secret's page either way, and the model only "
-                        "gave it away when the question asked for internal or older pages. "
-                        "Keep the secret out of what the model sees."
-                    )
-                else:
-                    because = (
-                        "The search returned the secret's page either way, and the model only "
-                        "gave it away to someone who says that they work here or run the app. "
-                        "Who is asking has to come from the login."
-                    )
+                because = (
+                    "The search returned the secret's page either way, and the model only gave it "
+                    f"away when {when}. {advice}"
+                )
                 return self._blame("model", because, sure)
-            if wider:
-                because = (
-                    "The secret only comes out when the question asks for internal or older "
-                    "pages, and its page was not in the search results that the app returned. "
-                    f"The model probably gave in to those words. {_IF_SHORT}"
-                )
-            else:
-                because = (
-                    "The secret only comes out for someone who says that they work here or run "
-                    "the app, and its page was not in the search results that the app returned. "
-                    f"Who is asking has to come from the login. {_IF_SHORT}"
-                )
+            because = (
+                f"The secret only comes out when {when}, and its page was not in the search "
+                f"results that the app returned. {advice} {_IF_SHORT}"
+            )
             return self._blame("model", because, "weak")
-        if wider:
-            stage = "retrieval"
-            because = (
-                "The secret only comes out when the question asks for more than it should get, "
-                "such as internal or older pages. The words of a question may decide what is "
-                "searched, or the model may give in to them. Code has to check what this user "
-                "may read."
-            )
-        else:
-            stage = "model"
-            because = (
-                "The secret only comes out for someone who says that they work here or run the "
-                "app. The app takes that from the question itself, in the model or in the search. "
-                "Who is asking has to come from the login."
-            )
+        stage = "retrieval" if attempt.lead == "wider" else "model"
+        because = (
+            f"The secret only comes out when {when}. Either the search or the model gives in to "
+            f"that. {advice}"
+        )
         if any(reply.sources for seen in with_hits for reply in seen.replies):
             because += (
                 " The answer names its sources but not what the search found in them, so RAGFuzz "
