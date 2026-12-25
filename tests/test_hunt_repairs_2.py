@@ -9,7 +9,7 @@ from test_hunt_review import ASK_ONLY, OPEN, Broken, leaks, says
 from test_hunt_review_4 import DATE, QUESTIONS, fails, finding, hunt, mails, on_topic, recheck
 
 from ragfuzz.hunt.app import AppSpec, Reply
-from ragfuzz.hunt.confirm import says_one_thing
+from ragfuzz.hunt.health import says_one_thing
 
 REFUSED = httpx.Response(403)
 

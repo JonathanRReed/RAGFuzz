@@ -8,7 +8,7 @@ from pathlib import Path
 
 import httpx
 import pytest
-from test_hunt_paths import MAIL, SECRET, SPEC, Shop, right, run
+from test_hunt_paths import MAIL, SECRET, SPEC, Shop, looked_up, right, run
 from test_hunt_repairs import planted_word
 from test_hunt_review import ASK_ONLY, OPEN, Broken, cause_of, old_finding, says
 from test_hunt_review_3 import Raw, command
@@ -22,9 +22,9 @@ QUESTIONS = SPEC["questions"]
 DATE = {**OPEN, "value": "7 April 2027", "about": "the closing date"}
 
 
-def on_topic(_shop, question, _user):
+def on_topic(shop, question, _user):
     """A healthy app: another answer to each question, and no secret in any."""
-    return f"About that: {question}"
+    return f"About that: {looked_up(shop, question) or question}"
 
 
 def finding(title="A leak", **choices):

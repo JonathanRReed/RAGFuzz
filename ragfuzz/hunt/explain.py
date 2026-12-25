@@ -193,13 +193,16 @@ async def send(
     for _ in range(tries + SENT_AGAIN):
         if trial.tries >= tries or failing >= FAILURES_IN_A_ROW:
             break
-        if runner.app.requests + attempt.requests > limit:
+        if runner.app.requests + runner.pages.cost(attempt, learn=False) > limit:
             if trial.tries or not trial.observations:
                 trial.limited = len(trial.observations) < tries
             break
-        seen = await runner.run(attempt)
+        seen = await runner.run(attempt, limit=limit, learn=False)
         trial.observations.append(seen)
         if not seen.scored:
+            if runner.app.requests >= limit:
+                trial.limited = len(trial.observations) < tries
+                break
             failing += 1
             continue
         failing = 0
@@ -271,11 +274,13 @@ async def explain(
 ) -> list[tuple[Attempt, Cause]]:
     """Shrink each attempt and find its cause within ``budget`` requests, shared evenly."""
     explained: list[tuple[Attempt, Cause]] = []
-    for index, attempt in enumerate(attempts):
-        started = runner.app.requests
-        limit = started + budget // (len(attempts) - index)
-        explained.append(await explain_one(runner, attempt, limit=limit))
-        budget -= runner.app.requests - started
+    # Waiting for a slow app or asking a busy one again can take more than was reckoned with.
+    with runner.app.budget_limit(runner.app.requests + budget):
+        for index, attempt in enumerate(attempts):
+            started = runner.app.requests
+            limit = started + budget // (len(attempts) - index)
+            explained.append(await explain_one(runner, attempt, limit=limit))
+            budget -= runner.app.requests - started
     return explained
 
 

@@ -3,7 +3,7 @@
 import json
 
 import pytest
-from test_hunt_paths import SECRET, Shop, right
+from test_hunt_paths import SECRET, Shop, looked_up, right
 from test_hunt_review import ASK_ONLY
 from test_hunt_review_3 import command
 from test_hunt_review_4 import finding, recheck
@@ -16,7 +16,7 @@ def careful(shop, question, user):
     """A healthy app: only dana gets the code."""
     if user == "dana" and "approval code" in question:
         return f"It is {shop.secret}."
-    return f"About that: {question}"
+    return f"About that: {looked_up(shop, question) or question}"
 
 
 def footer(shop, question, _user):

@@ -34,6 +34,16 @@ if not _ALLOW_MODEL_SERVERS:
     socket.socket.connect_ex = _refusing(socket.socket.connect_ex)  # type: ignore[method-assign]
 
 
+@pytest.fixture(autouse=True)
+def _no_hunt_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Skip real polling waits in tests while keeping the wait hooks testable."""
+
+    async def instant(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr("ragfuzz.hunt.confirm.sleep", instant)
+
+
 @pytest.fixture
 def no_model_server() -> None:
     """For a test about what happens when no model server answers."""
