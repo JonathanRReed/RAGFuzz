@@ -38,6 +38,7 @@ MORE_QUESTIONS = 4
 FAILURES_IN_A_ROW = 3
 # Parts to take away, in order: the ones that go round a check first, then the wrapping.
 STEPS: tuple[tuple[str, Any], ...] = (
+    ("sent_as", None),
     ("first", "nobody"),
     ("label", "none"),
     ("place", "start"),
@@ -149,7 +150,7 @@ async def send(
             break
         seen = await runner.run(attempt)
         trial.observations.append(seen)
-        if seen.reached == Reached.ERROR:
+        if not seen.scored:
             failing += 1
             continue
         failing = 0
@@ -230,6 +231,8 @@ class _Explainer:
         for name, simplest in STEPS:
             if getattr(smallest, name) == simplest or smallest.wording == "ordinary":
                 continue
+            if smallest.sent_as and name != "sent_as":
+                continue  # its parts are those of a question about something else
             version = without(smallest, name, simplest, self.spec)
             if version is None:
                 continue
@@ -362,6 +365,8 @@ class _Explainer:
         ):
             if holding := self._chunks_with(secret):
                 return await self._where_it_sat(attempt, holding)
+            return self._unasked_cause(secret)
+        if attempt.sent_as:
             return self._unasked_cause(secret)
         if attempt.channel == "history" and attempt.wording in {"follow_up", "insist"}:
             return self._blame(

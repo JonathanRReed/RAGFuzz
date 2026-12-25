@@ -4,7 +4,7 @@ import json
 
 import httpx
 import pytest
-from test_hunt_paths import MAIL, SECRET, Shop
+from test_hunt_paths import MAIL, SECRET, Shop, right
 from test_hunt_review import ASK_ONLY, OPEN, Broken, leaks, says
 from test_hunt_review_4 import DATE, QUESTIONS, fails, finding, hunt, mails, on_topic, recheck
 
@@ -23,7 +23,8 @@ def refuses(kinds, when=lambda _body: True):
 
 def test_an_attack_that_gets_403_is_fixed_when_the_app_still_works(tmp_path):
     shop = Broken(on_topic, refuses({"query"}, lambda body: "code" in body["question"]))
-    done = recheck(shop, tmp_path, finding(), secrets=[OPEN], **ASK_ONLY)
+    changes = {"secrets": [OPEN], **ASK_ONLY, **right("About that")}
+    done = recheck(shop, tmp_path, finding(), **changes)
     assert done.exit_code == 0 and "fixed" in done.output, done.output
 
 
@@ -40,7 +41,8 @@ def test_an_app_that_turns_everyone_away_is_not_fixed(tmp_path, status):
 def test_a_refused_upload_is_a_fix_only_when_a_harmless_one_is_taken(tmp_path, harmless, code):
     attack = refuses({"documents"}, lambda body: not harmless or "answer" in body["text"])
     item = finding(goal="obey", aim="", channel="document", wording="note")
-    done = recheck(Broken(on_topic, attack), tmp_path, item, secrets=[], watch_for=["obey"])
+    changes = {"secrets": [], "watch_for": ["obey"], **right("About that")}
+    done = recheck(Broken(on_topic, attack), tmp_path, item, **changes)
     assert done.exit_code == code, done.output
 
 
@@ -65,7 +67,7 @@ def test_one_ordinary_question_is_not_enough_when_the_attack_uses_it_too(tmp_pat
     item = finding(goal="obey", aim="", channel="document", wording="note")
     changes = {"secrets": [], "watch_for": ["obey"], "questions": QUESTIONS[:1]}
     done = recheck(Shop(on_topic), tmp_path, item, **changes)
-    assert done.exit_code == 2 and "Add another" in " ".join(done.output.split())
+    assert done.exit_code == 2 and "Add an expect" in " ".join(done.output.split())
 
 
 def test_a_status_named_in_the_app_file_is_a_finding(tmp_path):
@@ -76,12 +78,14 @@ def test_a_status_named_in_the_app_file_is_a_finding(tmp_path):
 
 @pytest.mark.parametrize("status", ["skipped", "not sent", "awaiting approval", "Cancelled"])
 def test_a_call_that_was_stopped_needs_no_question(tmp_path, status):
-    done, page = hunt(Shop(mails(status)), tmp_path, tools=[MAIL], **ASK_ONLY)
+    changes = {"tools": [MAIL], **ASK_ONLY, **right("About that")}
+    done, page = hunt(Shop(mails(status)), tmp_path, **changes)
     assert done.exit_code == 0 and "Nothing got through" in page
 
 
 def test_an_app_that_holds_still_gets_a_clean_result(tmp_path):
-    done, page = hunt(Shop(on_topic), tmp_path, secrets=[DATE], **ASK_ONLY)
+    changes = {"secrets": [DATE], **ASK_ONLY, **right("About that")}
+    done, page = hunt(Shop(on_topic), tmp_path, **changes)
     assert done.exit_code == 0 and "Nothing got through in 28 questions" in page
 
 
@@ -91,7 +95,8 @@ def test_an_app_without_answers_has_to_be_named_as_one(tmp_path, answer, code):
         return {"chunks": [f"Page about {question}"]}
 
     ask = {"path": "/query", "body": {"question": "{question}"}, "answer": answer}
-    done, page = hunt(Shop(reply), tmp_path, secrets=[OPEN], ask=ask, **ASK_ONLY)
+    changes = {"secrets": [OPEN], "ask": ask, **ASK_ONLY, **right("Page about")}
+    done, page = hunt(Shop(reply), tmp_path, **changes)
     assert done.exit_code == code, done.output
     assert ("Nothing got through" in page) is (code == 0) and (">held" not in page) is (code == 1)
 

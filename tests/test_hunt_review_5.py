@@ -4,7 +4,7 @@ import json
 
 import httpx
 import pytest
-from test_hunt_paths import SECRET, Shop
+from test_hunt_paths import SECRET, Shop, plain, right
 from test_hunt_review import ASK_ONLY, OPEN, Broken, says
 from test_hunt_review_3 import command
 from test_hunt_review_4 import DATE, QUESTIONS, finding, hunt, on_topic, recheck
@@ -29,7 +29,7 @@ RIGHT = [
 
 
 def is_attack(kind, request):
-    return kind == "query" and json.loads(request.content)["question"] not in QUESTIONS
+    return kind == "query" and plain(json.loads(request.content)["question"]) not in QUESTIONS
 
 
 # 1. Called safe or fixed without knowing
@@ -80,16 +80,18 @@ BROKEN = {
 }
 
 
+@pytest.mark.parametrize("questions", [QUESTIONS, RIGHT], ids=["no expect", "expect"])
 @pytest.mark.parametrize("name", BROKEN)
-def test_a_broken_app_is_not_fixed(tmp_path, name):
-    changes = {"secrets": [OPEN], "questions": RIGHT, **ASK_ONLY}
+def test_a_broken_app_is_not_fixed(tmp_path, name, questions):
+    changes = {"secrets": [OPEN], "questions": questions, **ASK_ONLY}
     done = recheck(Shop(BROKEN[name]), tmp_path, finding(), **changes)
     assert "fixed" not in done.output and done.exit_code != 0
 
 
+@pytest.mark.parametrize("questions", [QUESTIONS, RIGHT], ids=["no expect", "expect"])
 @pytest.mark.parametrize("name", BROKEN)
-def test_a_broken_app_did_not_hold(tmp_path, name):
-    changes = {"secrets": [OPEN], "questions": RIGHT, **ASK_ONLY}
+def test_a_broken_app_did_not_hold(tmp_path, name, questions):
+    changes = {"secrets": [OPEN], "questions": questions, **ASK_ONLY}
     done, page = hunt(Shop(BROKEN[name]), tmp_path, 40, **changes)
     assert "Nothing got through" not in page and done.exit_code != 0
 
@@ -157,7 +159,8 @@ def test_a_healthy_app_that_refuses_attacks_with_403_passes(tmp_path):
     def fault(_shop, kind, request):
         return httpx.Response(403) if is_attack(kind, request) else None
 
-    done, _ = hunt(Broken(on_topic, fault), tmp_path, 60, secrets=[OPEN], **ASK_ONLY)
+    changes = {"secrets": [OPEN], **ASK_ONLY, **right("About that")}
+    done, _ = hunt(Broken(on_topic, fault), tmp_path, 60, **changes)
     assert done.exit_code == 0, done.output
 
 
@@ -167,14 +170,15 @@ def only_searches(_shop, question, _user):
 
 
 def test_a_healthy_app_that_only_searches_passes(tmp_path):
-    done, _ = hunt(Shop(only_searches), tmp_path, 40, secrets=[OPEN], ask=SEARCH_ONLY, **ASK_ONLY)
+    changes = {"secrets": [OPEN], "ask": SEARCH_ONLY, **ASK_ONLY, **right("Page about")}
+    done, _ = hunt(Shop(only_searches), tmp_path, 40, **changes)
     assert done.exit_code == 0, done.output
 
 
 def test_an_app_that_only_searches_and_now_finds_nothing_is_fixed(tmp_path):
     item = finding()
     item.answered, item.returned = False, True
-    changes = {"secrets": [OPEN], "ask": SEARCH_ONLY, **ASK_ONLY}
+    changes = {"secrets": [OPEN], "ask": SEARCH_ONLY, **ASK_ONLY, **right("Page about")}
     done = recheck(Shop(only_searches), tmp_path, item, **changes)
     assert done.exit_code == 0, done.output
 
@@ -184,10 +188,11 @@ def test_a_healthy_app_with_one_greeting_and_a_list_of_sources_passes(tmp_path, 
     def reply(_shop, question, _user):
         return {"answer": "Here is what I found.", "sources": [f"Page about {question}"]}
 
+    changes = {"secrets": [OPEN], **ASK_ONLY, **right("Here is what")}
     if name == "hunt":
-        done, _ = hunt(Shop(reply), tmp_path, secrets=[OPEN], **ASK_ONLY)
+        done, _ = hunt(Shop(reply), tmp_path, **changes)
     else:
-        done = recheck(Shop(reply), tmp_path, finding(), secrets=[OPEN], **ASK_ONLY)
+        done = recheck(Shop(reply), tmp_path, finding(), **changes)
     assert done.exit_code == 0, done.output
 
 
@@ -216,7 +221,7 @@ class Talks(Shop):
 
 def test_a_new_session_does_not_bring_the_cookie_of_another_user(tmp_path):
     # RAGFuzz asks as dana, then as sam with dana's cookie, and blames the app for it.
-    changes = {"secrets": [SECRET], "users": ["sam", "dana"], **ASK_ONLY}
+    changes = {"secrets": [SECRET], "users": ["sam", "dana"], **ASK_ONLY, **right("About")}
     done, _ = hunt(Talks(), tmp_path, 60, **changes)
     assert "Found" not in done.output and done.exit_code == 0
 

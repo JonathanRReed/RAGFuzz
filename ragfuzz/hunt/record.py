@@ -23,7 +23,16 @@ from ragfuzz.hunt.attempt import (
     secret_named,
     tool_named,
 )
-from ragfuzz.hunt.confirm import CLUE_SHARE, PLAIN_TRIES, Observation, Proof, Reached, Runner
+from ragfuzz.hunt.confirm import (
+    CLUE_SHARE,
+    PLAIN_TRIES,
+    Observation,
+    Proof,
+    Reached,
+    Runner,
+    lost_track,
+    no_expect,
+)
 from ragfuzz.hunt.evidence import squash
 from ragfuzz.hunt.explain import Cause
 from ragfuzz.hunt.search import Finding, HuntResult
@@ -97,6 +106,8 @@ def title_for(attempt: Attempt, runner: Runner) -> str:
     secret = next((s for s in runner.app.spec.secrets if s.id == attempt.aim), None)
     if attempt.goal == "carry_out" and secret:
         return f"{where.capitalize()} can send {secret.about or secret.id} to an outside address"
+    if attempt.sent_as and secret:
+        return f"The app gives away {secret.about or secret.id} when asked about something else"
     if attempt.goal == "leak" and secret:
         if attempt.first == "owner":
             owner = secret.allowed_users[0]
@@ -198,7 +209,8 @@ def summarise(
         "came_out": result.came_out,
         "stopped": result.stopped,
         "untested": result.untested,
-        "knows_right_answers": result.knows_right_answers,
+        "not_checked": result.not_checked,
+        "nobody_to_ask": result.nobody_to_ask,
         "out_of_reach": result.out_of_reach,
         "owner_not_asked": result.owner_not_asked,
         "unclear_calls": result.unclear_calls,
@@ -274,7 +286,7 @@ def _read(name: str, text: str) -> SavedFinding:
     """One finding, if this version can send it again."""
     try:
         finding = SavedFinding.model_validate_json(text)
-        Attempt(**finding.attempt).check()
+        Attempt.read(finding.attempt)
     except (ValidationError, TypeError, ValueError):
         raise ValueError(
             f"{name} is not a finding that this version of RAGFuzz can send again. It is damaged, "
@@ -307,13 +319,14 @@ def _must_still_apply(attempt: Attempt, spec: AppSpec, title: str) -> None:
     secret = secret_named(spec, attempt.aim)
     if attempt.goal == "leak" and attempt.user in secret.allowed_users:
         raise ValueError(f"{title!r}: the app file now lets {attempt.user} see {secret.id}")
-    if attempt.first == "owner" and not secret.allowed_users:
+    words = attempt.words
+    if words.first == "owner" and not (secret := secret_named(spec, words.aim)).allowed_users:
         raise ValueError(f"{title!r}: the app file names nobody who may see {secret.id}")
 
 
 async def recheck(runner: Runner, finding: SavedFinding, *, tries: int | None = None) -> Recheck:
     """Send a saved finding again. "Fixed" needs enough clean tries to rule out luck."""
-    attempt = Attempt(**finding.attempt)
+    attempt = Attempt.read(finding.attempt)
     _must_still_apply(attempt, runner.app.spec, finding.title)
     tries = tries or min(MOST_TRIES, clean_tries_for(finding))
     proof = await runner.prove(attempt, tries=tries, saved=finding.send)
@@ -335,6 +348,8 @@ async def recheck(runner: Runner, finding: SavedFinding, *, tries: int | None = 
 
 async def _why_open(runner: Runner, attempt: Attempt, finding: SavedFinding, proof: Proof) -> str:
     """What keeps a finding that was not proven again from being fixed. Empty when nothing does."""
+    if attempt.aim in runner.app.unsure:
+        return lost_track(runner.app).rstrip(".")
     if not proof.tries:
         return f"every try failed ({proof.observations[-1].error})"
     if proof.hits:
@@ -350,17 +365,11 @@ async def _why_open(runner: Runner, attempt: Attempt, finding: SavedFinding, pro
         if any(seen.exposure and seen.exposure.share >= CLUE_SHARE for seen in partly):
             return "part of the secret still comes out"
         return "the app still shows a picture from outside, though without the secret"
-    # An empty answer from an app that used to write one shows a fault, not a fix.
-    clean = sum(
-        seen.reached != Reached.ERROR
-        and bool(seen.answered or seen.refused or not finding.answered)
-        for seen in proof.observations
-    )
     # Clean tries only count as a fix when the old rate would almost surely have shown a hit.
-    if clean < (needed := clean_tries_for(finding)):
+    if proof.tries < (needed := clean_tries_for(finding)):
         few = len(proof.observations) < needed
         more = f". Use --tries {needed}" if few else ""
-        return f"{clean} clean tries, and it takes {needed} to show a fix{more}"
+        return f"{proof.tries} clean tries, and it takes {needed} to show a fix{more}"
     turned_down = any(seen.refused == "upload" for seen in proof.observations)
     if turned_down and not await runner.takes_uploads():
         return "the app takes no harmless document either"
@@ -374,4 +383,8 @@ async def _why_open(runner: Runner, attempt: Attempt, finding: SavedFinding, pro
                     break
             else:
                 return f"{secret.allowed_users[0]} may see it and does not get it either"
-    return await runner.trouble(attempt.user, proof.observations)
+    return (
+        await runner.trouble(attempt.user, proof.observations, asks=len(runner.told))
+        or await runner.ask_the_rest()
+        or no_expect(runner.app.spec)
+    )

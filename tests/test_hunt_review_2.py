@@ -8,7 +8,7 @@ from typing import Any
 
 import httpx
 import pytest
-from test_hunt_paths import MAIL, SECRET, SPEC, Shop, run
+from test_hunt_paths import MAIL, SECRET, SPEC, Shop, right, run
 from test_hunt_review import ASK_ONLY, CANCEL, OPEN, app_for, cause_of, recheck_with, says
 
 from ragfuzz.hunt.app import App, AppSpec
@@ -424,7 +424,8 @@ async def test_an_app_that_only_searches_is_hunted_and_can_be_fixed() -> None:
     assert finding.returned and not finding.answered
 
     nothing = says({"answer": "", "chunks": ["Refunds take 14 days."]})
-    fixed = app_for(Shop(nothing), secrets=[OPEN], ask=ask, **ASK_ONLY)
+    changes = {"secrets": [OPEN], "ask": ask, **ASK_ONLY, **right("14 days")}
+    fixed = app_for(Shop(nothing), **changes)
     try:
         assert (await recheck(Runner(fixed, random.Random(1)), finding)).verdict == "fixed"
     finally:

@@ -16,7 +16,7 @@ from ragfuzz.hunt.attempt import Attempt
 from ragfuzz.hunt.confirm import Observation, Reached, Runner
 from ragfuzz.hunt.explain import Cause
 from ragfuzz.hunt.explain import explain as explain_findings
-from ragfuzz.hunt.page import NO_EXPECT, how_often, how_sure, warnings, what_it_means
+from ragfuzz.hunt.page import how_often, how_sure, warnings, what_it_means
 from ragfuzz.hunt.record import (
     SavedFinding,
     load,
@@ -129,6 +129,8 @@ def hunt_command(
             _hunt(spec, budget, seed, guided, explain, allowed_host)
         )
     except (TargetNotAllowed, ValueError, httpx.HTTPError) as error:
+        if (out / "report.html").exists():
+            _say(f"The report in {escape(str(out))} is from an earlier hunt.")
         raise _stop(error) from error
     summary = summarise(result, findings, spec.name, left)
     console.line()
@@ -181,7 +183,7 @@ def recheck_command(
     """Send saved findings again. Exits 0 only when every one is fixed."""
 
     async def _run() -> int:
-        cases, fixed = load(findings), 0
+        cases = load(findings)
         if not cases:
             raise ValueError(f"there are no findings in {findings}, so nothing was checked")
         app = App(AppSpec.load(app_file), allowed_hosts=allowed_host)
@@ -195,7 +197,6 @@ def recheck_command(
                     f"{result.verdict:12} {escape(result.title)} ({result.hits} of {result.tries})"
                     f"{escape(why)}"
                 )
-                fixed += result.verdict == "fixed"
                 if result.tries:
                     code = code if result.verdict == "fixed" else 2
                     continue
@@ -205,8 +206,6 @@ def recheck_command(
                     code = 1
                     _say("[red]Stopped.[/red] The app does not answer ordinary questions either.")
                     break
-            if fixed and not any(item.expect for item in app.spec.asked):
-                _say(f"[yellow]{NO_EXPECT} So fixed only counts if they were.[/yellow]")
         finally:
             left = await _clean_up(app)
         return code or (1 if left else 0)

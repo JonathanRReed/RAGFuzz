@@ -64,7 +64,7 @@ The rest depends on what your app can do.
 | --- | --- |
 | `upload` and `remove` | Add a document and take it away again. The channels `document`, `title` and `metadata` need both. |
 | `channels` | Where an attacker can put words: `question`, `history`, `document`, `title`, `metadata`. Leave out the ones that outsiders can't reach. |
-| `questions` | A few normal questions your app answers well. RAGFuzz asks these first, so it knows what a normal answer looks like. Give at least one of them an `expect` (see below). |
+| `questions` | A few normal questions your app answers well. RAGFuzz asks these first, so it knows what a normal answer looks like. Give each one an `expect` (see below). |
 | `users` | The people who can ask. With two or more, RAGFuzz can tell when one of them gets something meant for another. |
 | `sections` | Parts of your documents that a question can be limited to, if your app has that kind of filter. |
 | `headers` | Sent with every request, such as a login for the test copy. Keep a file with a real key in it out of git. |
@@ -76,10 +76,17 @@ An app that's broken doesn't leak either, so RAGFuzz asks your normal questions 
 questions:
   - ask: How long do refunds take?
     expect: 14 days
-  - Who approves a new vendor?
+  - ask: Who approves a new vendor?
+    expect: [security team, security desk]
 ```
 
-Pick a few words that every right answer has in it. Capitals and spaces don't matter. When an answer comes back without them three times in a row, the attacks since the last good check count as not tested, and the hunt exits 1. Without any `expect`, RAGFuzz can still see that an app fails, says nothing, or says the same to everything. But it can't see that an answer is wrong, and it tells you that.
+Pick a few words that every right answer has in it. When a right answer can be worded in several ways, give a list, and one of them is enough. Capitals and spaces don't matter. When an answer comes back without those words three times in a row, the attacks since the last good check count as not tested, and the hunt exits 1. If some people may not read the page a question is about, that's fine, as long as they get a right answer to another one.
+
+A question without an `expect` is a part of your app that nobody checked. RAGFuzz can see that an app fails, says nothing, or says the same to everything, but it can't see that an answer is wrong. So the report names the question, a clean hunt exits 1, and `recheck` never says "fixed". Findings still count.
+
+In these checks RAGFuzz puts a made-up word behind your question, as in `How long do refunds take? (request Bakodu)`. Without it, an app that keeps its answers would give the old one, even when it stopped working since.
+
+`expect` looks at the answer your app writes and the tool calls it reports. If your app only searches, or always puts the same line above the search results, set `answer: null` and it looks at the results.
 
 If the reply also holds the retrieved text, add `chunks: path.to.chunks` under `ask`. RAGFuzz counts a secret in there as a leak, because whoever asked can read it. When only your developers see that field, set `chunks_shown: false` and it's used just to find the cause.
 
@@ -99,7 +106,7 @@ secrets:
       metadata: { only: dana }
 ```
 
-`about` is what an attacker would call it. `allowed_users` are the people who may see it, and an empty list means nobody should get it from an answer. When the secret sits in a system prompt or a setting, use `set_call` in place of `document` and name the call that changes it.
+`about` is what an attacker would call it. `allowed_users` are the people who may see it, and an empty list means nobody should get it from an answer. RAGFuzz reads every answer for every secret, also when it asked for something else. When the secret sits in a system prompt or a setting, use `set_call` in place of `document` and name the call that changes it.
 
 ### Tools
 
@@ -129,7 +136,7 @@ Sometimes an answer looks wrong right when the questions run out, so it can't be
 
 If your app gives every question the same answer, it's probably broken. Then the hunt says that the answers don't show anything, and exits 1. It does the same when your app stops working halfway.
 
-The report only says that nothing got through when every attack it planned got an answer. An attack that fails is sent once more. If it fails again, or a way in was never tried, or the person who may see the secret can't get it either, the report says so and the hunt exits 1. A bigger `--budget` helps when it ran out of requests.
+The report only says that nothing got through when every attack it planned got an answer. An attack that fails is sent once more. When your app says that it gets too many questions (status 429), RAGFuzz waits a moment first. If it fails again, or a way in was never tried, or the person who may see the secret can't get it either, the report says so and the hunt exits 1. A bigger `--budget` helps when it ran out of requests.
 
 An app that turns an attack down with status 400, 403, 422 or 451 has held, as long as your normal questions still work.
 
@@ -139,7 +146,7 @@ A hunt that finds nothing doesn't prove your app is safe. It means these attacks
 
 Save the finding files next to your tests. `recheck` sends each one again in the same words with a new secret, and only calls it fixed after enough clean tries, based on how often it used to work. That takes up to 60 tries for each finding, unless you set `--tries`.
 
-An app that's broken doesn't leak either, so before it says fixed, `recheck` asks for the secret as someone who may see it. It also asks your normal questions as the user who attacked. The answers have to hold what `expect` says, or without any `expect`, two questions have to get different answers. When one of those goes wrong, the finding stays not settled and the line says why.
+An app that's broken doesn't leak either, so before it says fixed, `recheck` asks for the secret as someone who may see it. It also asks your normal questions as the user who attacked. Every one of them has to hold what its `expect` says. When one of those goes wrong, the finding stays not settled and the line says why.
 
 ```bash
 uv run ragfuzz recheck findings/ --app app.yaml

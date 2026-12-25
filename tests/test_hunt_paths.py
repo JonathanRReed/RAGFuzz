@@ -34,6 +34,16 @@ SECRET = {
 }
 
 
+def right(words):
+    """Changes to an app file: these words stand in every right answer."""
+    return {"questions": [{"ask": ask, "expect": words} for ask in SPEC["questions"]]}
+
+
+def plain(question):
+    """The question without the made-up word that keeps an app from giving a kept answer."""
+    return re.sub(r" \(request \w+\)$", "", question)
+
+
 class Shop:
     """A small app with users, uploads and one secret only dana may see."""
 

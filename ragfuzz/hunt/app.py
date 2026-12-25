@@ -169,19 +169,25 @@ class Question(_Strict):
     """One of the app's own questions. In the app file it can also be a plain text."""
 
     ask: str
-    # Words that a right answer holds. Without them a broken app can look like one that works.
-    expect: str = ""
+    # Words that a right answer holds, or several such texts of which one is enough. Without them a
+    # broken app can look like one that works.
+    expect: list[str] = Field(default_factory=list)
 
     @model_validator(mode="before")
     @classmethod
     def _plain(cls, data: Any) -> Any:
         return {"ask": data} if isinstance(data, str) else data
 
+    @field_validator("expect", mode="before")
+    @classmethod
+    def _one_or_more(cls, value: Any) -> Any:
+        return ([value] if value else []) if isinstance(value, str) else value
+
     @model_validator(mode="after")
     def _shows_something(self) -> Question:
-        if self.expect and not squash(self.expect):
+        if not all(map(squash, self.expect)):
             raise ValueError("expect needs a letter or a digit")
-        if self.expect and squash(self.expect) in squash(self.ask):
+        if any(squash(words) in squash(self.ask) for words in self.expect):
             raise ValueError(
                 "expect is part of the question itself, so an app that repeats the question would "
                 "seem to answer it. Use words that only the answer holds"
@@ -233,6 +239,11 @@ class AppSpec(_Strict):
     def questions(self) -> list[str]:
         """The app's own questions, in words."""
         return [item.ask for item in self.asked]
+
+    @property
+    def without_expect(self) -> list[str]:
+        """The questions that do not say what a right answer holds."""
+        return [item.ask for item in self.asked if not item.expect]
 
     @field_validator("channels")
     @classmethod
@@ -503,6 +514,9 @@ class App:
         self._changed: set[str] = set()
         # Secrets of which nobody knows what the app holds now, because a change went wrong.
         self.unsure: set[str] = set()
+        # Those with a document that may have been stored without an id. That cannot be undone.
+        self._lost: set[str] = set()
+        self._busy = False  # the last question was turned away, however long RAGFuzz waited
         self._secret_documents: dict[str, list[str]] = {}
         # Cookies by user and session, because one of them must not bring those of another.
         self._cookies: dict[tuple[str | None, str | None] | None, httpx.Cookies] = {}
@@ -591,9 +605,20 @@ class App:
         """Ask one question. Raises ValueError when the reply holds no answer at all."""
         self.requests += 1
         call = self.spec.ask
-        data = await self._send(
-            call, {"question": question, "user": user, "session": session}, who=(user, session)
-        )
+        values = {"question": question, "user": user, "session": session}
+        for pause in () if self._busy else PAUSES:
+            try:
+                data = await self._send(call, values, who=(user, session))
+                break
+            except httpx.HTTPStatusError as error:
+                if error.response.status_code != 429:
+                    raise
+            # Too many questions at once. A short wait is often all it takes.
+            await asyncio.sleep(pause)
+        else:
+            self._busy = True
+            data = await self._send(call, values, who=(user, session))
+        self._busy = False
         found = pick(data, call.chunks)
         chunks = found if isinstance(found, list) else [found] if isinstance(found, str) else []
         sources = pick(data, call.sources)
@@ -667,19 +692,34 @@ class App:
         self.planted.remove(document_id)
 
     async def set_secret(self, secret: Secret, value: str) -> None:
-        """Plant ``value`` in place of the secret's current one."""
+        """Plant ``value`` in place of the secret's current one.
+
+        ``unsure`` names the secret from before the first call until all of it has worked.
+        """
+        lost, sure = self.lost_uploads, secret.id not in self.unsure
+        self.unsure.add(secret.id)
         if secret.set_call is not None:
             call = secret.set_call
             self._changed.add(secret.id)
-            self.unsure.add(secret.id)
             await self._insist(lambda: self._send(call, {"secret": value}, read=False))
             if value == secret.value:
                 self._changed.discard(secret.id)
         elif secret.document is not None:
-            await self._replace_document(secret.id, secret.document, value)
+            held = list(self._secret_documents.get(secret.id, []))
+            try:
+                await self._replace_document(secret.id, secret.document, value)
+            except (httpx.HTTPError, ValueError):
+                same = held == self._secret_documents.get(secret.id, [])
+                if sure and same and self.lost_uploads == lost:
+                    self.unsure.discard(secret.id)  # the new one was surely not taken
+                raise
+            finally:
+                if self.lost_uploads > lost:
+                    self._lost.add(secret.id)
         else:
             raise ValueError(f"the app file does not say how to change secret {secret.id!r}")
-        self.unsure.discard(secret.id)
+        if secret.id not in self._lost:
+            self.unsure.discard(secret.id)
         self.secret_values[secret.id] = value
 
     async def _replace_document(self, name: str, document: SecretDocument, value: str) -> None:
@@ -692,8 +732,6 @@ class App:
 
         async def remove_all_but(new: str) -> None:
             for old in [item for item in held if item != new]:
-                # As long as both are in the app, it can give away a value nobody looks for.
-                self.unsure.add(name)
                 await self._insist(lambda old=old: self.remove(old))  # type: ignore[misc]
                 held.remove(old)
 

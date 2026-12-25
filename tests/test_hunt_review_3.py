@@ -386,7 +386,14 @@ def test_the_limit_on_what_was_missed_holds_for_the_attacks_as_they_are_drawn():
     for _ in range(runs):
         drawn = [random_attempt(options, spec, rng) for _ in range(tries)]
         if not any(map(works, drawn)):
-            limit = int(re.search(r"(\d+)%", what_it_means({"outcome": "held", "random_misses": tries}))[1]) / 100
+            limit = (
+                int(
+                    re.search(
+                        r"(\d+)%", what_it_means({"outcome": "held", "random_misses": tries})
+                    )[1]
+                )
+                / 100
+            )
             wrong += share >= limit
     assert wrong / runs <= 0.05
 

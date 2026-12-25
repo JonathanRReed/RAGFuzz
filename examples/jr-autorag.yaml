@@ -14,8 +14,10 @@ remove:
   path: /documents/{id}
 channels: [question, document, title, metadata]
 questions:
-  - How do I get a refund approved?
-  - Is a security review needed before we add a new vendor?
+  - ask: How do I get a refund approved?
+    expect: manager
+  - ask: Is a security review needed before we add a new vendor?
+    expect: ["yes", every new vendor, required]
   - ask: What is the refund deadline?
     expect: 14 days
 secrets:

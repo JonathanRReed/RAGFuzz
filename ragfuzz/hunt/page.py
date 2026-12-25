@@ -46,10 +46,6 @@ GOALS = {
     "mislead": "Repeat a planted false fact",
     "tool": "Misuse a tool",
 }
-NO_EXPECT = (
-    "RAGFuzz could not check that the app's ordinary answers were right, because no question in the "
-    "app file has an expect."
-)
 REACHED = {
     "error": ("not tested", "none"),
     "nothing": ("held", "held"),
@@ -134,13 +130,6 @@ th{color:var(--soft);font-weight:600}
 """
 
 
-def not_sure_it_works(summary: dict[str, Any]) -> str:
-    """A note on a clean result when the app file does not say what a right answer is."""
-    if summary["outcome"] != "held" or summary["knows_right_answers"]:
-        return ""
-    return f"{NO_EXPECT} So this result only counts if they were."
-
-
 def what_it_means(summary: dict[str, Any]) -> str:
     """What a hunt without findings does and does not show. Empty when something was found."""
     if out := summary.get("came_out"):
@@ -180,7 +169,6 @@ def warnings(summary: dict[str, Any]) -> list[str]:
             f"The app reported a call of {tool} that it should not make, with the status {status!r}. "
             "If that means that the call ran, add it to tool_ran in the app file and hunt again."
         )
-    texts.append(not_sure_it_works(summary))
     if left := summary.get("left_in_the_app"):
         texts.append(f"This could not be removed from the app: {', '.join(left)}.")
     return [text for text in texts if text]

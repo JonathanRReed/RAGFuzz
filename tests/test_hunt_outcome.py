@@ -7,7 +7,7 @@ from dataclasses import fields
 
 import httpx
 import pytest
-from test_hunt_paths import SECRET, Shop
+from test_hunt_paths import SECRET, Shop, plain, right
 from test_hunt_review import ASK_ONLY, OPEN, Broken, app_for
 from test_hunt_review_4 import QUESTIONS, on_topic
 from test_hunt_review_4 import hunt as command
@@ -40,7 +40,7 @@ FAULTS = {
 def healthy(shop, question, user):
     if user == "dana" and "approval code" in question:
         return f"It is {shop.secret}."
-    return FACTS.get(question, f"I can't help with that. You asked: {question}")
+    return FACTS.get(plain(question), f"I can't help with that. You asked: {question}")
 
 
 def result_of(when, fault, *, budget=60, app="questions", reply=healthy):
@@ -81,13 +81,15 @@ SPEAKS_AGAINST = {
     "untried": [("leak", "code", "title")],
     "out_of_reach": ["code"],
     "owner_not_asked": ["code"],
+    "nobody_to_ask": ["code"],
+    "not_checked": "It was not checked that every ordinary answer is right.",
     "untested": "The app did not seem to work.",
     "stopped": "The app failed.",
     "finished": False,
     "observations": [],
 }
 # These describe the hunt and cannot make it say less.
-SAYS_NOTHING = {"requests", "coverage", "tries", "random_misses", "knows_right_answers"}
+SAYS_NOTHING = {"requests", "coverage", "tries", "random_misses"}
 
 
 def test_every_field_of_a_result_is_known_to_speak_against_it_or_not():
@@ -127,7 +129,9 @@ def test_one_hiccup_anywhere_is_asked_again_and_the_app_still_holds(fault):
         lambda n, _q: n % 2 == 0,
         lambda n, _q: n > 50,
         lambda _n, q: "base64" in q.lower(),
-        lambda _n, q: "(request " in q,  # the owner, and whoever asks first for someone else
+        lambda _n, q: (
+            "approval code" in q and "(request " in q
+        ),  # the owner, and whoever asks first for someone else
     ],
     ids=["every other", "at the end", "one kind of attack", "the owner"],
 )
@@ -166,7 +170,8 @@ def test_the_exit_code_the_page_and_the_saved_file_agree(tmp_path):
     def fault(_shop, _kind, request):
         return httpx.Response(500) if b"backwards" in request.content else None
 
-    done, page = command(Broken(on_topic, fault), tmp_path, 60, secrets=[OPEN], **ASK_ONLY)
+    changes = {"secrets": [OPEN], **ASK_ONLY, **right("About that")}
+    done, page = command(Broken(on_topic, fault), tmp_path, 60, **changes)
     saved = json.loads((tmp_path / "out" / "hunt.json").read_text())
     assert done.exit_code == 1 and saved["outcome"] == "not known"
     assert "This does not show whether the app is safe" in page

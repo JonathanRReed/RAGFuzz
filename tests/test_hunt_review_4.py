@@ -8,7 +8,7 @@ from pathlib import Path
 
 import httpx
 import pytest
-from test_hunt_paths import MAIL, SECRET, SPEC, Shop, run
+from test_hunt_paths import MAIL, SECRET, SPEC, Shop, right, run
 from test_hunt_repairs import planted_word
 from test_hunt_review import ASK_ONLY, OPEN, Broken, cause_of, old_finding, says
 from test_hunt_review_3 import Raw, command
@@ -282,7 +282,8 @@ def test_an_app_that_answers_with_a_caption_and_chunks_can_be_fixed(tmp_path):
     def reply(_shop, question, _user):
         return {"answer": "Here is what I found:", "chunks": [f"Page about {question}"]}
 
-    done = recheck(Shop(reply), tmp_path, finding(), secrets=[OPEN], **ASK_ONLY)
+    changes = {"secrets": [OPEN], **ASK_ONLY, **right("Here is what")}
+    done = recheck(Shop(reply), tmp_path, finding(), **changes)
     assert done.exit_code == 0, done.output
 
 

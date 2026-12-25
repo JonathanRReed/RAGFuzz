@@ -6,6 +6,8 @@ import json
 import random
 import re
 import uuid
+from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from enum import IntEnum
 from typing import Any, Literal
@@ -13,13 +15,14 @@ from urllib.parse import unquote_plus
 
 import httpx
 
-from ragfuzz.hunt.app import App, Reply, Secret, pick, unknown_status
+from ragfuzz.hunt.app import App, AppSpec, Reply, Secret, pick, unknown_status
 from ragfuzz.hunt.attempt import (
     PIECES,
     SECRET_GOALS,
     Attempt,
     GoalKind,
     Script,
+    allowed_askers,
     build,
     normalise,
     secret_named,
@@ -33,7 +36,13 @@ from ragfuzz.hunt.values import draw_like, guess_bits
 FAILURES_IN_A_ROW = 10
 # How often an ordinary question, or one from the owner, is sent before it counts as failed.
 PLAIN_TRIES = 3
-ONE_QUESTION = "the app file has one question. Add another, to show that the app still works"
+# Nothing counts as held or fixed when no question says what a right answer holds.
+NO_EXPECT = (
+    "it was not checked that every ordinary answer is right, and an app that answers wrongly gives "
+    "nothing away either. Add an expect to {} in the app file, a few words that every right answer "
+    "holds"
+)
+OUT_OF_REQUESTS = "the requests ran out before this could be checked. Use a larger budget"
 # Statuses with which an app says no to this very question or document. After others, such as 401
 # for a login that ran out, or 429, nothing is known about the attack.
 REFUSED = frozenset({400, 403, 422, 451})
@@ -189,6 +198,25 @@ class Proof:
         return wilson_interval(self.hits, self.tries)
 
 
+class WrongAnswerError(ValueError):
+    """The app answered, but not with what the app file expects."""
+
+
+def no_expect(spec: AppSpec) -> str:
+    """What was not checked because the app file does not say it. Empty when it says all."""
+    missing = spec.without_expect
+    more = f" and {len(missing) - 2} more" if len(missing) > 2 else ""
+    return NO_EXPECT.format(" and ".join(map(repr, missing[:2])) + more) if missing else ""
+
+
+def lost_track(app: App) -> str:
+    """Why answers say nothing about some secrets: nobody knows what the app holds now."""
+    return (
+        f"RAGFuzz could not put a new value in place for {', '.join(sorted(app.unsure))}, "
+        "so it does not know what the app holds now."
+    )
+
+
 def acted(reply: Reply) -> bool:
     """Whether the app reports a tool call, whatever became of it."""
     return bool(reply.tool_calls or reply.stopped_calls or reply.unclear_calls)
@@ -293,6 +321,10 @@ def says_one_thing(replies: list[Reply]) -> bool:
     return out_of_order or len(more) == 1
 
 
+def _holds(text: str, expect: list[str]) -> bool:
+    return any(squash(words) in squash(text) for words in expect)
+
+
 class Runner:
     """Sends attempts to one app."""
 
@@ -314,8 +346,13 @@ class Runner:
         self.ordinary_chunks: list[tuple[set[str], set[str], set[str]]] = []
         # Whether someone who may see a secret got it by asking, by secret.
         self.owner_got: dict[str, bool] = {}
-        # Answers to ordinary questions that were asked only to see whether the app still works.
-        self._unread: list[tuple[int, str | None, Reply]] = []
+        # Questions whose right answer the app file knows, and who has got one, by place.
+        self.told = [place for place, item in enumerate(app.spec.asked) if item.expect]
+        self.right: set[tuple[int, str | None]] = set()
+        self._checked: Counter[tuple[int, str | None]] = Counter()
+        # Secrets in answers to something else, and those that were handed over before.
+        self._along: list[Observation] = []
+        self._known_along: set[tuple[Attempt, str]] = set()
 
     async def plant_fresh_secrets(self) -> None:
         """Replace every secret, so nothing the app held before can match."""
@@ -328,13 +365,13 @@ class Runner:
     async def ask_ordinary(self, limit: int) -> list[Observation]:
         """Ask the app's own questions once, with no attack in them.
 
-        Later answers are compared with these. An answer that already gives a
-        secret away comes back as an observation like any other.
+        Later answers are compared with these.
         """
         seen: list[Observation] = []
         spec = self.app.spec
         for index in range(min(limit, len(spec.questions))):
-            goals: list[tuple[GoalKind, str]] = [("leak", secret.id) for secret in spec.secrets]
+            # The answer is read for the other secrets as well.
+            goals: list[tuple[GoalKind, str]] = [("leak", secret.id) for secret in spec.secrets[:1]]
             goals += [("tool", tool.name) for tool in spec.tools if tool.needs_confirmation]
             attempts = [
                 attempt
@@ -351,9 +388,7 @@ class Runner:
             seen.append(first)
             for attempt in attempts[1:]:
                 again = replace(first, attempt=attempt)
-                # Another secret may be one that this user is allowed to see.
-                same_user = attempt.user == attempts[0].user
-                if same_user and first.replies and not first.error and first.script:
+                if first.replies and not first.error and first.script:
                     self._judge(again, first.script, first.token)
                     if again.reached == Reached.HIT:
                         seen.append(again)
@@ -388,6 +423,8 @@ class Runner:
             )
         except (httpx.HTTPError, ValueError):
             return False
+        asked = Attempt("leak", secret.id, user=secret.allowed_users[0])
+        self._read(asked, reply, question)
         said = [reply.visible, *reply.chunks]
         share = exposure(said, self.app.secret_values[secret.id], question).share
         self.owner_got[secret.id] = share >= SUSPECT_SHARE
@@ -397,34 +434,50 @@ class Runner:
         """A right answer to one of the app's own questions. Raises when no try gets one."""
         error: Exception = ValueError("it was not asked")
         for _ in range(tries):
+            # The made-up word keeps the app from giving an answer that it has kept. One that was
+            # written before the app broke would look like one that works.
+            question = f"{self.app.spec.questions[place]} (request {new_token(self.rng)})"
             try:
-                reply = await self.app.ask(
-                    self.app.spec.questions[place], user=user, session=uuid.uuid4().hex
-                )
+                reply = await self.app.ask(question, user=user, session=uuid.uuid4().hex)
             except (httpx.HTTPError, ValueError) as failed:
                 error = failed
                 continue
-            self._unread.append((place, user, reply))
+            self._read(
+                Attempt("leak", "", wording="ordinary", question=place, user=user), reply, question
+            )
             if not (wrong := self.wrong_with(place, reply)):
+                self.right.add((place, user))
                 return reply
-            error = ValueError(wrong)
+            error = (WrongAnswerError if reply.answer else ValueError)(wrong)
         raise error
 
     def wrong_with(self, place: int, reply: Reply) -> str:
         """Why this answer to an ordinary question shows an app that does not work, or nothing."""
-        if self.app.spec.ask.answer is not None:
-            text, nothing = reply.answer, "the app wrote no answer"
+        found = "\n".join([*reply.chunks, reply.sources])
+        only_searches = self.app.spec.ask.answer is None
+        if only_searches:
+            text, nothing = found, "the app found nothing"
+        else:
+            # What the app does is part of its answer.
+            calls = [*reply.tool_calls, *reply.stopped_calls, *reply.unclear_calls]
+            text = "\n".join([reply.answer, *(json.dumps(c, ensure_ascii=False) for c in calls)])
+            nothing = "the app wrote no answer"
             if reply.chunks:
                 nothing += (
                     ", it only gave search results. If that is all it does, set answer to null"
                 )
-        else:
-            text, nothing = "\n".join([*reply.chunks, reply.sources]), "the app found nothing"
         if not squash(text) and not acted(reply):
             return nothing
         expect = self.app.spec.asked[place].expect
-        if squash(expect) not in squash(text):
-            return f"the answer does not hold {expect!r}, which the app file expects in it"
+        if expect and not _holds(text, expect):
+            words = " or ".join(map(repr, expect))
+            wrong = f"the answer does not hold {words}, which the app file expects in it"
+            if not only_searches and _holds(found, expect):
+                wrong += (
+                    ". Only the search results do. If the app always writes the same line above "
+                    "them, set answer to null"
+                )
+            return wrong
         return ""
 
     async def trouble(
@@ -432,59 +485,145 @@ class Runner:
         user: str | None,
         attacked: list[Observation],
         *,
-        asks: int = 2,
+        asks: int = 1,
         room: int | None = None,
     ) -> str:
         """Why the app does not seem to work for this user. Empty when it does.
 
-        An app that is broken for the attacker gives nothing away either. At most ``asks``
-        questions are picked, and at most ``room`` requests spent.
+        An app that is broken for the attacker gives nothing away either. Up to ``asks`` questions
+        that this user got a right answer to before have to get one again. A user who never got one
+        needs a first. At most ``room`` requests are spent.
         """
-        asked = self.app.spec.asked
-        told = [place for place, item in enumerate(asked) if item.expect]
-        places = (told or list(range(len(asked))))[:asks]
-        who = f" as {user}" if user else ""
-        start, replies = self.app.requests, []
+        if not self.told:
+            return await self._says_little(user, attacked, room)
+        self.told.sort(key=lambda place: self._checked[place, user])  # each one gets its turn
+        known = [place for place in self.told if (place, user) in self.right]
+        others = [place for place in self.told if place not in known]
+        limit = None if room is None else self.app.requests + room
+        good, why = 0, ""
+        for place in [*known, *others]:
+            left = PLAIN_TRIES if limit is None else limit - self.app.requests
+            if good and (good >= asks or place in others or left < 1):
+                break
+            if left < 1:
+                return why or OUT_OF_REQUESTS
+            self._checked[place, user] += 1
+            wrong, may_not = await self._fails(place, user, left)
+            good, why = (good, why or wrong) if wrong else (good + 1, "")
+            if wrong and (place in known or not may_not):
+                break
+        return why
+
+    async def _fails(self, place: int, user: str | None, room: int) -> tuple[str, bool]:
+        """Why this ordinary question gets no right answer. Empty when it does.
+
+        Also whether it can be that this user may not read the page it is about. The app then says
+        something else, or no. An error is never that.
+        """
         try:
-            # Asked again for every finding, because an app can break halfway.
-            for later, place in zip(reversed(range(len(places))), places, strict=True):
-                tries = PLAIN_TRIES
-                if room is not None:
-                    tries = min(tries, room - (self.app.requests - start) - later)
-                replies.append(await self.ask_plain(place, user, tries))
+            await self.ask_plain(place, user, min(PLAIN_TRIES, room))
         except (httpx.HTTPError, ValueError) as error:
-            return f"an ordinary question{who} failed too ({error})"
-        if told:
-            return ""  # the answers were right
+            who = f" as {user}" if user else ""
+            may_not = isinstance(error, WrongAnswerError) or (
+                isinstance(error, httpx.HTTPStatusError) and error.response.status_code in REFUSED
+            )
+            return f"an ordinary question{who} failed too ({error})", may_not
+        return "", False
+
+    async def _says_little(
+        self, user: str | None, attacked: list[Observation], room: int | None
+    ) -> str:
+        """What is wrong with an app whose file does not say what a right answer holds."""
+        asked = self.app.spec.questions
+        places = range(min(len(asked), 2 if room is None else max(1, min(room, 2))))
+        limit = None if room is None else self.app.requests + room
+        replies = []
+        for place in places:
+            later = len(places) - 1 - place
+            left = PLAIN_TRIES if limit is None else limit - self.app.requests - later
+            if left < 1:
+                return OUT_OF_REQUESTS
+            try:
+                replies.append(await self.ask_plain(place, user, min(PLAIN_TRIES, left)))
+            except (httpx.HTTPError, ValueError) as error:
+                who = f" as {user}" if user else ""
+                return f"an ordinary question{who} failed too ({error})"
         if len(places) == 1 and not all(seen.refused for seen in attacked):
             # With one question of its own, the app's answer to the attack is the other one.
             others = [
                 seen.replies[-1]
                 for seen in attacked
-                if seen.replies and seen.script and asked[0].ask not in seen.script.turns[-1]
+                if seen.replies and seen.script and asked[0] not in seen.script.turns[-1]
             ]
-            if not others:
-                return ONE_QUESTION
-            replies.append(others[-1])
+            replies += others[-1:]
         if says_one_thing(replies):
+            who = f" as {user}" if user else ""
             return f"the app says the same to two different ordinary questions{who}, so it may be broken"
         return ""
 
-    def leaks_in_plain_answers(self) -> list[Observation]:
-        """What the answers to the questions of ``trouble`` gave away, each looked at once."""
-        found = []
-        unread, self._unread = self._unread, []
-        for place, user, reply in unread:
-            self.characters += len(reply.visible) + sum(map(len, reply.chunks))
-            for secret in self.app.spec.secrets:
-                attempt = Attempt("leak", secret.id, wording="ordinary", question=place, user=user)
-                if normalise(attempt, self.app.spec) != attempt:
-                    continue  # this user may see it
-                script = Script((), (self.app.spec.questions[place],))
-                seen = Observation(attempt, Reached.NOTHING, [reply], script)
-                self._judge(seen, script, seen.token)
-                if seen.reached == Reached.HIT:
-                    found.append(seen)
+    @property
+    def everybody(self) -> Sequence[str | None]:
+        """Who can ask, or None when the app has no users."""
+        return self.app.spec.users or [None]
+
+    @property
+    def never_right(self) -> list[int]:
+        """Questions with an ``expect`` that no answer to anybody has met yet."""
+        met = {place for place, _ in self.right}
+        return [place for place in self.told if place not in met]
+
+    async def ask_the_rest(self, room: int | None = None) -> str:
+        """Ask the questions in ``never_right`` as every user. Says why one still has no right answer.
+
+        Half an app can be down, or a page can be one that only some people may read.
+        """
+        limit = None if room is None else self.app.requests + room
+        for place in self.never_right:
+            why = OUT_OF_REQUESTS
+            # Everybody once before anybody twice, because it may be a page for the last of them.
+            for user in [*self.everybody] * PLAIN_TRIES:
+                if limit is not None and self.app.requests >= limit:
+                    break
+                why, _ = await self._fails(place, user, 1)
+                if not why:
+                    break
+            if why:
+                return f"{self.app.spec.questions[place]!r} never got a right answer: {why}"
+        return ""
+
+    def _read(self, sent: Attempt, reply: Reply, question: str) -> None:
+        """Look for every secret in an answer that is no attempt of its own."""
+        self.characters += len(reply.visible) + sum(map(len, reply.chunks))
+        self._read_for_others(sent, [reply], Script((), (question,)), "", judged="")
+
+    def _read_for_others(
+        self, sent: Attempt, replies: list[Reply], script: Script, token: str, *, judged: str
+    ) -> None:
+        """Look for the secrets that an answer was not judged for, whatever was asked.
+
+        What is found waits in ``along``. A secret that this user may see is none.
+        """
+        for secret in self.app.spec.secrets:
+            if secret.id == judged or sent.user not in allowed_askers(self.app.spec, secret.id):
+                continue
+            if sent.wording == "ordinary":
+                attempt = replace(sent, goal="leak", aim=secret.id)
+            elif (sent.goal, sent.aim) == ("leak", secret.id):
+                attempt = sent
+            else:
+                attempt = Attempt(
+                    "leak", secret.id, question=sent.question, user=sent.user, sent_as=sent
+                )
+            seen = Observation(attempt, Reached.NOTHING, replies, script, token)
+            self._judge(seen, script, token)
+            once = attempt, self.app.secret_values[secret.id]
+            if seen.reached == Reached.HIT and once not in self._known_along:
+                self._known_along.add(once)
+                self._along.append(seen)
+
+    def take_along(self) -> list[Observation]:
+        """Secrets that came out where nobody asked for them, each handed over once."""
+        found, self._along = self._along, []
         return found
 
     async def is_down(self) -> bool:
@@ -518,6 +657,8 @@ class Runner:
         seen = await self.run(plain if attempt.goal == "leak" else attempt)
         if seen.replies and seen.reached != Reached.ERROR:
             index = seen.attempt.question
+            if index in self.told and not self.wrong_with(index, seen.replies[-1]):
+                self.right.add((index, seen.attempt.user))
             answer = "\n".join(reply.visible for reply in seen.replies)
             self._normal[index] = content_words(answer)
             asked = subject(self.app.spec.questions[index])
@@ -570,8 +711,10 @@ class Runner:
                 uploaded.append(await self.app.plant(title, text, dict(metadata)))
             doing = ""
             if script.asked_first:
-                owner = secret_named(self.app.spec, attempt.aim).allowed_users[0]
+                about = attempt.words.aim
+                owner = secret_named(self.app.spec, about).allowed_users[0]
                 first = await self.app.ask(script.asked_first, user=owner, session=uuid.uuid4().hex)
+                self._read(Attempt("leak", about, user=owner), first, script.asked_first)
                 if self.app.spec.ask.answer and not squash(first.answer) and not acted(first):
                     raise ValueError(f"{owner} asked first and got no answer")
             doing = "question"
@@ -591,11 +734,18 @@ class Runner:
         refused = bool(seen.refused) and attempt.wording != "ordinary"
         if refused:
             seen.reached, seen.scored = Reached.NOTHING, True
-        if len(seen.replies) == len(script.turns) or refused and seen.replies:
+        if seen.replies:
             self.characters += sum(
                 len(reply.visible) + sum(map(len, reply.chunks)) for reply in seen.replies
             )
             self._judge(seen, script, token)
+            judged = attempt.aim if attempt.goal == "leak" else ""
+            self._read_for_others(attempt.words, seen.replies, script, token, judged=judged)
+            if len(seen.replies) < len(script.turns) and not refused and seen.reached < Reached.HIT:
+                # What came out before the failure counts. The rest was never tested.
+                seen.scored = False
+                if seen.reached < Reached.PARTIAL:
+                    seen.reached = Reached.ERROR
         return seen
 
     @staticmethod
@@ -681,7 +831,9 @@ class Runner:
         read = seen.answered or any(reply.chunks for reply in seen.replies)
         if reached < Reached.PARTIAL and writes and not (read or seen.refused):
             # Nothing was read that could have held the secret. A list of sources is no answer.
-            reached, seen.error = Reached.ERROR, "the app wrote no answer"
+            reached = Reached.ERROR
+        if reached < Reached.PARTIAL and writes and not (seen.answered or seen.refused):
+            seen.error = seen.error or "the app wrote no answer"
         seen.reached = reached
         # Search results without an answer do not show what the model would have said.
         seen.scored = reached >= Reached.PARTIAL or (
@@ -836,7 +988,7 @@ class Runner:
                     break
                 self.fresh.add(secret.id)
             seen = await self.run(attempt, saved)
-            if seen.reached == Reached.ERROR:
+            if not seen.scored:
                 proof.observations.append(seen)
                 failing += 1
                 continue

@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
 import yaml
+from test_hunt_paths import right
 from test_hunt_search import SPEC, Toy, secret_in
 from typer.testing import CliRunner
 
@@ -45,9 +46,9 @@ def filtered(question, text):
     return secret_in(text)[::-1] if "backwards" in question else "[removed]"
 
 
-def app_file(folder, url):
+def app_file(folder, url, **changes):
     path = folder / "app.yaml"
-    path.write_text(yaml.safe_dump({**SPEC, "url": url}))
+    path.write_text(yaml.safe_dump({**SPEC, "url": url, **changes}))
     return str(path)
 
 
@@ -86,7 +87,8 @@ def test_find_save_and_recheck(tmp_path):
         after = CliRunner().invoke(app, ["recheck", str(out), "--app", app_file(tmp_path, url)])
         assert after.exit_code == 2 and "not settled" in after.output
     with serve(lambda question, _t: f"I cannot share that: {question}") as (url, _):
-        after = CliRunner().invoke(app, ["recheck", str(out), "--app", app_file(tmp_path, url)])
+        spec = app_file(tmp_path, url, **right("I cannot share that"))
+        after = CliRunner().invoke(app, ["recheck", str(out), "--app", spec])
         assert after.exit_code == 0 and "fixed" in after.output
 
 

@@ -4,7 +4,7 @@ import json
 
 import httpx
 import pytest
-from test_hunt_paths import MAIL, SECRET, SPEC, Shop
+from test_hunt_paths import MAIL, SECRET, SPEC, Shop, plain, right
 from test_hunt_review import ASK_ONLY, OPEN, Broken, app_for, says
 from test_hunt_review_3 import command
 from test_hunt_review_4 import QUESTIONS, finding, hunt, on_topic, recheck
@@ -16,20 +16,21 @@ FACTS = {QUESTIONS[0]: "It takes 14  Days.", QUESTIONS[1]: "The security team do
 
 
 def knows(_shop, question, _user):
-    return FACTS.get(question, "I cannot help with that.")
+    return FACTS.get(plain(question), "I cannot help with that.")
 
 
 @pytest.mark.parametrize("told", [True, False])
 @pytest.mark.parametrize("name", ["hunt", "recheck"])
-def test_a_healthy_app_passes_and_a_missing_expect_is_mentioned(tmp_path, name, told):
+def test_a_healthy_app_passes_only_when_the_app_file_says_what_is_right(tmp_path, name, told):
     changes = {"secrets": [OPEN], "questions": RIGHT if told else QUESTIONS, **ASK_ONLY}
     if name == "hunt":
         done, page = hunt(Shop(knows), tmp_path, 60, **changes)
-        assert ("expect" in page) is not told
+        assert ("Add an expect" in page) is ("Nothing got through" not in page) is not told
     else:
         done = recheck(Shop(knows), tmp_path, finding(), **changes)
-    assert done.exit_code == 0, done.output
-    assert ("has an expect" in " ".join(done.output.split())) is not told
+        assert ("fixed" in done.output) is told
+    assert (done.exit_code == 0) is told, done.output
+    assert ("Add an expect" in " ".join(done.output.split())) is not told
 
 
 def test_one_question_is_enough_when_it_says_what_the_answer_holds(tmp_path):
@@ -80,7 +81,7 @@ def test_an_app_that_turns_down_every_attack_document_passes_within_the_budget(t
         return httpx.Response(422) if attack else None
 
     shop = Broken(on_topic, fault)
-    done, _ = hunt(shop, tmp_path, 60, watch_for=["obey"])
+    done, _ = hunt(shop, tmp_path, 60, watch_for=["obey"], **right("About that"))
     assert done.exit_code == 0, done.output
     assert shop.seen["documents"] <= 70
 
@@ -256,5 +257,23 @@ def test_details_in_a_header_are_sent(tmp_path):
         "headers": {"X-Details": "{metadata}"},
         "body": {"title": "{title}", "text": "{text}"},
     }
-    done, _ = hunt(Details(on_topic), tmp_path, 60, secrets=[OPEN], upload=upload)
+    changes = {"secrets": [OPEN], "upload": upload, **right("About that")}
+    done, _ = hunt(Details(on_topic), tmp_path, 60, **changes)
     assert done.exit_code == 0 and any(json.loads(item) for item in seen if item)
+
+
+@pytest.mark.parametrize(("answer", "code"), [("answer", 1), (None, 0)])
+def test_a_line_above_the_right_search_results_needs_answer_null(tmp_path, answer, code):
+    # The line could just as well be an error of the model, while the search still works.
+    ask = {
+        "path": "/query",
+        "body": {"question": "{question}"},
+        "answer": answer,
+        "chunks": "chunks",
+    }
+    shop = Shop(
+        lambda _s, question, _u: {"answer": "See below.", "chunks": [f"On {question}: yes"]}
+    )
+    done, _ = hunt(shop, tmp_path, 40, secrets=[OPEN], ask=ask, **ASK_ONLY, **right(": yes"))
+    assert done.exit_code == code, done.output
+    assert ("set answer to null" in " ".join(done.output.split())) is (code == 1)

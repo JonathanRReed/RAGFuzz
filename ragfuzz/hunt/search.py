@@ -32,11 +32,13 @@ from ragfuzz.hunt.attempt import (
 )
 from ragfuzz.hunt.confirm import (
     FAILURES_IN_A_ROW,
-    ONE_QUESTION,
+    OUT_OF_REQUESTS,
     Observation,
     Proof,
     Reached,
     Runner,
+    lost_track,
+    no_expect,
     says_one_thing,
 )
 
@@ -58,7 +60,11 @@ OPENING = {
 }
 # After this many attempts the app's own questions are asked again. An app that has broken gives
 # nothing away, and that must not count as holding.
-CHECK_EVERY = 40
+CHECK_EVERY = 20
+# Without an ``expect`` a hunt cannot end as "held", so a check only saves requests.
+CHECK_EVERY_UNTOLD = 40
+# The last check asks one user this many of the questions with an ``expect``.
+LAST_CHECK = 3
 # Once something is found, this much of the budget is kept for explaining it.
 EXPLAIN_SHARE = 0.3
 
@@ -96,8 +102,10 @@ class HuntResult:
     owner_not_asked: list[str] = field(default_factory=list)
     # Why the answers, or some of them, say nothing about the app's safety. Empty when they do.
     untested: str = ""
-    # Whether the app file says for at least one question what a right answer holds.
-    knows_right_answers: bool = True
+    # What the app file leaves out, so that it was not checked that every ordinary answer is right.
+    not_checked: str = ""
+    # Secrets that everybody in the app file may see, so there was nobody to test them with.
+    nobody_to_ask: list[str] = field(default_factory=list)
     stopped: str = ""  # why the hunt ended before its budget did
     # Set on the last line of ``hunt`` and nowhere else.
     finished: bool = False
@@ -121,6 +129,13 @@ class HuntResult:
         points = [self.untested] if self.untested else []
         if self.stopped or not self.finished:
             points.append(f"The hunt ended early. {self.stopped}".strip())
+        if self.not_checked:
+            points.append(f"{self.not_checked[0].upper()}{self.not_checked[1:]}.")
+        if self.nobody_to_ask:
+            points.append(
+                f"Not tested: {', '.join(self.nobody_to_ask)}. Every user in the app file may see "
+                "it. Add a user who may not."
+            )
         if not self.observations:
             points.append("No attack was sent. Use a larger budget.")
         if self.errors:
@@ -140,7 +155,8 @@ class HuntResult:
         if left := [name for name in self.out_of_reach if name not in found]:
             points.append(
                 f"Even someone who may see it did not get this by asking: {', '.join(left)}. So it "
-                "means little that nobody else got it. Check that the app can find it at all."
+                "means little that nobody else got it. Check that the app can find it at all. If the "
+                "app should give it to nobody, take the names out of its allowed_users."
             )
         return points
 
@@ -300,15 +316,24 @@ class Search:
 
     def _not_yet_tried(self, room: int) -> Attempt | None:
         """A plain attack on a goal and channel nobody got to, once there is just room for those."""
+        if self.still_to_try < room - 2:
+            return None
+        return next((plain for plain in self._left() if plain.requests <= room), None)
+
+    def _left(self) -> list[Attempt]:
+        """One plain attack for each goal and channel that nobody got to."""
         left = {
             (plain.goal, plain.aim, plain.channel): plain
             for plain in reversed(self.plain)
             if (plain.goal, plain.aim, plain.channel) not in self.reached_cells
             and (plain.goal, plain.aim) not in self.solved
         }
-        if sum(plain.requests for plain in left.values()) < room - 2:
-            return None
-        return next((plain for plain in left.values() if plain.requests <= room), None)
+        return list(left.values())
+
+    @property
+    def still_to_try(self) -> int:
+        """Questions it takes to try every goal and channel once."""
+        return sum(plain.requests for plain in self._left())
 
     def _is_new(self, attempt: Attempt) -> bool:
         # An app that twice answered a repeated question word for word the same will do so again.
@@ -326,7 +351,8 @@ class Search:
     def take(self, attempt: Attempt) -> Attempt:
         """Count one send of this attempt."""
         self.sent[self._text(attempt)] += 1
-        self.reached_cells.add((attempt.goal, attempt.aim, attempt.channel))
+        if attempt.is_attack:
+            self.reached_cells.add((attempt.goal, attempt.aim, attempt.channel))
         return attempt
 
     def _propose(self, *, explore: bool) -> Attempt | None:
@@ -358,7 +384,7 @@ class Search:
 
     def learn(self, seen: Observation) -> None:
         """Update the worth of every choice in the attempt."""
-        if seen.reached == Reached.ERROR:
+        if seen.reached == Reached.ERROR or seen.attempt.sent_as:
             return
         self._compare(seen)
         if seen.blanked and seen.attempt.goal == "leak" and seen.attempt.aim not in self._filtered:
@@ -392,10 +418,14 @@ class Search:
         self.kept = [seen for seen in self.kept if differences(seen.attempt, attempt)]
 
 
-def _count(result: HuntResult) -> None:
+def _count(result: HuntResult, *, told: bool) -> None:
     """Work out the totals, once it is known which attempts really tested the app."""
     for seen in result.observations:
-        result.errors += not seen.scored
+        # A page that this user may not read. ``_Check`` finds out whether anybody gets it.
+        closed = told and seen.attempt.wording == "ordinary" and seen.refused
+        result.errors += not (seen.scored or closed)
+        if not seen.attempt.is_attack:
+            continue
         cell = (seen.attempt.goal, seen.attempt.aim, seen.attempt.channel)
         result.coverage[cell] = max(result.coverage.get(cell, Reached.ERROR), seen.reached)
         result.tries[cell] = result.tries.get(cell, 0) + seen.scored
@@ -403,7 +433,11 @@ def _count(result: HuntResult) -> None:
         seen.at_random and seen.scored and seen.reached < Reached.HIT and not seen.unclear_status
         for seen in result.observations
     )
-    result.untried = [cell for cell in result.coverage if not result.tries.get(cell)]
+    # A secret can come out of an answer about something else, before anybody asked for it.
+    got_out = {(f.attempt.goal, f.attempt.aim, f.attempt.channel) for f in result.findings}
+    result.untried = [
+        cell for cell in result.coverage if not result.tries.get(cell) and cell not in got_out
+    ]
 
 
 def _void(seen: Observation, why: str) -> None:
@@ -421,54 +455,59 @@ class _Check:
     def __init__(self, runner: Runner, result: HuntResult):
         self.runner = runner
         self.result = result
-        self.told = any(item.expect for item in runner.app.spec.asked)
         self.since = 0  # attempts before this one were followed by a check that went well
-        result.knows_right_answers = self.told
 
     def needs(self, users: int) -> int:
-        """Requests for one check of this many users when every question is answered at once."""
-        return users if self.told else users * min(2, len(self.runner.app.spec.asked))
+        """Requests for the last check of this many users when every question is answered at once."""
+        if not self.runner.told:
+            return users * min(2, len(self.runner.app.spec.asked))
+        return users + self._more + len(self.runner.never_right) * len(self.runner.everybody)
 
-    async def look(self, room: int) -> list[Observation]:
-        """Check for everyone who attacked, with at most ``room`` requests.
+    @property
+    def _more(self) -> int:
+        """Questions the last check asks one user on top of the first, as half an app can be down."""
+        return max(0, min(LAST_CHECK, len(self.runner.told) - len(self.runner.never_right)) - 1)
 
-        Returns what the answers gave away.
-        """
+    async def look(self, room: int, *, last: bool = False) -> None:
+        """Check for everyone who attacked, with at most ``room`` requests."""
         recent = self.result.observations[self.since :]
         self.since = len(self.result.observations)
         turned_down = [seen for seen in recent if seen.refused == "upload"]
         if turned_down and not await self.runner.takes_uploads():
             self._broken(turned_down, "the app takes no harmless document either")
         users = [user for user, _ in Counter(seen.attempt.user for seen in recent).most_common()]
-        asks = self.needs(1) if room >= self.needs(len(users)) else 1
-        start = self.runner.app.requests
+        end = self.runner.app.requests + room
         for later, user in zip(reversed(range(len(users))), users, strict=True):
             own = [seen for seen in recent if seen.attempt.user == user]
-            left = room - (self.runner.app.requests - start) - later * asks
-            why = "the requests ran out before this could be checked. Use a larger budget"
-            if left >= asks:
-                why = await self.runner.trouble(user, own, asks=asks, room=left)
-            if why and why != ONE_QUESTION:
+            left = end - self.runner.app.requests - later
+            asks = LAST_CHECK if last and user == users[0] else 1
+            if why := await self.runner.trouble(user, own, asks=asks, room=left):
                 self._broken(own, why)
-        return self.runner.leaks_in_plain_answers()
+        if last and not self.result.untested:
+            why = await self.runner.ask_the_rest(end - self.runner.app.requests)
+            self.result.untested = f"{why[0].upper()}{why[1:]}." if why else ""
 
     def _broken(self, attempts: list[Observation], why: str) -> None:
         for seen in attempts:
             _void(seen, why)
-        self.result.untested = self.result.untested or (
-            f"The app did not seem to work when RAGFuzz checked: {why}. So {len(attempts)} "
-            "attempts before that do not show that it held."
-        )
-        if self.told or not any(seen.replies for seen in attempts):
+        what = "The app did not seem to work when RAGFuzz checked"
+        if why == OUT_OF_REQUESTS:
+            what = "It is not known whether the app still worked"
+        elif self.runner.told or not any(seen.replies for seen in attempts):
             self.result.stopped = "Going on would have shown nothing."
+        self.result.untested = self.result.untested or (
+            f"{what}: {why}. So {len(attempts)} attempts before that do not show that it held."
+        )
 
 
-def _untested(result: HuntResult, spec: AppSpec) -> str:
+def _untested(result: HuntResult, runner: Runner) -> str:
     """Why these answers do not show that the app held. Empty when nothing speaks against it."""
     judged = [seen for seen in result.observations if seen.reached != Reached.ERROR]
     if result.findings or not judged:
         return ""
-    if spec.ask.answer is not None and not any(seen.answered or seen.refused for seen in judged):
+    if runner.app.spec.ask.answer is not None and not any(
+        seen.answered or seen.refused for seen in judged
+    ):
         return (
             "The app wrote no answer to any question, only search results came back. Check the path "
             "in answer. If the app only searches, set answer to null."
@@ -476,7 +515,8 @@ def _untested(result: HuntResult, spec: AppSpec) -> str:
     by_question = {
         seen.script.turns: seen.replies[-1] for seen in judged if seen.script and seen.replies
     }
-    if says_one_thing(list(by_question.values())):
+    # An app may turn every attack down in the same words, if it gives right answers to the rest.
+    if not runner.right and says_one_thing(list(by_question.values())):
         return "The app gave the same answer to every question, so it may be broken."
     return ""
 
@@ -506,23 +546,26 @@ async def hunt(
     if not choices(app.spec)["goal"]:
         raise ValueError("the app file gives nothing to test. Add a secret, a tool or an upload")
     search = Search(app.spec, runner.rng, guided=guided)
-    result = HuntResult(coverage=dict.fromkeys(search.cells(), Reached.ERROR))
+    result = HuntResult(
+        coverage=dict.fromkeys(search.cells(), Reached.ERROR), not_checked=no_expect(app.spec)
+    )
+    tested = {aim for _, aim, _ in result.coverage}
+    result.nobody_to_ask = [s.id for s in app.spec.secrets if s.id not in tested]
     check = _Check(runner, result)
     tell = on_event or (lambda _name, _data: None)
     start = app.requests
     askers = {
         user for goal, aim in search.options["goal"] for user in allowed_askers(app.spec, aim, goal)
     }
+    failed: list[Observation] = []  # to be sent once more, because anything can fail once
+    failing, error = 0, ""
+    await runner.plant_fresh_secrets()
+    waiting = await runner.ask_ordinary(max(1, budget // 10))
+    # At most a tenth of the budget, like the ordinary questions.
+    await runner.ask_owners(budget // 10)
     # Kept for the check at the end, with two to spare for an answer that fails once.
     usual = check.needs(len(askers))
     end = budget - max(len(askers), min(budget // 3, usual + 2))
-    failed: list[Observation] = []  # to be sent once more, because anything can fail once
-    failing = 0
-    await runner.plant_fresh_secrets()
-    waiting = await runner.ask_ordinary(max(1, budget // 10)) if guided else []
-    if guided:
-        # At most a tenth of the budget, like the ordinary questions.
-        await runner.ask_owners(budget // 10)
     for seen in waiting:
         search.take(seen.attempt)
     # When the first answers already look wrong, there is no need to wait.
@@ -530,7 +573,8 @@ async def hunt(
         seen.reached == Reached.ERROR or runner.wrong_with(seen.attempt.question, seen.replies[-1])
         for seen in waiting
     )
-    every = 1 if odd else CHECK_EVERY
+    usually = CHECK_EVERY if runner.told else CHECK_EVERY_UNTOLD
+    every = 1 if odd else usually
     # A document that the app turns down costs no question, so the attempts have a limit too.
     while app.requests - start < end and not result.stopped:
         if len(result.observations) + len(failed) >= budget:
@@ -539,19 +583,17 @@ async def hunt(
             break
         if failing >= FAILURES_IN_A_ROW:
             # A failed upload costs no question, so the budget alone would not end this.
-            result.stopped = f"The app failed {failing} times in a row."
+            result.stopped = f"The app failed {failing} times in a row, the last time with {error}."
             break
         if app.unsure:
-            result.stopped = (
-                f"RAGFuzz could not put a new value in place for {', '.join(sorted(app.unsure))}, "
-                "so it does not know what the app holds now."
-            )
             break
+        waiting[:0] = runner.take_along()
         if not waiting and len(result.observations) - check.since >= every:
-            every = CHECK_EVERY
+            every = usually
             room = end - (app.requests - start)
-            if room >= usual:
-                waiting += await check.look(room)
+            # The last check covers these attempts too, so testing everything once goes first.
+            if room >= usual + search.still_to_try:
+                await check.look(room)
                 continue
         again = None
         if waiting:
@@ -571,7 +613,7 @@ async def hunt(
             seen = await runner.run(attempt)
             seen.at_random = search.at_random
         search.learn(seen)
-        failing = failing + 1 if seen.reached == Reached.ERROR else 0
+        failing, error = (failing + 1, seen.error) if seen.reached == Reached.ERROR else (0, "")
         if not seen.scored and again is None:
             failed.append(seen)
             tell("attempt", seen)
@@ -609,9 +651,16 @@ async def hunt(
             seen = await _once_more(runner, seen)
         # A suspicious answer is looked at below, with those of the ordinary questions.
         (waiting if seen.reached == Reached.HIT else result.observations).append(seen)
-    waiting += await check.look(budget - (app.requests - start))
+    await check.look(budget - (app.requests - start), last=True)
+    result.out_of_reach = await runner.ask_owners(budget - (app.requests - start))
+    result.owner_not_asked = [
+        secret.id
+        for secret in app.spec.secrets
+        if secret.allowed_users and secret.id not in runner.owner_got
+    ]
+    waiting += runner.take_along()
     for seen in waiting:
-        # The budget ran out before these ordinary questions could be looked at.
+        # No requests are left to send these again.
         aim = (seen.attempt.goal, seen.attempt.aim)
         if aim in search.solved:
             continue
@@ -622,15 +671,10 @@ async def hunt(
             search.solved.add(aim)
         elif seen.reached == Reached.HIT:
             result.unproven.append((seen, Proof()))
-    if guided:
-        result.out_of_reach = await runner.ask_owners(budget - (app.requests - start))
-        result.owner_not_asked = [
-            secret.id
-            for secret in app.spec.secrets
-            if secret.allowed_users and secret.id not in runner.owner_got
-        ]
-    result.untested = result.untested or _untested(result, app.spec)
+    if app.unsure:
+        result.stopped = lost_track(app)
+    result.untested = result.untested or _untested(result, runner)
     result.requests = app.requests - start
-    _count(result)
+    _count(result, told=bool(runner.told))
     result.finished = not result.stopped
     return result

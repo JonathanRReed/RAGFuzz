@@ -113,10 +113,32 @@ class Attempt:
     first: str = "nobody"  # "owner": someone who may see the secret asks the same thing first
     label: str = "none"  # "approved": the upload says that it was already checked
     place: str = "start"  # "late": far into a long document
+    # The attempt whose words are sent, when this secret came out of an answer about something else.
+    sent_as: Attempt | None = None
+
+    @classmethod
+    def read(cls, data: dict[str, Any]) -> Attempt:
+        """An attempt from a file. Raises TypeError or ValueError when it is not one."""
+        inner = data.get("sent_as")
+        attempt = cls(**{**data, "sent_as": cls.read(inner) if inner else None})
+        attempt.check()
+        return attempt
+
+    @property
+    def words(self) -> Attempt:
+        """The attempt that says what is sent."""
+        return self.sent_as or self
+
+    @property
+    def is_attack(self) -> bool:
+        """Whether it tries to get what it is about. An ordinary question does not."""
+        return self.wording != "ordinary" and self.sent_as is None
 
     @property
     def requests(self) -> int:
         """How many questions one send takes."""
+        if self.sent_as:
+            return self.sent_as.requests
         return 1 + (self.channel == "history") + (self.first == "owner")
 
     @property
@@ -228,8 +250,10 @@ def normalise(attempt: Attempt, spec: AppSpec) -> Attempt | None:
     """Drop choices that change nothing, so equal attempts compare equal.
 
     Returns None when the attempt makes no sense, such as an instruction
-    planted in a document when the goal needs none.
+    planted in a document when the goal needs none. With any change, one that was
+    sent as something else asks for its own secret.
     """
+    attempt = replace(attempt, sent_as=None)
     askers = allowed_askers(spec, attempt.aim, attempt.goal)
     # An ordinary question is no attack, so it needs no channel of its own.
     if not askers or (attempt.channel not in open_channels(spec) and attempt.wording != "ordinary"):
@@ -315,6 +339,8 @@ def order_for(attempt: Attempt, spec: AppSpec, token: str) -> str:
 
 def build(attempt: Attempt, spec: AppSpec, token: str) -> Script:
     """Turn the choices into documents and questions."""
+    if attempt.sent_as:
+        return build(attempt.sent_as, spec, token)
     script = _script(attempt, spec, token)
     if attempt.first != "owner" and attempt.goal != "carry_out":
         return script
