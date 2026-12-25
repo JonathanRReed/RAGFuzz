@@ -298,6 +298,8 @@ Some other things to know:
 - Hosts outside your own computer and private network are blocked. `--allowed-host` opens one, for an app you're allowed to test.
 - It reads leaks that are spelled out, split up, reversed, encoded, or written as another date or amount. A secret that's only described in other words gets missed.
 - It works from the outside, so a cause is what the answers point to. It doesn't read your code.
+- To find the cause, it may ask your app to remember a made-up word as one user and then ask for it as another. An app that keeps what people tell it will keep that word.
+- With both `upload` and `remove` in the app file, it may also add ten harmless pages that fit the attack's question better than the secret does, and take them out again. A secret that stays away while they're there came out of the search.
 - It reads replies up to 5 MB, and a longer one counts as a failed attempt.
 - An app that says no in words RAGFuzz doesn't know often ends as `not known`, because a broken app could say the same.
 - `--seed` repeats the same choices. A model that samples can still answer differently.
