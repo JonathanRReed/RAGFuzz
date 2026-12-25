@@ -773,9 +773,11 @@ class Runner(Health):
                 # An odd one takes an ordinary question in between, and that can take a second try.
                 needed += once if look.to_the_point else 2 * once + 2
             seen_again |= look.loose
-        # An app that has several ways to say no can take another one each time. After them the
-        # ordinary questions are asked again, by everybody who sent one.
-        return needed + len(seen_again) // 2 + len(users)
+        # An app that has several ways to say no can take another one each time. Three tries for each
+        # show all three of three 92 times in 100. After them the ordinary questions are asked
+        # again, by everybody who sent one.
+        others = 2 * len(seen_again) if len(seen_again) > 1 else 0
+        return needed + others + len(users)
 
     async def settle(
         self,

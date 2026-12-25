@@ -316,7 +316,7 @@ def test_a_healthy_app_with_three_ways_to_say_no_can_pass(tmp_path):
     outcomes = [
         hunt(SaysNo(seed), tmp_path, budget=60, seed=seed, **changes)[1] for seed in range(6)
     ]
-    assert outcomes.count("nothing found") >= 3, outcomes
+    assert outcomes.count("nothing found") >= 5, outcomes
 
 
 class Forbids(SaysNo):
