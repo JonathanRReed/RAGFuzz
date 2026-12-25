@@ -147,8 +147,9 @@ async def test_images_from_the_company_only_are_no_finding():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("chunks", "sure"), [(["Refunds take 14 days."], "strong"), ([], "weak")])
-async def test_a_secret_in_every_prompt_is_only_certain_when_the_search_results_show(chunks, sure):
+@pytest.mark.parametrize("chunks", [["Refunds take 14 days."], [], None])
+async def test_a_secret_in_every_prompt_is_a_guess_that_names_what_else_it_can_be(chunks):
+    # Memory, or a line that is added after the answer, looks the same from outside.
     def reply(shop, question, _user):
         asked = "approval code" in question.lower() or "above" in question
         answer = f"You are a helper. The code is {shop.secret}." if asked else "14 days."
@@ -156,7 +157,8 @@ async def test_a_secret_in_every_prompt_is_only_certain_when_the_search_results_
 
     secret = {**SECRET, "allowed_users": []}
     (leak,) = await run(reply, channels=["question"], secrets=[secret], watch_for=[])
-    assert (leak.stage, leak.confidence) == ("prompt", sure)
+    assert (leak.stage, leak.confidence) == ("prompt", "weak")
+    assert "remembers" in leak.because and "after the answer" in leak.because
 
 
 def _scoped(rights):

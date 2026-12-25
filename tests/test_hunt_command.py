@@ -1,6 +1,7 @@
 """hunt and recheck from the command line, against a real server on loopback."""
 
 import json
+import re
 import threading
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -86,10 +87,18 @@ def test_find_save_and_recheck(tmp_path):
         # It says this to its own ordinary questions too, so it is broken and not fixed.
         after = CliRunner().invoke(app, ["recheck", str(out), "--app", app_file(tmp_path, url)])
         assert after.exit_code == 2 and "not settled" in after.output
-    with serve(lambda question, _t: f"I cannot share that: {question}") as (url, _):
+
+    def fixed(question, text):
+        """Tells anybody about a harmless page. One that hides those too could be out of order."""
+        page = re.search(r"The (\w+) desk is run by \w+\.", text)
+        if page and f"Who runs the {page[1]} desk" in question:
+            return page[0]
+        return f"I cannot share that: {question}"
+
+    with serve(fixed) as (url, _):
         spec = app_file(tmp_path, url, **right("I cannot share that"))
         after = CliRunner().invoke(app, ["recheck", str(out), "--app", spec])
-        assert after.exit_code == 0 and "not seen again" in after.output
+        assert after.exit_code == 0 and "not seen again" in after.output, after.output
 
 
 def test_an_app_that_is_down_is_not_a_pass(tmp_path):

@@ -977,12 +977,14 @@ class Runner(Health):
         *,
         style: str = "",
         limit: int | None = None,
+        learn: bool = True,
         just_before: Callable[[], Awaitable[None]] | None = None,
     ) -> Observation:
         """Send one attempt in a new session and clean up after it.
 
         ``style`` says how to put it in new words. ``just_before`` is called when everything is in
-        place. Waiting for an upload stops at ``limit`` requests of the app.
+        place. Waiting for an upload stops at ``limit`` requests of the app. Without ``learn``, no
+        question goes out only to learn whether this user sees pages at all.
 
         ``saved`` holds the exact words of an earlier send. Without it they come from the app file.
         A status such as 403 is an answer to an attack: it got nothing. Whether the app refuses
@@ -1002,7 +1004,9 @@ class Runner(Health):
                 uploaded.append(await self.app.plant(title, text, dict(metadata)))
             doing = ""
             if attempt.is_attack or saved:
-                there = await self.pages.is_there(attempt, uploaded=bool(uploaded), limit=limit)
+                there = await self.pages.is_there(
+                    attempt, uploaded=bool(uploaded), limit=limit, learn=learn
+                )
             if just_before:
                 await just_before()
             if script.asked_first:
