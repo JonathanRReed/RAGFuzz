@@ -212,7 +212,7 @@ def summarise(
 
     ``left`` is what could not be removed from the app, ``earlier`` the files of ``earlier_ones``.
     """
-    return {
+    data = {
         "format": FORMAT,
         "ragfuzz": __version__,
         "app": app,
@@ -246,6 +246,7 @@ def summarise(
             for (goal, aim, channel), reached in result.coverage.items()
         ],
     }
+    return result.hide.summary(data) if result.hide else data
 
 
 def make_folder(folder: Path) -> None:
@@ -282,6 +283,8 @@ def write(
     from ragfuzz.hunt.page import render
 
     folder.mkdir(parents=True, exist_ok=True)
+    if result.hide:
+        findings = [result.hide.finding(item) for item in findings]
     earlier = earlier_ones(folder, result)
     for old in _finding_files(folder) if not earlier else ():
         old.unlink()  # from an earlier hunt into this folder. recheck would take it for a new one
@@ -351,6 +354,10 @@ class DoesNotApplyError(ValueError):
 
 def _why_not(attempt: Attempt, spec: AppSpec) -> str:
     """Why today's app file says that this is no fault, or that it cannot be sent. Or empty."""
+    if spec.logins and attempt.user is None:
+        return "the app file uses logins, so a finding without a user cannot be sent"
+    if spec.logins and attempt.user not in spec.logins:
+        return f"the app file has no login for {attempt.user!r}"
     words = attempt.words
     may_see = {secret.id: secret.allowed_users for secret in spec.secrets}
     # RAGFuzz asks two things itself, and they need no channel: the ordinary questions, and whether
@@ -474,12 +481,12 @@ async def recheck(runner: Runner, finding: SavedFinding, *, tries: int | None = 
             why = f"RAGFuzz could not show that {', and that '.join(steps)}"
         verdict = "not settled" if why else "not seen again"
     return Recheck(
-        title=finding.title,
+        title=runner.app.hide.text(finding.title),
         verdict=verdict,
         hits=proof.hits,
         tries=proof.tries,
         worst_rate=proof.rate[1],
-        why=why,
+        why=runner.app.hide.text(why),
     )
 
 

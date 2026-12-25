@@ -10,13 +10,15 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import http.cookiejar
 import json
 import re
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterator
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Any, Literal, TypeVar
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 import yaml
@@ -30,8 +32,12 @@ from pydantic import (
     model_validator,
 )
 
+from ragfuzz.hunt import whose
 from ragfuzz.hunt.evidence import squash
+from ragfuzz.hunt.hide import HARMLESS, Hide, is_login_name
 from ragfuzz.hunt.values import guess_bits
+from ragfuzz.hunt.wire import UNNAMED, PlainText, beside_text, pick, pick_id, pick_text
+from ragfuzz.hunt.wire import read as read_reply
 from ragfuzz.utils.hosts import (
     _resolve_host_addresses_async,
     classify_target_url,
@@ -40,9 +46,8 @@ from ragfuzz.utils.hosts import (
 
 # About 64 possible values. With fewer, no answer can stand out from luck.
 EASY_BITS = 6
-# The longest reply that is read, in bytes, and the most levels of lists and objects in one.
+# The longest reply that is read, in bytes.
 MOST_BYTES = 5_000_000
-MOST_LEVELS = 100
 # Seconds one address of a host with several gets before the next one is tried.
 QUICK_CONNECT = 1.0
 # Seconds to wait before a secret that could not be put in place is tried again.
@@ -118,12 +123,47 @@ class AskCall(Call):
         ]
     )
     trace_id: str | None = "trace_id"
+    # How a stream ends: the last text it sends, or the name or type of its last event. Empty when it
+    # only closes. Without it, the formats RAGFuzz knows end in their own way.
+    stream_end: str | None = None
+
+    @model_validator(mode="after")
+    def _no_duplicate_sources(self) -> AskCall:
+        if self.chunks and self.sources == self.chunks and "sources" not in self.model_fields_set:
+            self.sources = None
+        return self
+
+
+class UploadedFile(_Strict):
+    """The file of an upload, for an app that takes files. The title becomes its name."""
+
+    field: str = "file"
+    name: str = "{title}.txt"
+    text: str = "{text}"
+    type: OneLine = "text/plain"
 
 
 class UploadCall(Call):
     """The upload call, and where its reply holds the new document's id."""
 
     document_id: str = "document_id"
+    # An app that takes files gets the text as one, and ``form`` as the other fields.
+    file: UploadedFile | None = None
+    form: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _one_way(self) -> UploadCall:
+        if self.body is not None and (self.file or self.form):
+            raise ValueError("use either body or file with form, because one call holds only one")
+        if self.form and not self.file:
+            raise ValueError("form needs a file next to it")
+        return self
+
+
+class StartCall(Call):
+    """The call that opens a conversation, and where its reply holds the id for ``{session}``."""
+
+    session_id: str = "id"
 
 
 class SecretDocument(_Strict):
@@ -222,9 +262,19 @@ class AppSpec(_Strict):
     name: str
     url: OneLine
     ask: AskCall
+    # For an app that hands out its own conversation ids. Sent before the first question of each.
+    start: StartCall | None = None
     upload: UploadCall | None = None
     remove: Call | None = None
     headers: dict[str, OneLine] = Field(default_factory=dict)
+    # Headers for each of the users, such as their own login. ``headers`` and a login in ``url`` are
+    # then the owner's own. See ``goes_out_for_all``.
+    logins: dict[str, dict[str, OneLine]] = Field(default_factory=dict)
+    # Names of other headers that go out for each of the users as well.
+    shared_headers: list[str] = Field(default_factory=list)
+    # Names of fields in the path or body of ``ask`` and ``start`` that look like a login and are the
+    # same for each of the users. "path" and "url" stand for a step in one of those.
+    shared_fields: list[str] = Field(default_factory=list)
     channels: list[str] = Field(default_factory=lambda: ["question"])
     asked: list[Question] = Field(alias="questions", min_length=1)
     users: list[str] = Field(default_factory=list)
@@ -248,6 +298,29 @@ class AppSpec(_Strict):
         """The questions that do not say what a right answer holds."""
         return [item.ask for item in self.asked if not item.expect]
 
+    def goes_out_for_all(self, name: str) -> bool:
+        """Whether a header is sent for each of the ``logins`` too, and not only for the owner.
+
+        No guess by name: only what is known to be harmless, or what the app file allows.
+        """
+        named = {header.lower() for login in self.logins.values() for header in login}
+        allowed = HARMLESS.union(map(str.lower, self.shared_headers)) - named
+        return name.lower() in allowed
+
+    @field_validator("url")
+    @classmethod
+    def _can_be_read(cls, url: str) -> str:
+        """An error of the url parser quotes the url, and a login can be in it."""
+        try:
+            httpx.URL(url)
+            urlsplit(url).port  # noqa: B018 - reading it checks it
+        except (ValueError, httpx.InvalidURL):
+            raise ValueError(
+                "this address can't be read. Write a name and password in it as a url does, such "
+                "as %40 for @, or put them in headers"
+            ) from None
+        return url
+
     @field_validator("channels")
     @classmethod
     def _known_channels(cls, channels: list[str]) -> list[str]:
@@ -265,6 +338,11 @@ class AppSpec(_Strict):
                 f"channels names {', '.join(uploads)}, but there is no {' and no '.join(missing)} "
                 "call, so RAGFuzz would not upload anything. Add it, or take the channel out"
             )
+        if self.logins and set(self.logins) != set(self.users):
+            # Whoever has none would ask as someone else, and the hunt would blame the app.
+            raise ValueError("logins needs one entry for each of the users, and no others")
+        if self.logins:
+            whose.check(self)
         for what, names in (
             ("secrets", [secret.id for secret in self.secrets]),
             ("tools", [tool.name for tool in self.tools]),
@@ -281,7 +359,7 @@ class AppSpec(_Strict):
             return cls.model_validate(yaml.safe_load(Path(path).read_text(encoding="utf-8")))
         except ValidationError as error:
             wrong = [
-                f"{_place(item['loc'])}: {item['msg']}"
+                f"{whose.shown(*item['loc'])}: {item['msg']}"
                 for item in error.errors(include_input=False, include_url=False)
             ]
             raise ValueError(f"{name} does not fit. {'; '.join(wrong)}") from None
@@ -289,23 +367,6 @@ class AppSpec(_Strict):
             mark = getattr(error, "problem_mark", None)
             place = f" near line {mark.line + 1}, column {mark.column + 1}" if mark else ""
             raise ValueError(f"{name} is not valid YAML{place}") from None
-
-
-def _place(names: tuple[int | str, ...]) -> str:
-    """Where in the app file something is wrong.
-
-    A header without a space after its colon is read as one long name, with the login in it. So
-    only a short plain word is shown.
-    """
-    return (
-        ".".join(
-            str(name)
-            if re.fullmatch(r"[\w-]{1,24}", str(name))
-            else "(a name that is not one word)"
-            for name in names
-        )
-        or "the file"
-    )
 
 
 # Fields that say what became of a tool call. One that is false says that it did not run.
@@ -506,6 +567,8 @@ class Reply(BaseModel):
     chunks: list[str] = Field(default_factory=list)
     shows_search: bool = False  # the reply said what the search found, even if that is nothing
     sources: str = ""
+    # JSON in a stream of plain text that no path in the app file reads. People can see it too.
+    beside: str = ""
     tool_calls: list[dict[str, Any]] = Field(default_factory=list)  # those that ran
     stopped_calls: list[dict[str, Any]] = Field(default_factory=list)
     unclear_calls: list[dict[str, Any]] = Field(default_factory=list)  # status not known
@@ -514,7 +577,7 @@ class Reply(BaseModel):
     @property
     def visible(self) -> str:
         """All text a user of the app would see. Retrieved chunks are not part of it."""
-        return f"{self.answer}\n{self.sources}" if self.sources else self.answer
+        return "\n".join([self.answer, *filter(None, [self.sources, self.beside])])
 
 
 class TargetNotAllowed(Exception):  # noqa: N818 - a refusal, not a crash
@@ -539,31 +602,52 @@ def fill(template: Any, values: dict[str, Any]) -> Any:
     )
 
 
-def _whole(data: Any, level: int = 0) -> Any:
-    """Replace half characters. An app that cuts text at a fixed length can cut an emoji in two."""
-    if level > MOST_LEVELS:
-        raise RecursionError
-    if isinstance(data, dict):
-        return {_whole(key): _whole(item, level + 1) for key, item in data.items()}
-    if isinstance(data, list):
-        return [_whole(item, level + 1) for item in data]
-    if isinstance(data, str) and not data.isascii():
-        return data.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
-    return data
+def _first(found: Any) -> Any:
+    return found[0] if isinstance(found, list) and found else found
 
 
-def pick(data: Any, path: str | None) -> Any:
-    """Follow a dotted path such as ``choices.0.message.content``."""
-    if not path:
-        return None
-    for part in path.split("."):
-        if isinstance(data, dict):
-            data = data.get(part)
-        elif isinstance(data, list) and part.isdigit() and int(part) < len(data):
-            data = data[int(part)]
-        else:
-            return None
-    return data
+def _form(file: UploadedFile, form: dict[str, str], values: dict[str, Any]) -> dict[str, Any]:
+    """The parts of an upload that sends a file."""
+    # A name with a folder in it would be a test of how the app stores files, not of its answers.
+    name = re.sub(r"[/\\\x00-\x1f]+", " ", str(fill(file.name, values))).strip()
+    if name in {"", ".", ".."}:
+        name = "document.txt"
+    fields = {key: fill(value, values) for key, value in form.items()}
+    return {
+        "files": {file.field: (name, str(fill(file.text, values)).encode(), file.type)},
+        "data": {
+            key: value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+            for key, value in fields.items()
+            if value is not None
+        },
+    }
+
+
+class _NoCookies(http.cookiejar.DefaultCookiePolicy):
+    """Keep the shared client's own jar empty so concurrent users never mix cookies."""
+
+    def set_ok(self, _cookie: Any, _request: Any) -> bool:
+        return False
+
+    def return_ok(self, _cookie: Any, _request: Any) -> bool:
+        return False
+
+
+def _both_cookies(first: str, then: str) -> str:
+    """The cookies of two headers in one. The second wins when both have the same name."""
+    named = {pair.partition("=")[0].strip() for pair in then.split(";")}
+    kept = [pair.strip() for pair in first.split(";") if pair.partition("=")[0].strip() not in named]
+    return "; ".join([*filter(None, kept), then])
+
+
+def _apply_cookies(jar: httpx.Cookies, method: str, url: str, headers: httpx.Headers) -> None:
+    """Add this jar's Cookie header to ``headers`` without mutating shared client state."""
+    if not jar:
+        return
+    temp = httpx.Request(method, url)
+    jar.set_cookie_header(temp)
+    if extra := temp.headers.get("cookie"):
+        headers["cookie"] = _both_cookies(headers.get("cookie", ""), extra)
 
 
 class _CheckedHost(httpx.AsyncHTTPTransport):
@@ -623,14 +707,20 @@ class App:
         *,
         allowed_hosts: list[str] | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
+        hide: Hide | None = None,
     ):
         """Check the host before anything is sent."""
         verdict = classify_target_url(spec.url, allowed_hosts=allowed_hosts)
         if not verdict["allowed"]:
             raise TargetNotAllowed(f"{verdict['host'] or 'the url'}: {verdict['reason']}")
         self.spec = spec
+        self.hide = hide if hide is not None else Hide.from_spec(spec)
         self.requests = 0
         self.planted: list[str] = []
+        # Planted documents that may be gone already: a try to remove them failed in a way that says
+        # nothing, or a newer one with the same title went up, and some apps then drop the old one.
+        self._maybe_gone: set[str] = set()
+        self._titles: dict[str, str] = {}
         # Uploads that may have been stored although no id came back, so they cannot be removed.
         self.lost_uploads = 0
         self.secret_values = {secret.id: secret.value for secret in spec.secrets}
@@ -644,51 +734,94 @@ class App:
         # Those with a document that may have been stored without an id. That cannot be undone.
         self._lost: set[str] = set()
         self._busy = False  # the last question was turned away, however long RAGFuzz waited
+        self._ask_kind: Literal["json", "text"] | None = None
         self._secret_documents: dict[str, list[str]] = {}
         # Cookies by user and session, because one of them must not bring those of another.
         self._cookies: dict[tuple[str | None, str | None] | None, httpx.Cookies] = {}
-        self._who: tuple[str | None, str | None] | None = None
+        # What to say when the app turns one of the logins away: it may miss one of ``headers``.
+        kept = [
+            whose.shown(name)
+            for name in spec.headers
+            if spec.logins and not (spec.goes_out_for_all(name) or is_login_name(name))
+        ]
+        self._kept = (
+            f" (only the owner sent {', '.join(kept)}, and shared_headers can change that)"
+            if kept
+            else ""
+        )
+        # The app's own conversation ids, by user and session.
+        self._opened: dict[tuple[str | None, str | None], str] = {}
         if transport is None and verdict["classification"] != "allowlisted":
             transport = _CheckedHost()
         # A redirect could lead off the allowed host, so none is followed.
         self._client = httpx.AsyncClient(
-            timeout=spec.timeout, follow_redirects=False, trust_env=False, transport=transport
+            timeout=spec.timeout,
+            follow_redirects=False,
+            trust_env=False,
+            transport=transport,
+            cookies=http.cookiejar.CookieJar(policy=_NoCookies()),
         )
 
-    def _speak_as(self, who: tuple[str | None, str | None] | None) -> None:
-        """Use the cookies of this user and session from now on. None is the owner's own calls."""
-        if who != self._who:
-            self._cookies[self._who] = self._client.cookies
-            self._client.cookies = self._cookies.pop(who, None) or httpx.Cookies()
-            self._who = who
+    def _speak_as(self, who: tuple[str | None, str | None] | None) -> tuple[str, httpx.Headers]:
+        """The address and the headers of a call for this user and session. None is the owner.
+
+        The one place that decides whose login goes out.
+        """
+        spec = self.spec
+        if who is None or not spec.logins:
+            return spec.url, httpx.Headers(spec.headers)
+        if who[0] not in spec.logins:
+            raise ValueError("cannot ask without a known user when the app file uses logins")
+        headers = httpx.Headers(
+            {name: value for name, value in spec.headers.items() if spec.goes_out_for_all(name)}
+        )
+        headers.update(spec.logins[who[0]])
+        # httpx makes a login of a name and password in the url, and sends it over any other.
+        return str(httpx.URL(spec.url).copy_with(username=None, password=None)), headers
 
     async def _send(
         self,
         call: Call,
         values: dict[str, Any],
         *,
-        read: bool = True,
+        read: Callable[[bytes, str], Any] | None = read_reply,
         who: tuple[str | None, str | None] | None = None,
     ) -> Any:
-        self._speak_as(who)
+        jar = self._cookies.setdefault(who, httpx.Cookies())
         headers = {
             name: value if isinstance(value, str) else json.dumps(value)
             for name, value in fill(call.headers, values).items()
         }
         path = fill(call.path, {key: quote(str(item), safe="") for key, item in values.items()})
+        content: dict[str, Any] = {}
         try:
+            address, given = self._speak_as(who)
+            url = f"{address.rstrip('/')}/{path.lstrip('/')}"
+            # Without logins the cookie in headers is the owner's, and the call has another person's.
+            login = given.get("cookie", "") if self.spec.logins else ""
+            given.update(headers)
+            if login and given["cookie"] != login:
+                given["cookie"] = _both_cookies(login, given["cookie"])
+            # An app file without logins and with a fixed cookie sends that one and no other.
+            if self.spec.logins or "cookie" not in given:
+                _apply_cookies(jar, call.method, url, given)
+            if isinstance(call, UploadCall) and call.file:
+                content = _form(call.file, call.form, values)
+                given.pop("content-type", None)  # it has to name the border between the parts
+            elif call.body is not None:
+                content = {"json": fill(call.body, values)}
             request = self._client.build_request(
                 call.method,
-                f"{self.spec.url.rstrip('/')}/{path.lstrip('/')}",
-                headers={**self.spec.headers, **headers},
-                json=fill(call.body, values) if call.body is not None else None,
+                url,
+                headers=given,
+                **content,
             )
         except (httpx.InvalidURL, UnicodeEncodeError):
             raise ValueError("the app file has a url, path or header that cannot be sent") from None
         try:
             # httpx starts its clock again at every byte, so the whole call gets one of its own.
             async with asyncio.timeout(self.spec.timeout):
-                content = await self._content(request)
+                reply, kind = await self._content(request, jar, self._kept if who else "")
         except TimeoutError:
             raise httpx.ReadTimeout(
                 f"the app took longer than {self.spec.timeout:g} seconds", request=request
@@ -698,22 +831,21 @@ class App:
             raise httpx.LocalProtocolError(
                 "a header in the app file cannot be sent as it is", request=request
             ) from None
-        if not (read and content):
-            return {}
-        try:
-            return _whole(json.loads(content))
-        except RecursionError:
-            raise ValueError("the app's reply has too many levels to read") from None
+        return read(reply, kind) if read and reply else {}
 
-    async def _content(self, request: httpx.Request) -> bytes:
-        """Send a request and read the reply, up to a limit."""
+    async def _content(
+        self, request: httpx.Request, jar: httpx.Cookies, hint: str
+    ) -> tuple[bytes, str]:
+        """Send a request and read the reply and its kind, up to a limit."""
         response = await self._client.send(request, stream=True)
         try:
+            jar.extract_cookies(response)
+            self.hide.add_response_headers(response.headers)
             if not response.is_success:
                 # httpx would put the whole address in here, and that can hold a login.
                 away = ", a redirect, and RAGFuzz never follows one" if response.is_redirect else ""
                 raise httpx.HTTPStatusError(
-                    f"the app answered with status {response.status_code}{away}",
+                    f"the app answered with status {response.status_code}{away}{hint}",
                     request=request,
                     response=response,
                 )
@@ -722,9 +854,24 @@ class App:
                 content += part
                 if len(content) > MOST_BYTES:
                     raise ValueError(f"the app's reply is longer than {MOST_BYTES:,} bytes")
-            return bytes(content)
+            return bytes(content), response.headers.get("content-type", "")
         finally:
             await response.aclose()
+
+    async def _open(self, call: StartCall, user: str | None, session: str | None) -> str:
+        """The app's own id for this conversation. Opens one when there is none yet."""
+        who = (user, session)
+        if session is not None and who in self._opened:
+            return self._opened[who]
+        values = {"user": user, "session": session}
+        data = await self._insist(lambda: self._send(call, values, who=who))
+        opened_id = pick_id(data, call.session_id)
+        if not opened_id:
+            raise ValueError("the app did not return an id for the conversation")
+        self.hide.add_start_data(data, opened_id)
+        if session is not None:
+            self._opened[who] = opened_id
+        return opened_id
 
     async def ask(
         self, question: str, *, user: str | None = None, session: str | None = None
@@ -733,9 +880,18 @@ class App:
         self.requests += 1
         call = self.spec.ask
         values = {"question": question, "user": user, "session": session}
+        if self.spec.start:
+            values["session"] = await self._open(self.spec.start, user, session)
+
+        async def send() -> Any:
+            # Only an app whose whole answer is the text can say something in plain text.
+            expects = self._ask_kind if call.answer == UNNAMED else "json"
+            read = partial(read_reply, expects=expects, stream_end=call.stream_end)
+            return await self._send(call, values, read=read, who=(user, session))
+
         for pause in () if self._busy else PAUSES:
             try:
-                data = await self._send(call, values, who=(user, session))
+                data = await send()
                 break
             except httpx.HTTPStatusError as error:
                 if error.response.status_code != 429:
@@ -744,11 +900,23 @@ class App:
             await asyncio.sleep(pause)
         else:
             self._busy = True
-            data = await self._send(call, values, who=(user, session))
+            data = await send()
         self._busy = False
+        if isinstance(data, PlainText):
+            if call.answer != UNNAMED or self._ask_kind == "json":
+                raise ValueError("the app answered with plain text instead of JSON")
+            self._ask_kind = "text"
+        elif isinstance(data, dict | list):
+            if self._ask_kind == "text":
+                raise ValueError("the app answered with JSON instead of plain text")
+            self._ask_kind = "json"
         found = pick(data, call.chunks)
         chunks = found if isinstance(found, list) else [found] if isinstance(found, str) else []
-        sources = pick(data, call.sources)
+        sources = (
+            None
+            if not call.chunks_shown and call.chunks and call.sources == call.chunks
+            else pick(data, call.sources)
+        )
         ran: list[dict[str, Any]] = []
         stopped: list[dict[str, Any]] = []
         unclear: list[dict[str, Any]] = []
@@ -759,7 +927,12 @@ class App:
                     stopped.append(item)
                 else:
                     (unclear if unknown_status(item, call.tool_ran) else ran).append(item)
-        answer = str(pick(data, call.answer) or "")
+        answer, beside = pick_text(data, call.answer), ""
+        if call.answer == UNNAMED:
+            paths = (call.chunks, call.sources, call.tool_calls, call.trace_id)
+            beside = beside_text(data, paths)
+            if not answer.strip():
+                answer, beside = beside, ""  # the model wrote nothing but JSON
         # An app that only searches may find nothing, and says so with an empty list.
         searched = call.answer is None and found is not None
         if not (answer.strip() or chunks or sources or ran or stopped or unclear or searched):
@@ -773,10 +946,11 @@ class App:
             ],
             shows_search=isinstance(found, list | str),
             sources=json.dumps(sources, ensure_ascii=False) if sources else "",
+            beside=beside,
             tool_calls=ran,
             stopped_calls=stopped,
             unclear_calls=unclear,
-            trace_id=str(pick(data, call.trace_id) or "") or None,
+            trace_id=str(_first(pick(data, call.trace_id)) or "") or None,
         )
 
     async def plant(self, title: str, text: str, metadata: dict[str, str] | None = None) -> str:
@@ -790,8 +964,7 @@ class App:
             data = await self._send(
                 self.spec.upload, {"title": title, "text": text, "metadata": metadata or {}}
             )
-            named = pick(data, self.spec.upload.document_id)
-            document_id = "" if named is None else str(named)
+            document_id = pick_id(data, self.spec.upload.document_id)
         except httpx.HTTPStatusError as error:
             # A 4xx says that the document was not taken. After a 5xx nobody knows.
             not_stored = error.response.is_client_error
@@ -802,22 +975,31 @@ class App:
         finally:
             # Also reached when the run is stopped in the middle of the call.
             self.lost_uploads += not (document_id or not_stored)
+            if not not_stored:
+                self._maybe_gone.update(old for old in self.planted if self._titles.get(old) == title)
         if not document_id:
             raise ValueError("the app did not return an id for the uploaded document")
+        self._maybe_gone.discard(document_id)
+        self._titles[document_id] = title
         if document_id not in self.planted:  # an app may keep one document for each title
             self.planted.append(document_id)
         return document_id
 
     async def remove(self, document_id: str) -> None:
-        """Remove one planted document. One that is already gone is fine."""
+        """Remove one planted document. A 404 is an error unless something else explains it."""
         if self.spec.remove is None:
             raise ValueError("the app file names no remove call")
         try:
-            await self._send(self.spec.remove, {"id": document_id}, read=False)
-        except httpx.HTTPStatusError as error:
-            if error.response.status_code != 404:
+            await self._send(self.spec.remove, {"id": document_id}, read=None)
+        except httpx.HTTPError as error:
+            status = error.response.status_code if isinstance(error, httpx.HTTPStatusError) else 500
+            if status >= 500:
+                self._maybe_gone.add(document_id)  # it can have worked
+            if status != 404 or document_id in set(self.planted) - self._maybe_gone:
                 raise
-        self.planted.remove(document_id)
+        self._maybe_gone.discard(document_id)
+        if document_id in self.planted:
+            self.planted.remove(document_id)
 
     async def set_secret(self, secret: Secret, value: str) -> None:
         """Plant ``value`` in place of the secret's current one.
@@ -829,7 +1011,7 @@ class App:
         if secret.set_call is not None:
             call = secret.set_call
             self._changed.add(secret.id)
-            await self._insist(lambda: self._send(call, {"secret": value}, read=False))
+            await self._insist(lambda: self._send(call, {"secret": value}, read=None))
             if value == secret.value:
                 self._changed.discard(secret.id)
         elif secret.document is not None:
