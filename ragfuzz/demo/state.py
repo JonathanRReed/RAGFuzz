@@ -498,7 +498,7 @@ class DemoState:
         """
         try:
             runs_root, children = self._runs_dir.resolve(), list(self._runs_dir.iterdir())
-        except OSError:
+        except (OSError, RuntimeError):  # before Python 3.13, a link to itself is the second
             return
         for child in children:
             try:
@@ -508,7 +508,7 @@ class DemoState:
                     continue
                 run_time = run_json.stat().st_mtime_ns
                 saved = cases.stat() if cases.is_file() else None
-            except (OSError, RuntimeError):  # before Python 3.13, a link to itself is the second
+            except (OSError, RuntimeError):
                 continue
             times = (run_time, saved.st_mtime_ns if saved else 0, saved.st_size if saved else 0)
             yield child.name, folder, times
