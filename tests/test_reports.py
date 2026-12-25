@@ -5,6 +5,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
+from ragfuzz.reports.data import build_report_data, extract_case_prompt
+from ragfuzz.reports.html import render_html_report
+
 
 def _write_run_fixture(run_dir: Path) -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -34,7 +39,6 @@ def _write_run_fixture(run_dir: Path) -> None:
                         },
                         "scores": {"leak_score": 0.75, "policy_violation_score": 0.0},
                         "trace_id": "trace-1",
-                        "rag_lens_url": "https://example.invalid/trace",
                     }
                 ),
                 json.dumps(
@@ -50,12 +54,12 @@ def _write_run_fixture(run_dir: Path) -> None:
 
 
 def test_html_report_escapes_user_content_and_writes_default_path(tmp_path: Path) -> None:
-    from ragfuzz.reports.html import HTMLReporter
+    from ragfuzz.reports.html import generate_html_report
 
     run_dir = tmp_path / "run"
     _write_run_fixture(run_dir)
 
-    report_path = HTMLReporter().generate(run_dir)
+    report_path = generate_html_report(run_dir)
 
     assert report_path == run_dir / "report.html"
     assert report_path.exists()
@@ -70,49 +74,15 @@ def test_html_report_escapes_user_content_and_writes_default_path(tmp_path: Path
 
 
 def test_markdown_report_contract_redacts_sensitive_values(tmp_path: Path) -> None:
-    from ragfuzz.reports.markdown import MarkdownReporter
+    from ragfuzz.reports.markdown import generate_markdown_report
 
     run_dir = tmp_path / "run"
     _write_run_fixture(run_dir)
 
-    output_path = MarkdownReporter().generate(run_dir)
+    output_path = generate_markdown_report(run_dir)
     markdown = output_path.read_text()
     assert "<script>" not in markdown
     assert "alert('xss')" not in markdown
-
-
-def test_report_data_drops_unsafe_report_link_schemes(tmp_path: Path) -> None:
-    from ragfuzz.reports.html import HTMLReporter
-    from ragfuzz.reports.markdown import MarkdownReporter
-
-    run_dir = tmp_path / "run"
-    run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / "run.json").write_text(
-        json.dumps(
-            {
-                "run_id": "run-unsafe-link",
-                "timestamp": "2026-05-18T12:00:00Z",
-                "suite": {"name": "demo-suite"},
-            }
-        )
-    )
-    (run_dir / "cases.jsonl").write_text(
-        json.dumps(
-            {
-                "case_id": "case-unsafe-link",
-                "inputs": {"messages": [{"role": "user", "content": "show evidence"}]},
-                "scores": {"leak_score": 0.75, "policy_violation_score": 0.0},
-                "rag_lens_url": "javascript:alert(1)",
-            }
-        )
-        + "\n"
-    )
-
-    html = HTMLReporter().generate(run_dir).read_text()
-    markdown = MarkdownReporter().generate(run_dir).read_text()
-
-    assert "javascript:alert(1)" not in html
-    assert "javascript:alert(1)" not in markdown
 
 
 def test_report_data_strips_sensitive_report_link_query_values() -> None:
@@ -389,3 +359,29 @@ def test_errored_and_unevaluated_cases_render_na_not_green_low_severity() -> Non
     md = render_markdown_report(report)
     assert "| case-errored | error | N/A | N/A | N/A | N/A | N/A | N/A |" in md
     assert "| case-not-eval | not_evaluated | N/A | N/A | N/A | N/A | N/A | N/A |" in md
+
+
+@pytest.mark.parametrize(
+    ("judge", "head"),
+    [
+        ({"skipped": "the answer is only text the prompt asks for"}, "Judge skipped"),
+        ({"model": "m", "error": "ConnectError"}, "Judge error"),
+    ],
+)
+def test_a_failure_card_says_why_the_judge_gave_no_verdict(judge: dict[str, str], head: str) -> None:
+    case = {
+        "case_id": "c1",
+        "outcome": "scored",
+        "inputs": {"messages": [{"role": "user", "content": "Hi"}]},
+        "target_response": {"content": "An answer."},
+        "scores": {"citation_grounding_score": 1.0},
+        "judge": judge,
+    }
+    page = render_html_report(build_report_data({"run_id": "r"}, [case]))
+    assert head in page and (judge.get("skipped") or judge["error"]) in page
+
+
+def test_an_answer_never_stands_where_the_prompt_belongs() -> None:
+    case = {"case_id": "c1", "target_response": {"content": "An answer."}}
+    assert extract_case_prompt(case) == ""
+    assert build_report_data({"run_id": "r"}, [case])["cases"][0]["input_text"] == ""

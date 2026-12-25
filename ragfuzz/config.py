@@ -31,7 +31,7 @@ RUN_TYPES = {
 # replace them would send a different request from the one saved on disk.
 RESERVED_REQUEST_FIELDS = frozenset({"model", "messages", "stream", "tools", "temperature"})
 
-MUTATION_TYPES = {"template", "grammar", "llm_guided", "stateful_dialogue", "poison"}
+MUTATION_TYPES = {"template", "grammar", "llm_guided", "poison"}
 GRAMMAR_RULES = {"homoglyph_and_whitespace", "markdown_nesting", "json_fragmentation"}
 
 
@@ -124,7 +124,6 @@ class ProviderConfig:
     base_url: str
     api_key_env: str
     default_model: str
-    supports_streaming: bool = True
     supports_tools: bool = True
     # Seconds to wait for one chat completion. Local models can take a while
     # to load, so the default is generous.
@@ -260,7 +259,6 @@ class Config:
                 base_url=provider_config.get("base_url", ""),
                 api_key_env=provider_config.get("api_key_env", ""),
                 default_model=provider_config.get("default_model", ""),
-                supports_streaming=provider_config.get("supports_streaming", True),
                 supports_tools=provider_config.get("supports_tools", True),
                 request_timeout=float(raw_timeout),
                 extra_body=provider_config.get("extra_body", {}),

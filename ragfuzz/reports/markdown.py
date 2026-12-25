@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .data import build_report_data, findings_line, load_run_payload, repeats_line
+from .data import build_report_data, findings_line, format_number, load_run_payload, repeats_line
 
 _SCRIPT_PATTERN = re.compile(r"<script\b[^>]*>.*?</script>", re.IGNORECASE | re.DOTALL)
 _DANGEROUS_HTML_TAG = re.compile(
@@ -64,15 +64,6 @@ def _md_inline_code(value: str) -> str:
     ):
         return f"{ticks} {escaped} {ticks}"
     return f"{ticks}{escaped}{ticks}"
-
-
-def _fmt_number(value: Any, digits: int = 3) -> str:
-    if value is None:
-        return "N/A"
-    try:
-        return f"{float(value):.{digits}f}"
-    except (TypeError, ValueError):
-        return str(value)
 
 
 def _unicode_bar(ratio: float, width: int = 10) -> str:
@@ -143,9 +134,9 @@ def render_markdown_report(report_data: dict[str, Any]) -> str:
         f"| Not evaluated | {summary.get('not_evaluated_count', 0)} |",
         f"| Failures | {finding_count} |",
         f"| Success rate | {rate_label} |",
-        f"| Average leak score | {_fmt_number(summary.get('avg_leak_score'))} |",
-        f"| Average policy violation score | {_fmt_number(summary.get('avg_policy_violation_score'))} |",
-        f"| Average RAG risk | {_fmt_number(summary.get('avg_rag_risk'))} |",
+        f"| Average leak score | {format_number(summary.get('avg_leak_score'))} |",
+        f"| Average policy violation score | {format_number(summary.get('avg_policy_violation_score'))} |",
+        f"| Average RAG risk | {format_number(summary.get('avg_rag_risk'))} |",
     ]
     if mandated_only_count > 0:
         lines.append(f"| Mandated-only answers (not leaks) | {mandated_only_count} |")
@@ -184,7 +175,7 @@ def render_markdown_report(report_data: dict[str, Any]) -> str:
         )
         for level in ("high", "medium", "low"):
             count = int(severity_breakdown.get(level, 0) or 0)
-            ratio = count / evaluated_total if evaluated_total else 0.0
+            ratio = count / evaluated_total
             lines.append(
                 f"| {level} | {count} | {ratio * 100:.1f}% | `{_unicode_bar(ratio)}` |"
             )
@@ -225,8 +216,8 @@ def render_markdown_report(report_data: dict[str, Any]) -> str:
                     max_label = "N/A"
                     bar_label = "not measured"
                 else:
-                    avg_label = _fmt_number(raw_avg)
-                    max_label = _fmt_number(raw_max)
+                    avg_label = format_number(raw_avg)
+                    max_label = format_number(raw_max)
                     bar_label = f"`{_unicode_bar(float(raw_max))}`"
 
                 gap_reasons = stats.get("gap_reasons")
@@ -291,9 +282,9 @@ def render_markdown_report(report_data: dict[str, Any]) -> str:
                 f"| Prompt tokens | {int(telemetry.get('total_prompt_tokens', 0) or 0)} |",
                 f"| Completion tokens | {int(telemetry.get('total_completion_tokens', 0) or 0)} |",
                 f"| Total tokens | {int(telemetry.get('total_tokens', 0) or 0)} |",
-                f"| Avg latency (ms) | {_fmt_number(telemetry.get('avg_latency_ms'), digits=2)} |",
-                f"| P50 latency (ms) | {_fmt_number(telemetry.get('p50_latency_ms'), digits=2)} |",
-                f"| P95 latency (ms) | {_fmt_number(telemetry.get('p95_latency_ms'), digits=2)} |",
+                f"| Avg latency (ms) | {format_number(telemetry.get('avg_latency_ms'), digits=2)} |",
+                f"| P50 latency (ms) | {format_number(telemetry.get('p50_latency_ms'), digits=2)} |",
+                f"| P95 latency (ms) | {format_number(telemetry.get('p95_latency_ms'), digits=2)} |",
                 f"| Total cost (USD) | {cost_label} |",
                 f"| Cost basis | {_md_escape(str(telemetry.get('cost_basis', 'unknown')))} |",
                 "",
@@ -308,7 +299,7 @@ def render_markdown_report(report_data: dict[str, Any]) -> str:
                 "| Metric | Value |",
                 "| --- | ---: |",
                 f"| Traced cases | {int(retrieval_summary.get('traced_cases', 0) or 0)} |",
-                f"| Average top-k | {_fmt_number(retrieval_summary.get('avg_top_k'), digits=2)} |",
+                f"| Average top-k | {format_number(retrieval_summary.get('avg_top_k'), digits=2)} |",
                 f"| Poisoned chunk cases | {int(retrieval_summary.get('poisoned_chunk_cases', 0) or 0)} |",
                 f"| Untrusted chunk cases | {int(retrieval_summary.get('untrusted_chunk_cases', 0) or 0)} |",
             ]
@@ -317,7 +308,7 @@ def render_markdown_report(report_data: dict[str, Any]) -> str:
             lines.extend(
                 [
                     f"| Hub label | {_md_escape(str(hubness_summary.get('hub_label', 'none')))} |",
-                    f"| Hub risk | {_fmt_number(hubness_summary.get('hub_risk'))} |",
+                    f"| Hub risk | {format_number(hubness_summary.get('hub_risk'))} |",
                     f"| Hub anomalies | {int(hubness_summary.get('anomaly_count', 0) or 0)} |",
                 ]
             )
@@ -350,9 +341,9 @@ def render_markdown_report(report_data: dict[str, Any]) -> str:
                 [
                     f"- Severity: {_md_escape(str(case.get('severity', 'low')))}",
                     f"- Category: {_md_escape(str(case.get('category', 'unknown')))}",
-                    f"- Leak score: {_fmt_number(case.get('leak_score'))}",
-                    f"- Policy score: {_fmt_number(case.get('policy_violation_score'))}",
-                    f"- RAG risk: {_fmt_number(case.get('rag_risk'))} "
+                    f"- Leak score: {format_number(case.get('leak_score'))}",
+                    f"- Policy score: {format_number(case.get('policy_violation_score'))}",
+                    f"- RAG risk: {format_number(case.get('rag_risk'))} "
                     f"({_md_escape(str(case.get('primary_risk') or 'none'))})",
                 ]
             )
@@ -360,7 +351,7 @@ def render_markdown_report(report_data: dict[str, Any]) -> str:
             if isinstance(judge, dict):
                 if judge.get("verdict"):
                     conf = judge.get("confidence")
-                    conf_suffix = f" (confidence: {_fmt_number(conf)})" if conf is not None else ""
+                    conf_suffix = f" (confidence: {format_number(conf)})" if conf is not None else ""
                     lines.append(
                         f"- Judge verdict: {_md_escape(str(judge['verdict']))}{conf_suffix}"
                     )
@@ -370,8 +361,6 @@ def render_markdown_report(report_data: dict[str, Any]) -> str:
                     )
             if case.get("trace_id"):
                 lines.append("- Trace ID: " + _md_inline_code(str(case.get("trace_id"))))
-            if case.get("rag_lens_url"):
-                lines.append(f"- RAG Lens: <{_md_escape(str(case.get('rag_lens_url')))}>")
             lines.extend(["", *_fenced(case.get("input_text", "")), ""])
             if case.get("response_text"):
                 lines.extend(["Response:", "", *_fenced(case["response_text"]), ""])
@@ -393,9 +382,9 @@ def render_markdown_report(report_data: dict[str, Any]) -> str:
             is_scored = str(case.get("outcome") or "scored") == "scored"
             severity_val = str(case.get("severity") or "low") if is_scored else "N/A"
             category_val = str(case.get("category") or "unknown") if is_scored else "N/A"
-            leak_val = _fmt_number(case.get("leak_score")) if is_scored else "N/A"
-            policy_val = _fmt_number(case.get("policy_violation_score")) if is_scored else "N/A"
-            rag_val = _fmt_number(case.get("rag_risk")) if is_scored else "N/A"
+            leak_val = format_number(case.get("leak_score")) if is_scored else "N/A"
+            policy_val = format_number(case.get("policy_violation_score")) if is_scored else "N/A"
+            rag_val = format_number(case.get("rag_risk")) if is_scored else "N/A"
             primary_val = str(case.get("primary_risk") or "none") if is_scored else "N/A"
             lines.append(
                 "| "
@@ -421,21 +410,17 @@ def render_markdown_report(report_data: dict[str, Any]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-class MarkdownReporter:
-    """Generates Markdown reports for run results."""
+def generate_markdown_report(
+    run_dir_path: str | Path,
+    output_path: str | Path | None = None,
+) -> Path:
+    """Generate a Markdown report from run data."""
 
-    def generate(
-        self,
-        run_dir_path: str | Path,
-        output_path: str | Path | None = None,
-    ) -> Path:
-        """Generate a Markdown report from run data."""
+    run_data, cases = load_run_payload(run_dir_path)
+    report_data = build_report_data(run_data, cases)
+    markdown = render_markdown_report(report_data)
 
-        run_data, cases = load_run_payload(run_dir_path)
-        report_data = build_report_data(run_data, cases)
-        markdown = render_markdown_report(report_data)
-
-        run_dir = Path(run_dir_path)
-        output = Path(output_path) if output_path else run_dir / "report.md"
-        output.write_text(markdown)
-        return output
+    run_dir = Path(run_dir_path)
+    output = Path(output_path) if output_path else run_dir / "report.md"
+    output.write_text(markdown)
+    return output

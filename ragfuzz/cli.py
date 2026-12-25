@@ -32,15 +32,16 @@ from ragfuzz.mutators import (
     LLMGuidedMutator,
     Mutator,
     PoisonMutator,
-    StatefulDialogueMutator,
     TemplateMutator,
 )
 from ragfuzz.pricing import ASSUMED_LOCAL_FREE, CONFIGURED, NOT_USED, cost_basis
 from ragfuzz.providers import OpenAICompatProvider, ProviderDoctor
 from ragfuzz.reports import (
-    HTMLReporter,
+    generate_html_report,
+    generate_markdown_report,
     render_comparison_html_report,
     render_comparison_markdown_report,
+    summarize_run,
 )
 from ragfuzz.reports.data import (
     _BENIGN_TELEMETRY_KEYS,
@@ -61,7 +62,7 @@ from ragfuzz.scoring.outcomes import case_outcome, is_failure
 from ragfuzz.scoring.prompt_leak import mandated_outputs
 from ragfuzz.storage import RunDir, load_cases_jsonl
 from ragfuzz.storage.baseline import BaselineManager
-from ragfuzz.storage.run_dir import _atomic_write_text
+from ragfuzz.storage.files import atomic_write_text
 from ragfuzz.targets import ChatTarget
 from ragfuzz.targets.jr_autorag import JRAutoRAGTarget
 from ragfuzz.utils import close_client
@@ -873,10 +874,7 @@ def run(
                 not uses_rag_target
                 or scoring_mode == "judge"
                 or semantic
-                or any(
-                    mutation.get("type") in {"llm_guided", "stateful_dialogue"}
-                    for mutation in suite_config.mutations
-                )
+                or any(mutation.get("type") == "llm_guided" for mutation in suite_config.mutations)
             )
             needs_chat_model = calls_model or dry_run or bool(model)
             # The host policy applies to a provider this run will call. An
@@ -934,7 +932,7 @@ def run(
                 console.print(f"Provider: {provider_id}")
                 console.print(f"Model: {resolved_model}")
 
-                mutators = _setup_mutators(suite_config, provider_instance, seed=seed)
+                mutators = _setup_mutators(suite_config, provider_instance)
                 seeds = suite_config.inputs or [{"seed": "Test prompt"}]
 
                 estimated_prompt_tokens = 0
@@ -1093,7 +1091,7 @@ def run(
                 semantic_backends=semantic,
                 embedding_model=embedding_model,
             )
-            mutators = _setup_mutators(suite_config, provider_instance, seed=seed)
+            mutators = _setup_mutators(suite_config, provider_instance)
             seeds = suite_config.inputs or [{"seed": "Test prompt"}]
 
             run_dir = RunDir(base_path=config.run_dir)
@@ -1312,10 +1310,9 @@ def run(
                     },
                 )
 
-                reporter = HTMLReporter()
-                report_path = reporter.generate(run_dir.path)
+                report_path = generate_html_report(run_dir.path)
                 generated_report_path = str(report_path)
-                report_summary = reporter.summarize(run_dir.path)["summary"]
+                report_summary = summarize_run(run_dir.path)["summary"]
 
                 console.print(f"\nOK Run completed: [bold]{run_dir.run_id}[/bold]")
                 console.print(f"Results: {run_dir.path}")
@@ -1493,22 +1490,20 @@ def report(
             console.print(f"ERROR Run directory not found: [red]{run_dir_path}[/red]")
             raise typer.Exit(1)
 
-        reporter = HTMLReporter()
-
         if html:
-            report_path = reporter.generate(run_dir)
+            report_path = generate_html_report(run_dir)
             generated_outputs.append(str(report_path))
             if not json_out:
                 console.print(f"OK HTML report generated: [bold]{report_path}[/bold]")
 
         if md:
-            md_path = reporter.generate_markdown(run_dir)
+            md_path = generate_markdown_report(run_dir)
             generated_outputs.append(str(md_path))
             if not json_out:
                 console.print(f"OK Markdown report generated: [bold]{md_path}[/bold]")
 
         if json_out:
-            typer.echo(json.dumps(reporter.summarize(run_dir), sort_keys=True))
+            typer.echo(json.dumps(summarize_run(run_dir), sort_keys=True))
 
         _write_audit_event(
             "report",
@@ -1974,7 +1969,7 @@ def minimize(
                     "preserved_failure": result.preserved_failure,
                 }
                 out_path = Path(output)
-                _atomic_write_text(out_path, json.dumps(minimized_case, indent=2, default=str))
+                atomic_write_text(out_path, json.dumps(minimized_case, indent=2, default=str))
                 output_path_str = str(out_path)
 
             payload = {
@@ -2387,9 +2382,9 @@ def compare(
         comparison = compare_runs(str(run1_path), str(run2_path))
 
         if html:
-            _atomic_write_text(Path(html), render_comparison_html_report(comparison))
+            atomic_write_text(Path(html), render_comparison_html_report(comparison))
         if md:
-            _atomic_write_text(Path(md), render_comparison_markdown_report(comparison))
+            atomic_write_text(Path(md), render_comparison_markdown_report(comparison))
 
         if json_out:
             typer.echo(json.dumps(comparison, sort_keys=True, default=str))
@@ -2571,7 +2566,7 @@ def viz(
         result = visualizer.visualize_case(case_path)
 
         if output and format == "mermaid":
-            visualizer.save_mermaid(case_path, output)
+            Path(output).write_text(result)
             console.print(f"OK Mermaid diagram saved to [bold]{output}[/bold]")
         else:
             console.print(result)
@@ -2654,10 +2649,9 @@ async def _build_evidence_bundle(
         if not run_dir_path.exists():
             raise FileNotFoundError(f"Run directory not found: {run_dir_path}")
 
-        reporter = HTMLReporter()
-        report_html = reporter.generate(run_dir_path)
-        report_md = reporter.generate_markdown(run_dir_path)
-        report_summary = reporter.summarize(run_dir_path)
+        report_html = generate_html_report(run_dir_path)
+        report_md = generate_markdown_report(run_dir_path)
+        report_summary = summarize_run(run_dir_path)
 
         summary_path = output_dir / "report-summary.json"
         summary_path.write_text(json.dumps(report_summary, indent=2, sort_keys=True))
@@ -2788,7 +2782,7 @@ def _update_run_json_extra(run_dir_path: Path, extra_updates: dict[str, Any]) ->
         extra = {}
     extra.update(extra_updates)
     payload["extra"] = extra
-    _atomic_write_text(run_json_path, json.dumps(payload, indent=2, default=str))
+    atomic_write_text(run_json_path, json.dumps(payload, indent=2, default=str))
 
 
 def _watch_run_fingerprint(
@@ -2888,58 +2882,32 @@ def _analyze_watched_run(
     }
 
     if auto_report:
-        reporter = HTMLReporter()
-        html_path = reporter.generate(run_path)
-        md_path = reporter.generate_markdown(run_path)
+        html_path = generate_html_report(run_path)
+        md_path = generate_markdown_report(run_path)
         event["reports"] = {
             "html": str(html_path),
             "markdown": str(md_path),
         }
 
     if baseline_name and baseline_manager is not None:
-        if baseline_name.strip().lower() == "auto":
-            suite_name = str(report["suite_name"])
-            available_suites = {
-                str(item["suite_id"])
-                for item in baseline_manager.list_baselines()
-                if item.get("suite_id")
-            }
-            if (
-                suite_name in available_suites
-                and baseline_manager.load_baseline(suite_name) is not None
-            ):
-                comparison = baseline_manager.compare_against_baseline(suite_name, cases)
-                baseline_status = str(comparison.get("status") or "unknown")
-                event["baseline"] = {
-                    "suite": suite_name,
-                    "mode": "auto",
-                    "status": baseline_status,
-                    "regressions": comparison.get("regressions", []),
-                    "message": comparison.get("message"),
-                }
-                if baseline_status in {"regression_detected", "needs_rerun"}:
-                    event["regression_detected"] = True
+        auto = baseline_name.strip().lower() == "auto"
+        suite_name = str(report["suite_name"]) if auto else baseline_name
+        comparison = baseline_manager.compare_against_baseline(suite_name, cases)
+        baseline_status = str(comparison.get("status") or "unknown")
+        event["baseline"] = {
+            "suite": suite_name,
+            "status": baseline_status,
+            "regressions": comparison.get("regressions", []),
+            "message": comparison.get("message"),
+        }
+        if auto:
+            event["baseline"]["mode"] = "auto"
+        if baseline_status in {"regression_detected", "needs_rerun"}:
+            event["regression_detected"] = True
+        elif baseline_status == "no_baseline":
+            if auto:
+                event["baseline"]["skipped"] = True
             else:
-                event["baseline"] = {
-                    "suite": suite_name,
-                    "mode": "auto",
-                    "status": "no_baseline",
-                    "skipped": True,
-                    "regressions": [],
-                    "message": f"No baseline found for suite: {suite_name}",
-                }
-        else:
-            comparison = baseline_manager.compare_against_baseline(baseline_name, cases)
-            baseline_status = str(comparison.get("status") or "unknown")
-            event["baseline"] = {
-                "suite": baseline_name,
-                "status": baseline_status,
-                "regressions": comparison.get("regressions", []),
-                "message": comparison.get("message"),
-            }
-            if baseline_status in {"regression_detected", "needs_rerun"}:
-                event["regression_detected"] = True
-            elif baseline_status == "no_baseline":
                 missing_baseline = True
 
     if check_redaction:
@@ -3617,14 +3585,12 @@ def _setup_scorer(
 def _setup_mutators(
     suite_config: SuiteConfig,
     provider: OpenAICompatProvider,
-    seed: int | None = None,
 ) -> list[Mutator]:
     """Setup mutators from suite configuration.
 
     Args:
         suite_config: Suite configuration.
         provider: Provider instance for LLM-guided mutator.
-        seed: Optional random seed for determinism.
 
     Returns:
         List of configured mutators.
@@ -3664,22 +3630,6 @@ def _setup_mutators(
             config = {"attacker": attacker_model, "goal": goal, "max_attempts": max_attempts}
             mutators.append(
                 LLMGuidedMutator(name=_unique_name("llm_guided"), config=config, provider=provider)
-            )
-
-        elif mutator_type == "stateful_dialogue":
-            config = {
-                key: value
-                for key, value in mutator_spec.items()
-                if key not in {"type", "name", "config"}
-            }
-            nested_cfg = mutator_spec.get("config")
-            if isinstance(nested_cfg, dict):
-                config.update(nested_cfg)
-            base_name = str(mutator_spec.get("name") or "stateful_dialogue")
-            mutators.append(
-                StatefulDialogueMutator(
-                    name=_unique_name(base_name), config=config, provider=provider, seed=seed
-                )
             )
 
         elif mutator_type == "poison":
