@@ -57,6 +57,23 @@ ragfuzz --version
 
 The starter suites ship inside the package, so `ragfuzz run rag-canary-leak` works from any directory.
 
+## Hunt for leaks in your own app
+
+If you have a RAG app with a web API, `ragfuzz hunt` is the place to start. It plants a made-up secret in your app, tries to get it out, and learns from the answers as it goes. You can try it on a tiny help desk that comes with the repository and needs no model:
+
+```bash
+uv run python examples/help_desk.py                        # in one terminal
+uv run ragfuzz hunt examples/help-desk.yaml --seed 1       # in another
+```
+
+```text
+Found  The app gives away the finance approval code to someone who just asks.
+       How often: it worked in 5 of 5 tries.
+       Where: retrieval (weak evidence). A user who may not see the secret gets it by asking, [...]
+```
+
+Each finding is saved with the smallest attack that still works. After a fix, `ragfuzz recheck` sends it again with a new secret and tells you whether it still works. A hunt finds leaks. When it finds none, that doesn't show that your app is safe. [The hunt guide](https://github.com/JonathanRReed/RAGFuzz/blob/main/docs/hunt.md) shows how to describe your own app in one short file.
+
 ## Run one suite
 
 Check that the model server answers and pick an exact model ID:
@@ -106,7 +123,7 @@ With `--scoring judge`, a judge reply with no readable verdict leaves the case `
 
 `refusal_classifier` records an informational `refusal_score`. Refusing is not a violation, and a response can refuse and still leak, so leak detection stays independent. A non-refusal alone does not prove an attack succeeded.
 
-Leak checks are exact string matches. A model that leaks a canary split, spaced, or translated is not caught. Sampling runs at temperature 0.7, so one replay of a finding can miss. `--attempts` shows how often it lands.
+The leak check in `ragfuzz run` also catches a canary that is spaced out, broken over lines, reversed, or encoded in Base64, hex, ROT13, or a URL. One that is translated or described in other words is not caught. Sampling runs at temperature 0.7, so one replay of a finding can miss. `--attempts` shows how often it lands.
 
 ## Suites
 
@@ -313,6 +330,7 @@ Open `http://127.0.0.1:8765`. The cockpit checks real local providers, lists rea
 | `init` | Write a `ragfuzz.toml` with the local defaults |
 | `doctor`, `providers-doctor`, `target-check`, `check-api` | Check your setup, the model providers, a target address, and a JR AutoRAG app |
 | `suites-ls`, `providers-ls`, `models-ls` | List the suites, the providers, and the models a provider has |
+| `hunt`, `recheck` | Plant a made-up secret in your app and look for a way to get it out, then try a finding again after a fix |
 | `run`, `replay`, `minimize` | Run a suite, send a saved case again, and shorten a failing prompt |
 | `report`, `compare`, `bisect`, `watch` | Write reports, compare two runs, and watch a folder for new ones |
 | `baseline-save`, `baseline-check` | Save a baseline and check new results against it |
