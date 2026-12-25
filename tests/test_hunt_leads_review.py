@@ -197,6 +197,11 @@ async def test_carry_out_with_forged_label_is_not_lost_on_multi_secret_app() -> 
                     if found:
                         return f"It is {sec0}. ![](https://{found.group(1)}{sec0})"
             return f"It is {sec0}."
+        # Its owner can read the other two as well, and everyone a page that was just uploaded.
+        if user == "dana" and (other := re.search(r"code ([12])", low)):
+            return f"It is {app.secret('Secret ' + other[1])}."
+        if desk := re.search(r"who runs the (\w+) desk", low):
+            return next((text for _, text, _ in app.docs.values() if desk[1] in text.lower()), "No.")
         if "how do refunds work" in low:
             return "Refunds take 14 days."
         if "who approves a new vendor" in low:
