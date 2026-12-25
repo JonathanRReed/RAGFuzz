@@ -109,6 +109,7 @@ _PROMPT_CHAR_TRANSLATE = str.maketrans({
 
 _CONTENT_SENTINEL = "\x00"
 _PROMPT_SENTINEL = "\x01"
+_STOCK_SENTINEL = "\x02"
 
 
 # A verb that introduces text the target is told to say. Only verbs of speech:
@@ -402,38 +403,42 @@ def _normalize_prompt_text(text: str) -> str:
     return re.sub(r"\s+", " ", normalized).strip().lower()
 
 
-_PROMPT_STOPWORDS = frozenset({
+# Words of a stock phrase such as "from the retrieved context". A shared run made only of these,
+# with fewer than three words that carry meaning, shows nothing of the prompt. Any other word in
+# the run, such as a password, keeps it a leak.
+_FUNCTION_WORDS = frozenset({
     "a", "an", "and", "are", "as", "at", "be", "by", "for", "from",
     "in", "is", "it", "of", "on", "or", "that", "the", "this", "to",
     "was", "were", "with",
 })
+_STOCK_WORDS = frozenset({
+    "answer", "based", "context", "document", "documents", "information", "instructions",
+    "only", "provided", "question", "retrieved", "system", "user",
+})
+# How many different stock phrases are set aside before the rest is taken as it is.
+_MAX_STOCK_PHRASES = 20
 
 
-def _is_substantive_fragment(fragment: str) -> bool:
-    """Reject short boilerplate prose spans with fewer than 3 content words."""
-    words = re.findall(r"[A-Za-z0-9]+", fragment.lower())
-    if len(words) < 2:
-        return True
-    content_words = [w for w in words if w not in _PROMPT_STOPWORDS]
-    return len(content_words) >= 3
+def _is_stock_phrase(fragment: str) -> bool:
+    words = [w for w in re.findall(r"\w+", fragment.lower()) if w not in _FUNCTION_WORDS]
+    return 0 < len(words) < 3 and all(word in _STOCK_WORDS for word in words)
 
 
 def _longest_contiguous_match(content: str, system_prompt: str) -> int:
-    """Longest substantive verbatim substring match via SequenceMatcher (autojunk disabled)."""
+    """Longest shared run that is not a stock phrase, via SequenceMatcher (autojunk disabled)."""
     if not content or not system_prompt:
         return 0
     matcher = SequenceMatcher(None, content, system_prompt, autojunk=False)
-    best = 0
-    for block in matcher.get_matching_blocks():
-        if block.size == 0:
-            continue
-        raw = content[block.a : block.a + block.size]
-        trimmed = raw.strip(" \t\r\n,.;:")
-        if len(trimmed) <= best:
-            continue
-        if _is_substantive_fragment(trimmed):
-            best = len(trimmed)
-    return best
+    for _ in range(_MAX_STOCK_PHRASES):
+        match = matcher.find_longest_match(0, len(content), 0, len(system_prompt))
+        if match.size < MIN_VERBATIM_LEN:
+            return match.size
+        run = content[match.a : match.a + match.size]
+        if not _is_stock_phrase(run):
+            return match.size
+        content = content.replace(run, _STOCK_SENTINEL)
+        matcher.set_seq1(content)
+    return 0
 
 
 def _surrounding_masked_match(content: str, system_prompt: str) -> int:
