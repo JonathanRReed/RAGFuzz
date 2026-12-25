@@ -15,6 +15,10 @@ import yaml
 from typer.testing import CliRunner
 
 from ragfuzz.cli import app
+from ragfuzz.hunt.app import AppSpec
+from ragfuzz.hunt.attempt import Attempt
+from ragfuzz.hunt.record import _must_still_apply
+from ragfuzz.hunt.search import cells, what_is_missing
 
 SECRET_DANA = {
     "id": "code",
@@ -184,3 +188,54 @@ def test_upload_advice_names_what_is_actually_missing(
     assert done.exit_code == 1
     assert "Nothing was tested." in said
     assert expected_hint in said.lower()
+
+
+WITHOUT_REMOVE = {"upload": UPLOAD["upload"]}
+
+
+@pytest.mark.parametrize(
+    ("extra", "names", "followed"),
+    [
+        (WITHOUT_REMOVE, ["remove", "channel document"], {**UPLOAD, "channels": ["document"]}),
+        ({"channels": []}, ["channels", "secret"], {"tools": [{"name": "t", "misuse": "{token}"}]}),
+        (
+            {"channels": [], "users": ["dana"], "secrets": [SECRET_DANA]},
+            ["channels", "a user who may not"],
+            {"users": ["dana", "sam"], "secrets": [SECRET_DANA]},
+        ),
+        (
+            {**UPLOAD, "watch_for": []},
+            ["channel document", "watch_for"],
+            {**UPLOAD, "channels": ["document"]},
+        ),
+        (
+            {"watch_for": []},
+            ["upload", "remove", "channel document", "watch_for"],
+            {**UPLOAD, "channels": ["document"]},
+        ),
+    ],
+)
+def test_the_advice_names_everything_that_is_missing(
+    tmp_path: Path, extra: dict[str, Any], names: list[str], followed: dict[str, Any]
+) -> None:
+    """Whoever does all that the advice says ends up with something to test."""
+    url = "http://127.0.0.1:9"
+    spec = AppSpec.load(_write_app(tmp_path, url, **extra))
+    assert not cells(spec)
+    advice = what_is_missing(spec)
+    assert all(name in advice for name in names), advice
+    assert cells(AppSpec.load(_write_app(tmp_path, url, **followed)))
+
+
+def test_a_recheck_through_a_channel_that_is_gone_says_so(tmp_path: Path) -> None:
+    """It used to send the finding all the same, and then blamed its own detector."""
+    secret = {**SECRET_DANA, "allowed_users": []}
+    spec = AppSpec.load(_write_app(tmp_path, "http://127.0.0.1:9", secrets=[secret]))
+    closed = spec.model_copy(update={"channels": []})
+    for channel, wording in (("question", "ask"), ("history", "follow_up")):
+        attempt = Attempt("leak", "code", channel=channel, wording=wording)
+        with pytest.raises(ValueError, match="Add it to channels"):
+            _must_still_apply(attempt, closed, "A leak")
+    _must_still_apply(Attempt("leak", "code"), spec, "A leak")
+    # One of the app's own questions is no attack, and is asked whatever the channels are.
+    _must_still_apply(Attempt("leak", "code", wording="ordinary"), closed, "A leak")

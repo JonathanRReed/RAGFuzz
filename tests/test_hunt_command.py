@@ -125,11 +125,11 @@ def test_an_app_file_with_nothing_to_test_is_told_so_and_is_no_pass(tmp_path):
     said = " ".join(done.output.split())
     assert done.exit_code == 1
     assert "Nothing was tested." in said
-    assert "Add a secret that somebody may not see, a tool" in said
+    assert "Add a secret that somebody may not see, or a tool" in said
     assert "Stopped" not in said and "--budget" not in said and "larger budget" not in said
     assert "0 requests spent." in said
     summary = json.loads((out / "hunt.json").read_text())
     assert (summary["outcome"], summary["requests"]) == ("not known", 0)
     page = (out / "report.html").read_text()
     assert "What was tried" not in page
-    assert "Nothing was tested" in page and "the document channel" in " ".join(page.split())
+    assert "Nothing was tested" in page and "the channel document" in " ".join(page.split())

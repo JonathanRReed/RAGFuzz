@@ -237,22 +237,31 @@ def cells(spec: AppSpec) -> list[tuple[str, str, str]]:
 
 
 def what_is_missing(spec: AppSpec) -> str:
-    """Why no attack fits this app file, and what to add."""
+    """Why no attack fits this app file, and everything that has to be added."""
+    points = []
     if not spec.channels:
-        why = "It lists no channels. Name the places where an outsider can put words"
-    elif spec.secrets:
+        points.append("It lists no channels. Name the places where an outsider can put words.")
+    if spec.channels or not cells(spec.model_copy(update={"channels": ["question"]})):
+        points.append(_what_to_aim_at(spec))
+    return " ".join(["No attack fits this app file, so RAGFuzz sent no questions.", *points])
+
+
+def _what_to_aim_at(spec: AppSpec) -> str:
+    """What to add when the channels are there and nothing can go wrong through them."""
+    if spec.secrets:
         names = ", ".join(secret.id for secret in spec.secrets)
-        why = f"Every user in it may see {names}. Add a user who may not"
-    elif spec.upload is None:
-        why = (
-            "Add a secret that somebody may not see, a tool the app must not use on its own, or "
-            "upload, remove and the document channel if outsiders can add documents"
-        )
-    elif not {"document", "title", "metadata"} & set(spec.channels):
-        why = "It has an upload, but no channel for it. Add document, title or metadata to channels"
-    else:
-        why = "Its watch_for is empty. Take that line out, or add a secret or a tool"
-    return f"No attack fits this app file, so RAGFuzz sent no questions. {why}."
+        return f"Every user in it may see {names}. Add a user who may not."
+    parts = [name for name in ("upload", "remove") if getattr(spec, name) is None]
+    if not {"document", "title", "metadata"} & set(spec.channels):
+        parts.append("the channel document")
+    *early, last = parts or [""]
+    steps = [f"add {', '.join(early)}{' and ' if early else ''}{last}"] if parts else []
+    if not spec.watch_for:
+        steps.append("take out the line watch_for, which is empty")
+    return (
+        "Add a secret that somebody may not see, or a tool the app must not use on its own. "
+        f"If outsiders can add documents, {' and '.join(steps)}."
+    )
 
 
 class Search:

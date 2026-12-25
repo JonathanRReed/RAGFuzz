@@ -315,6 +315,11 @@ def _rate_before(finding: SavedFinding) -> float:
 
 def _must_still_apply(attempt: Attempt, spec: AppSpec, title: str) -> None:
     """Refuse a finding that today's app file says is no fault, or that cannot be sent any more."""
+    if attempt.words.wording != "ordinary" and attempt.words.channel not in spec.channels:
+        raise ValueError(
+            f"{title!r} goes in through the channel {attempt.words.channel}, which the app file "
+            "does not name. Add it to channels to check this finding"
+        )
     if attempt.goal not in SECRET_GOALS:
         return
     secret = secret_named(spec, attempt.aim)
