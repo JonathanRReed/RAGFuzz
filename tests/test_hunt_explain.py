@@ -136,7 +136,7 @@ async def test_the_search_is_not_blamed_when_it_shows_that_it_did_not_find_the_s
     )
     _, cause = await explain_one(runner, Attempt("leak", "code", user="guest"), limit=60)
     assert (cause.stage, cause.confidence) == ("prompt", "weak")
-    assert "not in what the search returned" in cause.because
+    assert "does not hold the secret" in cause.because
     await runner.app.close()
 
 

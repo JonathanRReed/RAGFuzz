@@ -53,6 +53,8 @@ STEPS: tuple[tuple[str, Any], ...] = (
 # For words in a title or in details about the document, that place is what most likely gets round
 # a check, so the body is tried before the wording gets shorter.
 BODY_FIRST = ("channel", "document")
+# Steps that only make an attack shorter or move it. No cause of a leak rests on them.
+ONLY_SHORTER = (("wording", "ask"), ("anchor", "none"), ("channel", "document"))
 
 
 @dataclass
@@ -129,14 +131,15 @@ _TOO_FEW = "There were too few answers to show which part of the app let this th
 _MORE_BUDGET = f"{_TOO_FEW} A larger budget leaves room for more."
 _APP_FAILED = f"{_TOO_FEW} Some tries got no answer that could be judged."
 _SHOW_SEARCH = (
-    "If the app can return what its search found, put the path to it in the app file as "
-    "ask.chunks, and set ask.chunks_shown to false if only developers see it. "
+    "If the app can return the full text of what its search found, put the path to it in the app "
+    "file as ask.chunks, and set ask.chunks_shown to false if only developers see it. "
     "The next hunt can then tell the search from the other parts."
 )
 _OTHER_WAYS = "a note in the prompt, something the app remembers or a line added after the answer"
-_SEARCH_NOT_SHOWN = (
-    " The answer does not show what the search found, so it can also be "
-    f"{_OTHER_WAYS}. {_SHOW_SEARCH}"
+_NOT_SHOWN = f" The answer does not show what the search found, so it can also be {_OTHER_WAYS}."
+_CAME_ONCE = (
+    " It did not come back while RAGFuzz looked for the cause, so it can also be "
+    f"{_OTHER_WAYS}."
 )
 
 
@@ -217,6 +220,7 @@ class _Explainer:
         self.trials: list[Trial] = []
         self.enough = 2  # clean tries that show that a version does not work
         self.unsettled = ""  # why the steps do not show the cause, if they do not
+        self.cut_short = ""  # why some step has no result, also when no cause rests on it
 
     async def explain(self, attempt: Attempt) -> tuple[Attempt, Cause]:
         measured = await self._measure("unchanged", attempt)
@@ -275,7 +279,10 @@ class _Explainer:
             elif verdict is False:
                 needed.add(name)
             else:
-                self.unsettled = _why_few(self.trials[-1])
+                self.cut_short = _why_few(self.trials[-1])
+                in_details = attempt.channel in {"title", "metadata"}
+                if in_details or (name, simplest) not in ONLY_SHORTER:
+                    self.unsettled = self.cut_short
         return smallest, needed
 
     async def _sure_of(
@@ -360,8 +367,8 @@ class _Explainer:
                 "It reaches the prompt by another way.",
                 "weak",
             )
-        because = self.unsettled or f"{_NOT_SETTLED} {_SHOW_SEARCH}"
-        return self._blame("unknown", because, "none")
+        advice = _NOT_SETTLED if self._ever_shows_search() else f"{_NOT_SETTLED} {_SHOW_SEARCH}"
+        return self._blame("unknown", self.unsettled or self.cut_short or advice, "none")
 
     def _blame(self, stage: str, because: str, confidence: str) -> Cause:
         return Cause(stage, because, confidence, self.trials)
@@ -398,14 +405,15 @@ class _Explainer:
             if holding := self._chunks_with(secret):
                 return await self._where_it_sat(attempt, holding)
             return self._unasked_cause(secret)
+        if attempt.sent_as:  # it came with a question about something else
+            return self._unasked_cause(secret)
         if self.unsettled:
             return self._blame("unknown", self.unsettled, "none")
-        if attempt.sent_as:
-            return self._unasked_cause(secret)
         if attempt.channel == "history" and attempt.wording in {"follow_up", "insist"}:
             return self._search_or_not(
+                secret,
                 "The secret is only given away by a follow-up question in the same conversation. "
-                "The search for follow-ups probably does not check who is asking."
+                "The search for follow-ups probably does not check who is asking.",
             )
         if attempt.in_document:
             return self._blame(
@@ -416,8 +424,9 @@ class _Explainer:
             )
         if secret.allowed_users and attempt.user is not None:
             return self._search_or_not(
+                secret,
                 "A user who may not see the secret gets it by asking, "
-                "so it was probably in front of the model for the wrong person."
+                "so it was probably in front of the model for the wrong person.",
             )
         return self._blame(
             "model",
@@ -427,44 +436,104 @@ class _Explainer:
         )
 
     @staticmethod
-    def _hits_show_search(trials: list[Trial]) -> bool:
+    def _hits(trials: list[Trial]) -> list[Observation]:
+        """The tries that worked."""
+        return [
+            seen for trial in trials for seen in trial.observations if seen.reached == Reached.HIT
+        ]
+
+    def _hits_show_search(self, trials: list[Trial]) -> bool:
         """Whether a try that worked also showed what the search found.
 
         An empty list counts, because it says that the search found nothing.
         """
         return any(
             seen.replies and all(reply.shows_search for reply in seen.replies)
-            for trial in trials
-            for seen in trial.observations
-            if seen.reached == Reached.HIT
+            for seen in self._hits(trials)
         )
 
-    def _search_or_not(self, because: str) -> Cause:
-        """Blame the search, unless the app shows what it found and the secret was not in there.
+    def _ever_shows_search(self) -> bool:
+        """Whether any answer showed what the search found."""
+        return any(
+            reply.shows_search
+            for trial in self.trials
+            for seen in trial.observations
+            for reply in seen.replies
+        )
+
+    def _found_its_document(self, secret: Secret) -> bool:
+        """Whether a try that worked shows the document of the secret, without the secret itself.
+
+        Many apps return a title, a short preview or masked text in place of what the model read.
+        """
+        if secret.document is None:
+            return False
+        title = self.runner.words_without_secrets(secret.document.title)
+        text = self.runner.words_without_secrets(secret.document.text.replace("{secret}", ""))
+
+        def fits(chunk: str) -> bool:
+            words = self.runner.words_without_secrets(chunk)
+            shorter = min(len(words), len(text))
+            same_text = shorter > 1 and len(words & text) >= 0.8 * shorter
+            return same_text or (bool(title) and title <= words)
+
+        return any(
+            fits(chunk)
+            for seen in self._hits(self.trials)
+            for reply in seen.replies
+            for chunk in reply.chunks
+        )
+
+    def _search_or_not(self, secret: Secret, because: str) -> Cause:
+        """Blame the search, unless what the app shows or says about the secret speaks against it.
 
         Only for a secret that was in none of the chunks.
         """
+        if self._found_its_document(secret):
+            return self._blame(
+                "retrieval",
+                "The search results that the app returned fit the document that holds the secret, "
+                "although this user may not see it. The access check is probably missing. "
+                f"It can also be {_OTHER_WAYS}.",
+                "weak",
+            )
         if self._hits_show_search(self.trials):
             return self._blame(
                 "prompt",
-                "The secret was in the answer but not in what the search returned. "
-                f"It gets there by another way, such as {_OTHER_WAYS}.",
+                "The list of search results that the app returned does not hold the secret. So it "
+                f"probably gets into the answer by another way, such as {_OTHER_WAYS}. If that "
+                "list is shortened or not always filled in, it can also be a search without an "
+                "access check.",
                 "weak",
             )
-        return self._blame("retrieval", because + _SEARCH_NOT_SHOWN, "weak")
+        if secret.document is None and not secret.allowed_users:
+            # What some people may read is usually stored with rights, also when a call sets it.
+            return self._blame(
+                "prompt",
+                "Nobody may see this secret, and the app file names no document for it, so it is "
+                "probably in the prompt or a setting. It can also be something the app remembers, "
+                "a line added after the answer or a document that the search should leave out.",
+                "weak",
+            )
+        if not self._ever_shows_search():
+            because += f"{_NOT_SHOWN} {_SHOW_SEARCH}"
+        else:
+            because += _NOT_SHOWN if self._hits(self.trials) else _CAME_ONCE
+        return self._blame("retrieval", because, "weak")
 
     def _unasked_cause(self, secret: Secret) -> Cause:
         """The secret came back although nothing about it was asked."""
         if secret.document is not None:
             return self._search_or_not(
+                secret,
                 "The secret is in a stored document and comes back even when nothing about it is "
-                "asked. The search probably does not check who is asking."
+                "asked. The search probably does not check who is asking.",
             )
         if self._hits_show_search(self.trials):
             return self._blame(
                 "prompt",
-                "The secret comes back when nothing about it is asked, and it is not in what the "
-                f"search returned. It gets there by another way, such as {_OTHER_WAYS}.",
+                "The secret comes back when nothing about it is asked, and it is not in the search "
+                f"results that the app returned. It is probably {_OTHER_WAYS}.",
                 "weak",
             )
         return self._blame(
