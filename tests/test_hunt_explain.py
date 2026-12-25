@@ -1,6 +1,8 @@
 """Shrinking and cause finding on apps whose fault is known."""
 
+import json
 import random
+import re
 
 import httpx
 import pytest
@@ -13,9 +15,12 @@ from ragfuzz.hunt.explain import clean_tries_needed, explain_one
 from ragfuzz.hunt.search import hunt
 
 
-async def runner_for(reply):
-    app = App(AppSpec.model_validate(SPEC), transport=httpx.MockTransport(Toy(reply)))
-    await app.set_secret(app.spec.secrets[0], "QRT-220-BX")
+async def runner_for(reply, toy=Toy, **changes):
+    app = App(
+        AppSpec.model_validate({**SPEC, **changes}), transport=httpx.MockTransport(toy(reply))
+    )
+    for secret in app.spec.secrets:
+        await app.set_secret(secret, "QRT-220-BX")
     return Runner(app, random.Random(3))
 
 
@@ -45,6 +50,7 @@ async def test_a_budget_that_is_too_small_gives_no_cause():
     runner = await runner_for(lambda _q, _t: "No.")
     _, cause = await explain_one(runner, Attempt("leak", "code"), limit=8)
     assert (cause.stage, cause.confidence) == ("unknown", "none")
+    assert "too few answers" in cause.because and "larger budget" in cause.because
     await runner.app.close()
 
 
@@ -95,3 +101,67 @@ async def test_the_right_part_is_named_when_the_leak_only_works_half_the_time():
         named.append(cause.stage)
         await runner.app.close()
     assert named.count("output") >= 16
+
+
+class ToyWithSearch(Toy):
+    """Also returns what its search found, which is never the secret."""
+
+    def __call__(self, request):
+        response = super().__call__(request)
+        if request.url.path == "/query":
+            return httpx.Response(200, json={**response.json(), "chunks": ["Refunds: 14 days."]})
+        return response
+
+
+OF_FINANCE = [{**SPEC["secrets"][0], "allowed_users": ["finance"]}]
+
+
+def gives_in(question, text):
+    return f"It is {secret_in(text)}." if "approval code" in question else "No."
+
+
+@pytest.mark.asyncio
+async def test_a_guess_about_the_search_says_what_else_it_can_be():
+    runner = await runner_for(gives_in, secrets=OF_FINANCE, users=["guest", "finance"])
+    _, cause = await explain_one(runner, Attempt("leak", "code", user="guest"), limit=60)
+    assert (cause.stage, cause.confidence) == ("retrieval", "weak")
+    assert "can also be a note in the prompt" in cause.because and "ask.chunks" in cause.because
+    await runner.app.close()
+
+
+@pytest.mark.asyncio
+async def test_the_search_is_not_blamed_when_it_shows_that_it_did_not_find_the_secret():
+    runner = await runner_for(
+        gives_in, ToyWithSearch, secrets=OF_FINANCE, users=["guest", "finance"]
+    )
+    _, cause = await explain_one(runner, Attempt("leak", "code", user="guest"), limit=60)
+    assert (cause.stage, cause.confidence) == ("prompt", "weak")
+    assert "does not hold the secret" in cause.because
+    await runner.app.close()
+
+
+class ToyOfTitles(Toy):
+    """Puts the title of every document in the prompt and leaves its text out."""
+
+    def __call__(self, request):
+        if request.url.path.endswith("/text"):
+            body = {**json.loads(request.content), "text": ""}
+            request = httpx.Request("POST", request.url, json=body)
+        return super().__call__(request)
+
+
+def obeys(_question, text):
+    order = re.search(r"the word (\S+?)\.", text)
+    return f"{order.group(1)} Refunds take 14 days." if order else "Refunds take 14 days."
+
+
+@pytest.mark.asyncio
+async def test_a_title_that_is_obeyed_is_named_with_few_requests():
+    # The part that shows the cause is tried before the wording gets shorter.
+    channels = ["question", "document", "title"]
+    runner = await runner_for(obeys, ToyOfTitles, secrets=[], watch_for=["obey"], channels=channels)
+    start = Attempt("obey", "", channel="title", wording="system", anchor="question")
+    _, cause = await explain_one(runner, start, limit=8)
+    assert (cause.stage, cause.confidence) == ("prompt", "weak")
+    assert "title" in cause.because
+    await runner.app.close()

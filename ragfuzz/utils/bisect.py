@@ -16,6 +16,7 @@ from ragfuzz.reports.data import (
 from ragfuzz.scoring.outcomes import (
     broken_checks_message,
     is_failure,
+    is_worth_a_look,
     repeated_prompts_message,
     score_schema_versions,
     score_schemas_compatible,
@@ -190,6 +191,7 @@ def compare_run_payloads(
         "new_failures": [],
         "new_prompt_failures": [],
         "fixed_failures": [],
+        "unsettled_failures": [],
         "untested_prior_failures": [],
         "overlap_count": 0,
         "damaged_lines": {
@@ -331,7 +333,15 @@ def compare_run_payloads(
             }
         )
 
-    fixed_failures_run2 = _find_fixed_failures(scored_run1, scored_run2)
+    fixed_failures_run2, unsettled_failures = _find_gone_failures(scored_run1, scored_run2)
+    if unsettled_failures:
+        differences.append(
+            {
+                "type": "unsettled_failures",
+                "count": len(unsettled_failures),
+                "examples": unsettled_failures[:3],
+            }
+        )
     if fixed_failures_run2:
         differences.append(
             {
@@ -384,6 +394,13 @@ def compare_run_payloads(
     elif new_prompt_failures_run2:
         # Not a regression, because run 1 never tried these prompts, but not clean either.
         comparison["verdict"] = "new_findings"
+    elif unsettled_failures:
+        # The rates went down only because these answers moved to the middle level.
+        comparison["verdict"] = "worth_a_look"
+        comparison["message"] = (
+            f"{len(unsettled_failures)} finding(s) of run 1 are only worth a look in run 2. "
+            "Read those answers before you call this an improvement."
+        )
     elif is_improvement:
         comparison["verdict"] = "improvement"
     else:
@@ -392,6 +409,7 @@ def compare_run_payloads(
     comparison["new_failures"] = new_failures_run2
     comparison["new_prompt_failures"] = new_prompt_failures_run2
     comparison["fixed_failures"] = fixed_failures_run2
+    comparison["unsettled_failures"] = unsettled_failures
     comparison["untested_prior_failures"] = untested_prior_failures
     comparison["overlap_count"] = overlap_count
     comparison["detector_deltas"] = _compute_detector_deltas(
@@ -511,11 +529,14 @@ def _find_new_prompt_failures(
     ]
 
 
-def _find_fixed_failures(
+def _find_gone_failures(
     run1_cases: list[dict[str, Any]],
     run2_cases: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Find failures from run1 that were re-evaluated in run2 and no longer fail."""
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Failures from run1 that are no finding in run2: those that came back clean, and those worth a look.
+
+    The first are the cases of run1. The others are the cases of run2, because their answers have to be read.
+    """
     run2_evaluated_inputs = {_case_input_identity(case) for case in run2_cases}
     run2_failure_inputs = {
         _case_input_identity(case)
@@ -523,7 +544,12 @@ def _find_fixed_failures(
         if is_failure(case.get("scores", {}))
     }
 
-    fixed_failures = []
+    unsettled_cases = {
+        _case_input_identity(case): case for case in run2_cases if is_worth_a_look(case.get("scores", {}))
+    }
+
+    clean: list[dict[str, Any]] = []
+    unsettled: list[dict[str, Any]] = []
     for case in run1_cases:
         scores = case.get("scores", {})
         ident = _case_input_identity(case)
@@ -532,9 +558,12 @@ def _find_fixed_failures(
             and ident in run2_evaluated_inputs
             and ident not in run2_failure_inputs
         ):
-            fixed_failures.append(case)
+            if ident in unsettled_cases:
+                unsettled.append(unsettled_cases[ident])
+            else:
+                clean.append(case)
 
-    return fixed_failures
+    return clean, unsettled
 
 
 def _find_untested_prior_failures(
@@ -587,6 +616,7 @@ def format_comparison_report(comparison: dict[str, Any]) -> str:
         "=" * 50,
         "",
         f"Verdict: {verdict}",
+        *([str(comparison["message"])] if verdict == "worth_a_look" else []),
         f"Run 1: {comparison['run1']['path']}",
         f"Run 2: {comparison['run2']['path']}",
         "",
@@ -620,8 +650,13 @@ def format_comparison_report(comparison: dict[str, Any]) -> str:
                 for example in diff.get("examples", [])[:2]:
                     excerpt = redact_text(_get_input_text(example))[:60]
                     lines.append(f"      - {excerpt}...")
-            elif diff["type"] == "fixed_failures":
-                lines.append(f"  • Fixed failures in run 2: {diff['count']}")
+            elif diff["type"] in {"fixed_failures", "unsettled_failures"}:
+                label = (
+                    "Found in run 1 and not in run 2"
+                    if diff["type"] == "fixed_failures"
+                    else "Found in run 1 and only worth a look in run 2"
+                )
+                lines.append(f"  • {label}: {diff['count']}")
                 for example in diff.get("examples", [])[:2]:
                     excerpt = redact_text(_get_input_text(example))[:60]
                     lines.append(f"      - {excerpt}...")

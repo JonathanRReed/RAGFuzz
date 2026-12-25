@@ -1889,7 +1889,7 @@
                 ? "bad"
                 : verdict === "improvement"
                   ? "good"
-                  : verdict === "needs_rerun"
+                  : verdict === "needs_rerun" || verdict === "worth_a_look"
                     ? "warn"
                     : "good";
         const verdictGlyph =
@@ -2064,14 +2064,37 @@
                 fragments.push(newPromptSection);
             }
 
+            const unsettled = Array.isArray(data.unsettled_failures) ? data.unsettled_failures : [];
+            if (unsettled.length) {
+                const list = el("div", { className: "compare-case-list" });
+                unsettled.slice(0, 5).forEach((item) => {
+                    const row = el("div", { className: "compare-case-item" });
+                    row.append(
+                        el("code", { text: item.case_id || "case" }),
+                        el("p", { text: extractCasePrompt(item).slice(0, 220) || "(no prompt recorded)" }),
+                    );
+                    list.append(row);
+                });
+                const unsettledSection = el("section", { className: "compare-diff-section" });
+                unsettledSection.append(
+                    el("h3", { text: `Found before, worth a look now (${unsettled.length})` }),
+                    el("p", {
+                        className: "panel-subtitle",
+                        text: "The check could not clear these answers, so somebody has to read them.",
+                    }),
+                    list,
+                );
+                fragments.push(unsettledSection);
+            }
+
             const fixedSection = el("section", { className: "compare-diff-section" });
             fixedSection.append(
                 el("h3", {
-                    text: `Fixed failures (${fixedDiff ? fixedDiff.count : fixedExamples.length})`,
+                    text: `Not found again (${fixedDiff ? fixedDiff.count : fixedExamples.length})`,
                 }),
             );
             if (!fixedExamples.length) {
-                fixedSection.append(el("p", { className: "panel-subtitle", text: "No failures resolved between these runs." }));
+                fixedSection.append(el("p", { className: "panel-subtitle", text: "Every failure of the base run came back or is listed above." }));
             } else {
                 const list = el("div", { className: "compare-case-list" });
                 fixedExamples.slice(0, 5).forEach((item) => {

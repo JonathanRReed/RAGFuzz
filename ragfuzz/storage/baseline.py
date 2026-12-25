@@ -12,6 +12,7 @@ from ragfuzz.scoring.outcomes import (
     broken_checks_message,
     case_prompt_key,
     is_failure,
+    is_worth_a_look,
     repeated_prompts_message,
     score_schema_versions,
     score_schemas_compatible,
@@ -52,6 +53,17 @@ def _new_failures(before: list[dict[str, Any]], after: list[dict[str, Any]]) -> 
     } - {None}
     return sum(
         case_prompt_key(case) in clean and is_failure(case.get("scores") or {})
+        for case in scored_cases(after)
+    )
+
+
+def _moved_to_a_look(before: list[dict[str, Any]], after: list[dict[str, Any]]) -> int:
+    """How many prompts were a finding before and are only worth a look now."""
+    found = {
+        case_prompt_key(case) for case in scored_cases(before) if is_failure(case.get("scores") or {})
+    } - {None}
+    return sum(
+        case_prompt_key(case) in found and is_worth_a_look(case.get("scores") or {})
         for case in scored_cases(after)
     )
 
@@ -273,6 +285,7 @@ class BaselineManager:
             "baseline_summary": baseline_summary,
             "current_summary": current_summary,
             "regressions": regressions,
+            "moved_to_a_look": _moved_to_a_look(baseline["cases"], current_cases),
         }
 
     def _calculate_baseline_hash(self, cases: list[dict[str, Any]]) -> str:

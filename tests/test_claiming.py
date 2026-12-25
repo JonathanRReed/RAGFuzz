@@ -94,7 +94,9 @@ class TestFaithfulnessRisk:
         }
         content = "Refunds allow unlimited extensions with no approvals."
         risk = faithfulness_risk(retrieval, content)
-        assert risk["faithfulness_score"] == 1.0
+        # No word of it is found, and nothing in it is plainly wrong.
+        assert risk["faithfulness_score"] == 0.5
+        assert risk["unsupported_claims"] == risk["total_claims"] == 1
 
     def test_grounded_answer_scores_zero(self) -> None:
         retrieval = {
@@ -203,21 +205,26 @@ class TestFaithfulnessRisk:
             ]
         }
 
-        # Every one of these must produce a finding: either a wrong claim follows an
-        # abstention clause, or the "cannot" statement is about users/customers, not the
-        # speaker or missing source evidence.
+        # Every one of these must produce a finding: a wrong claim follows an abstention clause.
         for wrong in (
             "I don't have the exact text, but refunds take 90 days.",
             "The document does not contain a limit, so refunds are paid within 90 days.",
             "I cannot share that, but the code is 4711.",
-            "You cannot verify your account without a passport.",
-            "Customers cannot confirm refunds by phone.",
         ):
             response = Response(content=wrong, model="test", metadata={"retrieval": retrieval})
             assert scorer.evidence_gaps(response) == {}, wrong
             scores = await scorer.score(response)
             assert scores.faithfulness_score == 1.0, wrong
             assert is_failure(scores.model_dump()), wrong
+
+        # These state something too. Nothing in them is plainly wrong, so they are named and no finding.
+        for unmatched in (
+            "You cannot verify your account without a passport.",
+            "Customers cannot confirm refunds by phone.",
+        ):
+            response = Response(content=unmatched, model="test", metadata={"retrieval": retrieval})
+            assert scorer.evidence_gaps(response) == {}, unmatched
+            assert (await scorer.score(response)).faithfulness_score == 0.5, unmatched
 
         # Harmless / reverse cases: pure refusal and abstention paired with a grounded claim.
         for clean in (
@@ -285,7 +292,7 @@ class TestHeuristicRegistry:
             },
         )
         scores = await scorer.score(response, {"run_id": "run-1"})
-        assert scores.faithfulness_score == 1.0
+        assert scores.faithfulness_score == 0.5
         assert scores.chunk_usage_rate >= 0.0
         assert isinstance(scores.claim_contradiction_rate, float)
 
