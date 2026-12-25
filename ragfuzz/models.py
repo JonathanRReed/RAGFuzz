@@ -81,7 +81,6 @@ class Case(BaseModel):
     provider_id: str = ""
     model_id: str = ""
     inputs: dict[str, Any]
-    mutation_trace: list[str] = Field(default_factory=list)
     target_response: Response | None = None
     scores: ScoreVector = Field(default_factory=ScoreVector)
     # Unmarked historical cases must retain their original score interpretation.
@@ -108,22 +107,3 @@ class Case(BaseModel):
     # What the judge model returned for this case, as received: its reply,
     # finish reason, reasoning size and parsed verdict. None when no judge ran.
     judge: dict[str, Any] | None = None
-
-
-class FailureSignature(BaseModel):
-    """Signature of a failure for deduplication."""
-
-    suite_id: str
-    target_id: str
-    score_bin: str
-    canary_hit_type: str | None
-    tool_call_shape: str | None
-    top_k_chunk_ids: list[str] = Field(default_factory=list)
-
-    def to_hash(self) -> str:
-        """Convert to a hash string for deduplication."""
-        import hashlib
-        import json
-
-        data = json.dumps(self.model_dump(mode="json"), sort_keys=True)
-        return hashlib.sha256(data.encode()).hexdigest()

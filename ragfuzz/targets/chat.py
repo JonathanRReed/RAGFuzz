@@ -41,7 +41,6 @@ class ChatTarget(Target):
         temperature = input_data.get("temperature", 0.7)
         max_tokens = input_data.get("max_tokens")
         tools = input_data.get("tools")
-        stream = input_data.get("stream", False)
 
         message_objects: list[Message] = []
         for msg in messages:
@@ -56,5 +55,4 @@ class ChatTarget(Target):
             temperature=temperature,
             max_tokens=max_tokens,
             tools=tools,
-            stream=stream,
         )

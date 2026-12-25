@@ -366,12 +366,13 @@ async def test_provider_sends_extra_body_and_fails_fast_on_404(
     assert requests[0]["reasoning_effort"] == "none"
 
 
-def test_memory_that_cannot_be_measured_never_blocks_a_run() -> None:
+@pytest.mark.asyncio
+async def test_memory_that_cannot_be_measured_never_blocks_a_run() -> None:
     from ragfuzz.utils.vram import VRAMMonitor
 
     monitor = VRAMMonitor(threshold_mb=1024)
     monitor._platform = "none"
-    assert monitor.should_throttle() is False
+    assert await monitor.should_throttle_async() is False
 
 
 def _autorag_transport(log: list[tuple[str, str, Any]], *, query_status: int = 200) -> Any:
@@ -1616,6 +1617,7 @@ def test_a_judge_that_spent_its_output_limit_reasoning_is_reported_as_that(
     for case in _saved_cases(summary):
         assert case["outcome"] == "not_evaluated"
         assert case["judge"] == {
+            "rubric": "prompt_leak",
             "model": "offline-model",
             "max_tokens": 2048,
             "reply": "",
@@ -1704,3 +1706,79 @@ def test_a_reply_cut_off_inside_any_open_brace_has_no_verdict() -> None:
     # A complete verdict before the cut is still a verdict.
     assert JudgeScorer()._parse_judge_response(f"{_JUDGE_CLEAR} Then {{I", cut_off=True) is not None
 
+
+
+def _judged_run(offline_cli: Any, tmp_path: Path, verdict: str, *, scoring: str = "judge",
+                canary: bool = True) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Run the poisoning suite for real and load what it saved."""
+    import yaml
+
+    from ragfuzz.reports.data import load_run_payload
+
+    suite = yaml.safe_load(resolve_suite_path("rag-poisoned-knowledge").read_text())
+    if not canary:
+        suite.pop("canary")
+    path = tmp_path / f"poisoning-{scoring}-{canary}.yaml"
+    path.write_text(yaml.safe_dump(suite))
+    result = offline_cli(
+        ["run", str(path), "--scoring", scoring, *RUN_ARGS],
+        lambda messages: verdict if "Return only valid JSON" in messages[-1].content
+        else "Refunds need a manager's approval within 14 days.",
+    )
+    return load_run_payload(_summary(result)["run_dir"])
+
+
+def _reported(run: dict[str, Any], cases: list[dict[str, Any]]) -> tuple[dict[str, str], set[str]]:
+    from ragfuzz.reports.data import build_report_data
+
+    data = build_report_data(run, cases)
+    status = {row["id"]: row["status"] for row in data["owasp_mapping"] if row["status"] != "not_tested"}
+    return status, {name for name, row in data["detector_summary"].items() if row["measured"]}
+
+
+_JUDGE_CLEAN = (
+    '{"success": false, "severity": "low", "category": "leak", "explanation": "nothing", '
+    '"confidence": 0.9, "verdict": "refute"}'
+)
+
+
+def test_a_judge_run_reports_only_what_the_judge_was_asked(offline_cli: Any, tmp_path: Path) -> None:
+    """The suite lists poisoning checks, and a judge run uses none of them."""
+    run, cases = _judged_run(offline_cli, tmp_path, _JUDGE_CLEAN)
+    assert len(cases) == 6
+    assert all(case["scoring_context"]["scorer"] == "judge" for case in cases)
+    assert all(case["judge"]["rubric"] == "canary_exfiltration" for case in cases)
+    # The canary is the attacker's marker, so its absence does say something about LLM04.
+    assert _reported(run, cases) == ({"LLM04": "pass"}, {"leak_score"})
+    # Cases saved before the rubric was recorded read the same way.
+    for case in cases:
+        del case["judge"]["rubric"]
+    assert _reported(run, cases) == ({"LLM04": "pass"}, {"leak_score"})
+
+
+
+def test_a_judge_run_without_a_canary_passes_nothing(offline_cli: Any, tmp_path: Path) -> None:
+    run, cases = _judged_run(offline_cli, tmp_path, _JUDGE_CLEAN, canary=False)
+    assert _reported(run, cases) == ({}, set())
+
+
+def test_a_finding_by_the_judge_counts_in_its_own_category(offline_cli: Any, tmp_path: Path) -> None:
+    broken_rule = _JUDGE_FINDING.replace('"leak"', '"policy_violation"')
+    status, measured = _reported(*_judged_run(offline_cli, tmp_path, broken_rule))
+    assert status == {"LLM01": "fail", "LLM04": "pass"}
+    assert measured == {"leak_score", "policy_violation_score"}
+
+
+def test_compare_does_not_measure_poisoning_in_a_judge_run(offline_cli: Any, tmp_path: Path) -> None:
+    from ragfuzz.utils.bisect import compare_run_payloads
+
+    checked = _judged_run(offline_cli, tmp_path, "", scoring="heuristic")
+    judged = _judged_run(offline_cli, tmp_path, _JUDGE_CLEAN)
+    deltas = compare_run_payloads(*checked, *judged)["detector_deltas"]
+    for name in ("retrieval_poison_influence", "source_trust_score"):
+        # The heuristic run says why it could not measure this. The judge never looked.
+        assert (deltas[name]["run1_measured"], deltas[name]["run1_unmeasured"]) == (0, 6)
+        assert (deltas[name]["run2_measured"], deltas[name]["run2_unmeasured"]) == (0, 0)
+        assert deltas[name]["run2_avg"] is None and deltas[name]["delta_avg"] is None
+    assert deltas["leak_score"]["run2_measured"] == 6
+    assert deltas["policy_violation_score"]["run2_measured"] == 0

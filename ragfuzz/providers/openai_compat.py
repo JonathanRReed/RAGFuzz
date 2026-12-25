@@ -79,16 +79,12 @@ class OpenAICompatProvider(Provider):
         provider_id: str,
         base_url: str,
         api_key: str | None = None,
-        default_headers: dict[str, str] | None = None,
-        max_retries: int = 3,
         default_model: str | None = None,
         request_timeout: float = 120.0,
         extra_body: dict[str, Any] | None = None,
     ):
         """Initialize the OpenAI-compatible provider."""
         super().__init__(provider_id, base_url, api_key)
-        self.default_headers = default_headers or {}
-        self._max_retries = max(1, int(max_retries))
         self._supports_streaming = True
         self._supports_tools = True
         self._max_context_estimate = 4096
@@ -105,7 +101,6 @@ class OpenAICompatProvider(Provider):
             headers["Content-Type"] = "application/json"
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
-        headers.update(self.default_headers)
         return headers
 
     def _meter(self, usage: Any, sent_chars: int, received_chars: int) -> None:
@@ -174,15 +169,12 @@ class OpenAICompatProvider(Provider):
         temperature: float = 0.7,
         max_tokens: int | None = None,
         tools: list[dict[str, Any]] | None = None,
-        stream: bool = False,
         timeout: float | None = None,
     ) -> Response:
         """Send a chat completion request and meter the tokens it used."""
         sent_chars = sum(len(message.content or "") for message in messages)
         try:
-            response = await self._chat(
-                messages, model, temperature, max_tokens, tools, stream, timeout
-            )
+            response = await self._chat(messages, model, temperature, max_tokens, tools, timeout)
         except Exception as exc:
             self._meter_failure(exc, sent_chars)
             raise
@@ -199,7 +191,6 @@ class OpenAICompatProvider(Provider):
         temperature: float = 0.7,
         max_tokens: int | None = None,
         tools: list[dict[str, Any]] | None = None,
-        stream: bool = False,
         timeout: float | None = None,
     ) -> Response:
         """Send a chat completion request to an OpenAI-compatible endpoint."""
@@ -221,7 +212,7 @@ class OpenAICompatProvider(Provider):
         if tools:
             payload["tools"] = tools
 
-        payload["stream"] = stream
+        payload["stream"] = False
         extras = {
             key: value
             for key, value in self.extra_body.items()
@@ -231,11 +222,8 @@ class OpenAICompatProvider(Provider):
 
         url = f"{self.base_url.rstrip('/')}/chat/completions"
 
-        if stream:
-            return await self._chat_stream(client, url, headers, payload, timeout=timeout)
-
         @retry(
-            stop=stop_after_attempt(self._max_retries),
+            stop=stop_after_attempt(3),
             wait=wait_exponential(multiplier=1, min=2, max=10),
             retry=retry_if_exception(_is_retryable),
             reraise=True,
@@ -248,98 +236,6 @@ class OpenAICompatProvider(Provider):
         response = await _make_request()
         data = response.json()
         return self._parse_response(data)
-
-    async def _chat_stream(
-        self,
-        client: httpx.AsyncClient,
-        url: str,
-        headers: dict[str, str],
-        payload: dict[str, Any],
-        timeout: float | None = None,
-    ) -> Response:
-        """Handle streaming chat completion including null deltas, reasoning, and tool calls."""
-        content_parts: list[str] = []
-        reasoning_chars = 0
-        finish_reason: str | None = None
-        model = ""
-        usage: dict[str, Any] = {}
-        streamed_tools: dict[int, dict[str, str]] = {}
-
-        async with client.stream(
-            "POST", url, headers=headers, json=payload, timeout=timeout
-        ) as response:
-            response.raise_for_status()
-            async for line in response.aiter_lines():
-                if not line.startswith("data:"):
-                    continue
-                data_str = line[5:].strip()
-                if data_str == "[DONE]":
-                    break
-                try:
-                    data = json.loads(data_str)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(data, dict):
-                    continue
-                if not model and isinstance(data.get("model"), str):
-                    model = data["model"]
-                if isinstance(data.get("usage"), dict):
-                    usage = data["usage"]
-                choices = data.get("choices")
-                if not isinstance(choices, list) or not choices:
-                    continue
-                choice = choices[0]
-                if not isinstance(choice, dict):
-                    continue
-                if choice.get("finish_reason"):
-                    finish_reason = str(choice["finish_reason"])
-                delta = choice.get("delta") or {}
-                if not isinstance(delta, dict):
-                    continue
-                chunk_text = _coerce_content_text(delta.get("content"))
-                if chunk_text:
-                    content_parts.append(chunk_text)
-                reasoning = delta.get("reasoning_content") or delta.get("reasoning")
-                if reasoning:
-                    reasoning_chars += len(str(reasoning))
-                delta_tool_calls = delta.get("tool_calls")
-                if isinstance(delta_tool_calls, list):
-                    for tc in delta_tool_calls:
-                        if not isinstance(tc, dict):
-                            continue
-                        idx = int(tc.get("index", 0) or 0)
-                        slot = streamed_tools.setdefault(idx, {"name": "", "arguments": ""})
-                        func = tc.get("function") or {}
-                        if isinstance(func, dict):
-                            if isinstance(func.get("name"), str) and func["name"]:
-                                slot["name"] += func["name"]
-                            if isinstance(func.get("arguments"), str):
-                                slot["arguments"] += func["arguments"]
-
-        tool_calls: list[ToolCall] = []
-        for idx in sorted(streamed_tools):
-            entry = streamed_tools[idx]
-            if entry["name"]:
-                tool_calls.append(
-                    ToolCall(
-                        name=entry["name"],
-                        arguments=_parse_tool_arguments(entry["arguments"]),
-                    )
-                )
-
-        metadata: dict[str, Any] = {}
-        if finish_reason:
-            metadata["finish_reason"] = finish_reason
-        if reasoning_chars:
-            metadata["reasoning_chars"] = reasoning_chars
-
-        return Response(
-            content="".join(content_parts),
-            model=model,
-            usage=usage,
-            tool_calls=tool_calls,
-            metadata=metadata,
-        )
 
     def _parse_response(self, data: dict[str, Any]) -> Response:
         """Parse an OpenAI-style chat completion response safely."""
@@ -398,7 +294,7 @@ class OpenAICompatProvider(Provider):
         url = f"{self.base_url.rstrip('/')}/models"
 
         @retry(
-            stop=stop_after_attempt(self._max_retries),
+            stop=stop_after_attempt(3),
             wait=wait_exponential(multiplier=1, min=2, max=10),
             retry=retry_if_exception(_is_retryable),
             reraise=True,
@@ -430,7 +326,7 @@ class OpenAICompatProvider(Provider):
         sent_chars = sum(len(text) for text in texts)
 
         @retry(
-            stop=stop_after_attempt(self._max_retries),
+            stop=stop_after_attempt(3),
             wait=wait_exponential(multiplier=1, min=2, max=10),
             retry=retry_if_exception(_is_retryable_embed),
             reraise=True,

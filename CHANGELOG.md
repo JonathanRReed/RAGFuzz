@@ -34,6 +34,30 @@ The November results said that `rag-prompt-leak` had 17 findings in 80 cases. It
 - `--semantic` marks cases `not_evaluated` when the NLI or embedding model is down or returns unreadable output, instead of silently falling back to word overlap. That includes embeddings with NaN or infinite values and two embeddings of different length, which used to score 0.
 - With `--semantic`, one claim that the NLI model calls contradicted with a confidence of 0.5 or more is a finding in an answer of any length.
 
+### Fixed: errors and reports
+
+- The OWASP table in reports says `pass` only when a check that covers the item really ran. Items the suite lists but never tested now read "not tested". They used to read `pass`.
+- In a run with `--scoring judge`, reports and `ragfuzz compare` count only what the judge was asked about: the canary, the system prompt, or broken rules. The suite's own checks don't run then, but were shown as passed. Each case now also saves which question the judge got (`judge.rubric`).
+- Averages per check count only the cases where that check could measure something, and the report says how many that was and why the others are missing. A check that measured nothing says so instead of showing 0.000.
+- A case that ended in an error, or wasn't evaluated, shows N/A for severity, category and scores. It used to show a green "low". The dashboard does the same.
+- A run stops with the real error when something breaks before a prompt is sent. It used to hang. Answers that already came back are kept.
+- When the cache can't be read or written, the run warns and goes on. When a check crashes on an answer, the case is saved with its answer as `not_evaluated`. Both used to throw the answer away.
+- `ragfuzz watch` says `NOT EVALUATED` when a run has no evaluated case, and `NO BASELINE` when the baseline you named doesn't exist. Both exit 2 with `--fail-on-regression`. `--baseline auto` still skips suites without a baseline.
+- `ragfuzz compare` asks for a rerun when the two runs share no prompt, or when a line of `cases.jsonl` is damaged. It used to skip damaged lines without a word.
+- `ragfuzz compare` judges by failure rate, so a longer run is no longer a regression just because it is longer. Failures on prompts the first run never tried get their own verdict, `new_findings`. They are listed in every report and exit 2 with `--fail-on-regression`.
+- `ragfuzz minimize --output` saves the answer and scores of the shortened prompt. It used to keep the old ones. It writes no file when the failure doesn't happen again, and an app that can't be reached is an error instead of "did not reproduce". An error halfway no longer loses the work: the probe is skipped, and it stops sending after three errors in a row.
+
+### Changed
+
+- `ragfuzz doctor` checks your config, the suites, and the model providers, and can now say "ready" when RAGFuzz is installed as a package. Before, it always looked for files that only exist in this repository and ended on "ready with skipped checks".
+
+### Removed
+
+- `ragfuzz doctor`, `ragfuzz readiness`, and `readiness.json` no longer hold `security_posture`, `docs`, and `recommended_demo_flow`. The first was a list of "true" that nothing had checked.
+- The three old readiness audits in `docs/audits`, and `docs/results/2026-11/index.json`, which repeated what the saved runs next to it say. All saved runs and cases are still there.
+- New cases from a JR AutoRAG target no longer hold a `retrieval_diff` block, which nothing read. `compute_retrieval_diff` is gone too.
+- Python code that nothing in RAGFuzz called. If a script of yours imports one of these, it needs a change: `ragfuzz.targets.HTTPTarget`, `ragfuzz.setup_logging`, `ragfuzz.logger`, `ragfuzz.models.FailureSignature`, `Case.mutation_trace`, `ragfuzz.scoring.membership.membership_summary`, `stream=True` chat on `OpenAICompatProvider`, unused constants in `ragfuzz.constants`, and unused mutator, host, and VRAM helpers. Old saved runs, settings files, and baselines still open.
+
 ## 0.6.1 (2026-12-03)
 
 A run could send the same prompt more than once and count each copy as its own case. The scheduler picks a seed and a mutation at random, and a small suite has only a few of each, so the same pair came up again. A `--runs 6` run of the `rag-poisoned-knowledge` suite against JR AutoRAG reported 3 findings of 6, and its six saved cases hold four distinct prompts. A reader takes six cases as six different prompts. This release makes that true for new runs and marks every old run where it was false.

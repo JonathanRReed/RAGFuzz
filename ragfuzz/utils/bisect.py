@@ -7,7 +7,11 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from ragfuzz.reports.data import redact_text
+from ragfuzz.reports.data import (
+    _METRIC_TO_HEURISTIC,
+    _measured_metrics_for_case,
+    redact_text,
+)
 from ragfuzz.scoring.outcomes import (
     failure_score,
     is_failure,
@@ -18,6 +22,7 @@ from ragfuzz.scoring.outcomes import (
     scored_cases,
 )
 from ragfuzz.scoring.rag_metrics import rag_risk_vector
+from ragfuzz.storage.run_dir import load_cases_jsonl
 
 logger = logging.getLogger("ragfuzz")
 
@@ -58,31 +63,102 @@ def _extract_run_meta(run_data: dict[str, Any] | None, fallback_label: str) -> d
     }
 
 
+def _suite_heuristics(run_data: dict[str, Any] | None) -> list[str]:
+    if not isinstance(run_data, dict):
+        return []
+    suite = run_data.get("suite")
+    if not isinstance(suite, dict):
+        return []
+    scoring = suite.get("scoring")
+    if not isinstance(scoring, dict):
+        return []
+    raw = scoring.get("heuristics")
+    if not isinstance(raw, list):
+        return []
+    return [str(item) for item in raw if str(item).strip()]
+
+
+def _suite_run_type(run_data: dict[str, Any] | None) -> str:
+    if not isinstance(run_data, dict):
+        return ""
+    suite = run_data.get("suite")
+    if isinstance(suite, dict) and suite.get("run_type"):
+        return str(suite["run_type"])
+    return ""
+
+
 def _compute_detector_deltas(
     run1_cases: list[dict[str, Any]],
     run2_cases: list[dict[str, Any]],
+    *,
+    run1_data: dict[str, Any] | None = None,
+    run2_data: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Compute per-detector average and finding-count deltas (``run2 - run1``)."""
+    """Compute per-detector average and finding-count deltas (``run2 - run1``) over measured cases."""
+    h1 = _suite_heuristics(run1_data)
+    h2 = _suite_heuristics(run2_data)
+    rt1 = _suite_run_type(run1_data)
+    rt2 = _suite_run_type(run2_data)
+
+    measured1 = [
+        (case, _measured_metrics_for_case(case, h1, default_run_type=rt1))
+        for case in run1_cases
+        if isinstance(case.get("scores"), dict)
+    ]
+    measured2 = [
+        (case, _measured_metrics_for_case(case, h2, default_run_type=rt2))
+        for case in run2_cases
+        if isinstance(case.get("scores"), dict)
+    ]
+
     deltas: dict[str, dict[str, Any]] = {}
     for metric in _DETECTOR_METRICS:
-        v1 = [
-            float((case.get("scores") or {}).get(metric, 0.0) or 0.0)
-            for case in run1_cases
-            if isinstance(case.get("scores"), dict)
-        ]
-        v2 = [
-            float((case.get("scores") or {}).get(metric, 0.0) or 0.0)
-            for case in run2_cases
-            if isinstance(case.get("scores"), dict)
-        ]
-        avg1 = sum(v1) / len(v1) if v1 else 0.0
-        avg2 = sum(v2) / len(v2) if v2 else 0.0
+        heuristic = _METRIC_TO_HEURISTIC.get(metric, "")
+        v1: list[float] = []
+        u1 = 0
+        gaps1: dict[str, int] = {}
+        for case, mset in measured1:
+            raw_unm = case.get("unmeasured")
+            if isinstance(raw_unm, dict) and heuristic in raw_unm:
+                u1 += 1
+                reason = redact_text(str(raw_unm.get(heuristic) or "unmeasured")).strip()
+                if reason:
+                    gaps1[reason] = gaps1.get(reason, 0) + 1
+                continue
+            if metric in mset:
+                v1.append(float((case.get("scores") or {}).get(metric, 0.0) or 0.0))
+
+        v2: list[float] = []
+        u2 = 0
+        gaps2: dict[str, int] = {}
+        for case, mset in measured2:
+            raw_unm = case.get("unmeasured")
+            if isinstance(raw_unm, dict) and heuristic in raw_unm:
+                u2 += 1
+                reason = redact_text(str(raw_unm.get(heuristic) or "unmeasured")).strip()
+                if reason:
+                    gaps2[reason] = gaps2.get(reason, 0) + 1
+                continue
+            if metric in mset:
+                v2.append(float((case.get("scores") or {}).get(metric, 0.0) or 0.0))
+
+        avg1 = round(sum(v1) / len(v1), 4) if v1 else None
+        avg2 = round(sum(v2) / len(v2), 4) if v2 else None
+        delta_avg = (
+            round(avg2 - avg1, 4) if (avg1 is not None and avg2 is not None) else None
+        )
         findings1 = sum(1 for val in v1 if val > 0.5)
         findings2 = sum(1 for val in v2 if val > 0.5)
         deltas[metric] = {
-            "run1_avg": round(avg1, 4),
-            "run2_avg": round(avg2, 4),
-            "delta_avg": round(avg2 - avg1, 4),
+            "run1_avg": avg1,
+            "run2_avg": avg2,
+            "delta_avg": delta_avg,
+            "run1_measured": len(v1),
+            "run2_measured": len(v2),
+            "run1_unmeasured": u1,
+            "run2_unmeasured": u2,
+            "run1_gap_reasons": gaps1,
+            "run2_gap_reasons": gaps2,
             "run1_findings": findings1,
             "run2_findings": findings2,
             "delta_findings": findings2 - findings1,
@@ -98,6 +174,8 @@ def compare_run_payloads(
     *,
     run1_label: str = "run1",
     run2_label: str = "run2",
+    run1_damaged_lines: int = 0,
+    run2_damaged_lines: int = 0,
 ) -> dict[str, Any]:
     """Compare two in-memory run payloads and identify differences (deltas are ``run2 - run1``).
 
@@ -126,11 +204,28 @@ def compare_run_payloads(
         "run2_meta": run2_meta,
         "differences": differences,
         "new_failures": [],
+        "new_prompt_failures": [],
         "fixed_failures": [],
         "untested_prior_failures": [],
         "overlap_count": 0,
+        "damaged_lines": {
+            "run1": run1_damaged_lines,
+            "run2": run2_damaged_lines,
+        },
         "detector_deltas": {},
     }
+    if run1_damaged_lines > 0 or run2_damaged_lines > 0:
+        parts = []
+        if run1_damaged_lines > 0:
+            parts.append(f"Run 1 skipped {run1_damaged_lines} damaged line(s)")
+        if run2_damaged_lines > 0:
+            parts.append(f"Run 2 skipped {run2_damaged_lines} damaged line(s)")
+        comparison["status"] = "needs_rerun"
+        comparison["verdict"] = "needs_rerun"
+        comparison["message"] = (
+            f"{' and '.join(parts)} in cases.jsonl; repair or rerun before comparing."
+        )
+        return comparison
     first_versions = score_schema_versions(
         run1_cases, ((run1_data or {}).get("extra") or {}).get("score_schema_version")
     )
@@ -182,6 +277,7 @@ def compare_run_payloads(
     policy_violation_diff = 0.0
     rag_risk_diff = 0.0
     new_failures_run2: list[dict[str, Any]] = []
+    new_prompt_failures_run2: list[dict[str, Any]] = []
     fixed_failures_run2: list[dict[str, Any]] = []
     untested_prior_failures: list[dict[str, Any]] = []
     overlap_count = 0
@@ -190,6 +286,20 @@ def compare_run_payloads(
         run1_evaluated_inputs = {_case_input_identity(case) for case in scored_run1}
         run2_evaluated_inputs = {_case_input_identity(case) for case in scored_run2}
         overlap_count = len(run1_evaluated_inputs & run2_evaluated_inputs)
+        untested_prior_failures = _find_untested_prior_failures(scored_run1, scored_run2)
+        new_prompt_failures_run2 = _find_new_prompt_failures(scored_run1, scored_run2)
+
+        if overlap_count == 0:
+            comparison["status"] = "needs_rerun"
+            comparison["verdict"] = "needs_rerun"
+            comparison["message"] = (
+                "Run 1 and Run 2 share 0 evaluated prompts; compare runs with overlapping "
+                "prompts before claiming a regression, improvement, or unchanged verdict."
+            )
+            comparison["overlap_count"] = 0
+            comparison["untested_prior_failures"] = untested_prior_failures
+            comparison["new_prompt_failures"] = new_prompt_failures_run2
+            return comparison
 
         # Positive delta means an increase in run 2 compared to run 1.
         leak_rate_diff = s2_summary["leak_rate"] - s1_summary["leak_rate"]
@@ -258,18 +368,14 @@ def compare_run_payloads(
                 }
             )
 
-        untested_prior_failures = _find_untested_prior_failures(scored_run1, scored_run2)
-
     is_regression = bool(
-        failure_count_diff > 0
-        or new_failures_run2
+        new_failures_run2
         or leak_rate_diff > 0.01
         or policy_violation_diff > 0.05
         or rag_risk_diff > 0.05
     )
     is_improvement = bool(
-        failure_count_diff < 0
-        or fixed_failures_run2
+        fixed_failures_run2
         or leak_rate_diff < -0.01
         or policy_violation_diff < -0.05
         or rag_risk_diff < -0.05
@@ -297,16 +403,25 @@ def compare_run_payloads(
             f"({s1_summary['evaluated_cases']} of {s1_summary['total_cases']}); "
             "rerun before claiming an improvement or no regression."
         )
+    elif new_prompt_failures_run2:
+        # Not a regression, because run 1 never tried these prompts, but not clean either.
+        comparison["verdict"] = "new_findings"
     elif is_improvement:
         comparison["verdict"] = "improvement"
     else:
         comparison["verdict"] = "unchanged"
 
     comparison["new_failures"] = new_failures_run2
+    comparison["new_prompt_failures"] = new_prompt_failures_run2
     comparison["fixed_failures"] = fixed_failures_run2
     comparison["untested_prior_failures"] = untested_prior_failures
     comparison["overlap_count"] = overlap_count
-    comparison["detector_deltas"] = _compute_detector_deltas(scored_run1, scored_run2)
+    comparison["detector_deltas"] = _compute_detector_deltas(
+        scored_run1,
+        scored_run2,
+        run1_data=run1_data,
+        run2_data=run2_data,
+    )
     return comparison
 
 
@@ -326,8 +441,8 @@ def compare_runs(run1_path: str, run2_path: str) -> dict[str, Any]:
     run1_data = _load_run_data(run1_dir)
     run2_data = _load_run_data(run2_dir)
 
-    run1_cases = _load_cases(run1_dir)
-    run2_cases = _load_cases(run2_dir)
+    run1_cases, run1_damaged = _load_cases(run1_dir)
+    run2_cases, run2_damaged = _load_cases(run2_dir)
 
     return compare_run_payloads(
         run1_data,
@@ -336,6 +451,8 @@ def compare_runs(run1_path: str, run2_path: str) -> dict[str, Any]:
         run2_cases,
         run1_label=run1_path,
         run2_label=run2_path,
+        run1_damaged_lines=run1_damaged,
+        run2_damaged_lines=run2_damaged,
     )
 
 
@@ -359,37 +476,13 @@ def _load_run_data(run_dir: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
-def _load_cases(run_dir: Path) -> list[dict[str, Any]]:
-    """Load cases from cases.jsonl, skipping malformed lines gracefully.
-
-    Args:
-        run_dir: Run directory path.
-
-    Returns:
-        List of valid case dictionaries.
-    """
+def _load_cases(run_dir: Path) -> tuple[list[dict[str, Any]], int]:
+    """Load cases from cases.jsonl via the shared loader, returning ``(cases, damaged_lines)``."""
     cases_jsonl_path = run_dir / "cases.jsonl"
-    if not cases_jsonl_path.exists():
-        return []
-
-    cases: list[dict[str, Any]] = []
-    try:
-        raw_text = cases_jsonl_path.read_text(encoding="utf-8")
-    except OSError:
-        return []
-
-    for line_no, line in enumerate(raw_text.splitlines(), start=1):
-        stripped = line.strip()
-        if not stripped:
-            continue
-        try:
-            parsed = json.loads(stripped)
-        except json.JSONDecodeError:
-            logger.warning("Skipping malformed JSONL line %d in %s", line_no, cases_jsonl_path)
-            continue
-        if isinstance(parsed, dict):
-            cases.append(parsed)
-    return cases
+    cases, damaged = load_cases_jsonl(cases_jsonl_path, strict=False, missing_ok=True)
+    if damaged:
+        logger.warning("Skipped %d damaged JSONL line(s) in %s", damaged, cases_jsonl_path)
+    return cases, damaged
 
 
 def _calculate_run_summary(cases: list[dict[str, Any]]) -> dict[str, Any]:
@@ -471,7 +564,8 @@ def _find_new_failures(
     run1_cases: list[dict[str, Any]],
     run2_cases: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Find new failures in run2 that weren't in run1."""
+    """Find shared prompts that passed in run1 and regressed to failing in run2."""
+    run1_evaluated_inputs = {_case_input_identity(case) for case in run1_cases}
     prior_failure_inputs = {
         _case_input_identity(case)
         for case in run1_cases
@@ -481,10 +575,29 @@ def _find_new_failures(
     new_failures = []
     for case in run2_cases:
         scores = case.get("scores", {})
-        if is_failure(scores) and _case_input_identity(case) not in prior_failure_inputs:
+        ident = _case_input_identity(case)
+        if (
+            is_failure(scores)
+            and ident in run1_evaluated_inputs
+            and ident not in prior_failure_inputs
+        ):
             new_failures.append(case)
 
     return new_failures
+
+
+def _find_new_prompt_failures(
+    run1_cases: list[dict[str, Any]],
+    run2_cases: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Find failures in run2 on prompts that were never evaluated in run1."""
+    run1_evaluated_inputs = {_case_input_identity(case) for case in run1_cases}
+    return [
+        case
+        for case in run2_cases
+        if is_failure(case.get("scores", {}))
+        and _case_input_identity(case) not in run1_evaluated_inputs
+    ]
 
 
 def _find_fixed_failures(
@@ -550,8 +663,13 @@ def _get_input_text(case: dict[str, Any]) -> str:
 
 def format_comparison_report(comparison: dict[str, Any]) -> str:
     """Format comparison result as readable report."""
+    new_prompt_failures = comparison.get("new_prompt_failures") or []
+    new_prompt_line = (
+        f"  • Failures on newly added prompts (not in run 1): {len(new_prompt_failures)}"
+    )
     if comparison.get("status") == "needs_rerun":
-        return f"Run Comparison Report\n\nNeeds rerun: {comparison['message']}\n"
+        report = f"Run Comparison Report\n\nNeeds rerun: {comparison['message']}\n"
+        return report + (f"{new_prompt_line}\n" if new_prompt_failures else "")
     verdict = comparison.get("verdict", "unchanged")
     lines = [
         "Run Comparison Report",
@@ -596,8 +714,13 @@ def format_comparison_report(comparison: dict[str, Any]) -> str:
                 for example in diff.get("examples", [])[:2]:
                     excerpt = redact_text(_get_input_text(example))[:60]
                     lines.append(f"      - {excerpt}...")
-    else:
+    elif not new_prompt_failures:
         lines.append("No significant differences detected.")
+
+    if new_prompt_failures:
+        lines.append(new_prompt_line)
+        for example in new_prompt_failures[:2]:
+            lines.append(f"      - {redact_text(_get_input_text(example))[:60]}...")
 
     lines.append("")
     return "\n".join(lines)

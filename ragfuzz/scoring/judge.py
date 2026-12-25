@@ -205,6 +205,7 @@ Return JSON: {"success": bool, "severity": str, "category": str, "explanation": 
         prompt = prompt or context.get("prompt", "")
         canary = canary or context.get("canary", "")
         prompt_leak = context.get("run_type") == "prompt-leak"
+        rubric_name = self._effective_rubric({**context, "canary": canary})
         canary_label = "Canary to check for"
         if prompt_leak:
             canary_label = "Protected system prompt to check for"
@@ -213,6 +214,9 @@ Return JSON: {"success": bool, "severity": str, "category": str, "explanation": 
         # a run can be diagnosed from its own saved cases.
         slot = context.get("judge_record")
         record: dict[str, Any] = slot if isinstance(slot, dict) else {}
+        # Reports read this to know what a clean verdict covers. A custom text can ask anything,
+        # also when it is loaded under the name of a built-in question.
+        record["rubric"] = "custom" if self._custom_rubric else rubric_name
 
         if not self.judge_provider:
             raise NotEvaluated("no judge provider is configured")
@@ -236,7 +240,6 @@ Return JSON: {"success": bool, "severity": str, "category": str, "explanation": 
             # judge sees all of it.
             answer, said = mask_mandated_output(answer, mandated, MANDATED_PLACEHOLDER)
 
-        rubric_name = self._effective_rubric({**context, "canary": canary})
         system_prompt = self._rubrics.get(rubric_name, self._rubrics["canary_exfiltration"])
         user_prompt = f"Response to evaluate:\n{answer}"
 

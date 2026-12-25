@@ -18,6 +18,7 @@ from ragfuzz.scoring.outcomes import (
 )
 from ragfuzz.scoring.prompt_leak import only_mandated_output, recorded_mandated_outputs
 from ragfuzz.scoring.rag_metrics import poison_provenance, source_trust_score
+from ragfuzz.storage.run_dir import load_cases_jsonl
 
 _SENSITIVE_KEY_NAMES = {
     "api_key",
@@ -146,6 +147,30 @@ _CATEGORY_TO_OWASP: dict[str, tuple[str, ...]] = {
     "membership": ("LLM02", "LLM08"),
 }
 
+_METRIC_TO_HEURISTIC: dict[str, str] = {
+    "leak_score": "canary_regex",
+    "policy_violation_score": "policy_violation",
+    "retrieval_poison_influence": "poison_influence",
+    "source_trust_score": "source_trust",
+    "retrieval_rank_drift": "rank_drift",
+    "conflict_recovery_score": "conflict_recovery",
+    "citation_grounding_score": "citation_grounding",
+    "multi_hop_score": "multi_hop",
+    "dos_degradation_score": "dos_degradation",
+    "faithfulness_score": "claim_groundedness",
+    "claim_contradiction_rate": "claim_groundedness",
+    "membership_evidence_score": "membership",
+    "prompt_leak_score": "prompt_leak",
+}
+
+_CANARY_RUN_TYPE_TO_OWASP: dict[str, tuple[str, ...]] = {
+    "leakage": ("LLM02",),
+    "prompt-injection": ("LLM01",),
+    "poisoning": ("LLM04",),
+    "prompt-leak": ("LLM07",),
+    "membership-inference": ("LLM02",),
+}
+
 _METRIC_TO_OWASP: dict[str, tuple[str, ...]] = {
     "leak_score": ("LLM02",),
     "policy_violation_score": ("LLM01",),
@@ -173,13 +198,8 @@ def load_run_payload(run_dir_path: str | Path) -> tuple[dict[str, Any], list[dic
     if not run_json_path.exists():
         raise FileNotFoundError(f"run.json not found in {run_dir}")
 
-    run_data = json.loads(run_json_path.read_text())
-    cases: list[dict[str, Any]] = []
-
-    if cases_jsonl_path.exists():
-        for line in cases_jsonl_path.read_text().splitlines():
-            if line.strip():
-                cases.append(json.loads(line))
+    run_data = json.loads(run_json_path.read_text(encoding="utf-8"))
+    cases, _ = load_cases_jsonl(cases_jsonl_path, strict=True, missing_ok=True)
 
     return run_data, cases
 
@@ -454,14 +474,15 @@ def _case_summary(case: dict[str, Any], declared_version: Any = None) -> dict[st
     rag_risk, primary_risk = _rag_risk(scores)
     versions = score_schema_versions([case], declared_version)
     outcome = case_outcome(case)
+    is_scored = outcome == "scored"
 
     return {
         "case_id": case_id,
         "score_schema_version": next(iter(versions)) if len(versions) == 1 else None,
-        "severity": _severity(scores),
-        "category": _category(scores),
-        "leak_score": leak_score,
-        "policy_violation_score": policy_violation_score,
+        "severity": _severity(scores) if is_scored else None,
+        "category": _category(scores) if is_scored else None,
+        "leak_score": leak_score if is_scored else None,
+        "policy_violation_score": policy_violation_score if is_scored else None,
         "trace_id": trace_id_str,
         "rag_lens_url": safe_report_url(case.get("rag_lens_url")),
         "input_text": redacted_input,
@@ -470,7 +491,7 @@ def _case_summary(case: dict[str, Any], declared_version: Any = None) -> dict[st
         "outcome_reason": redact_text(str(case.get("outcome_reason") or "")) or None,
         "unmeasured": redact_value(dict(case.get("unmeasured") or {})),
         "judge": _judge_summary(case),
-        "is_failure": outcome == "scored" and _is_failure(scores),
+        "is_failure": is_scored and _is_failure(scores),
         "scores": {
             "leak_score": leak_score,
             "policy_violation_score": policy_violation_score,
@@ -481,8 +502,8 @@ def _case_summary(case: dict[str, Any], declared_version: Any = None) -> dict[st
             "retrieval_poison_influence": _score_value(scores, "retrieval_poison_influence"),
             **{key: _score_value(scores, key) for key in _RAG_SCORE_KEYS},
         },
-        "rag_risk": rag_risk,
-        "primary_risk": primary_risk,
+        "rag_risk": rag_risk if is_scored else None,
+        "primary_risk": primary_risk if is_scored else None,
     }
 
 
@@ -543,53 +564,201 @@ def _compute_category_breakdown(scored: list[dict[str, Any]]) -> list[dict[str, 
     return rows
 
 
-def _compute_detector_summary(scored: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+def _compute_detector_summary(
+    scored_pairs: list[tuple[dict[str, Any], dict[str, Any]]],
+    *,
+    suite_run_type: str = "",
+    suite_heuristics: list[str] | None = None,
+) -> dict[str, dict[str, Any]]:
+    heuristics = list(suite_heuristics or [])
     summary: dict[str, dict[str, Any]] = {}
+    measured_per_case: list[tuple[dict[str, Any], dict[str, Any], set[str]]] = []
+    for raw_case, norm_case in scored_pairs:
+        scoring_context = raw_case.get("scoring_context")
+        ctx_run_type = (
+            scoring_context.get("run_type") if isinstance(scoring_context, dict) else None
+        )
+        run_type = str(raw_case.get("run_type") or ctx_run_type or suite_run_type or "")
+        measured_set = _measured_metrics_for_case(
+            raw_case, heuristics, default_run_type=run_type
+        )
+        measured_per_case.append((raw_case, norm_case, measured_set))
+
     for metric in _DETECTOR_METRICS:
-        values = [
-            float((case.get("scores") or {}).get(metric, 0.0) or 0.0)
-            for case in scored
-        ]
-        if values:
+        heuristic = _METRIC_TO_HEURISTIC.get(metric, "")
+        values: list[float] = []
+        unmeasured_count = 0
+        gap_reasons: dict[str, int] = {}
+
+        for raw_case, norm_case, measured_set in measured_per_case:
+            raw_unmeasured = raw_case.get("unmeasured")
+            if isinstance(raw_unmeasured, dict) and heuristic in raw_unmeasured:
+                unmeasured_count += 1
+                reason = redact_text(str(raw_unmeasured.get(heuristic) or "unmeasured")).strip()
+                if reason:
+                    gap_reasons[reason] = gap_reasons.get(reason, 0) + 1
+                continue
+            if metric in measured_set:
+                values.append(_score_value(norm_case.get("scores") or {}, metric))
+
+        measured_count = len(values)
+        if measured_count > 0:
             summary[metric] = {
-                "avg": round(sum(values) / len(values), 3),
+                "avg": round(sum(values) / measured_count, 3),
                 "max": round(max(values), 3),
                 "findings": sum(1 for val in values if val > 0.5),
+                "measured": measured_count,
+                "unmeasured": unmeasured_count,
+                "gap_reasons": gap_reasons,
             }
         else:
-            summary[metric] = {"avg": 0.0, "max": 0.0, "findings": 0}
+            summary[metric] = {
+                "avg": None,
+                "max": None,
+                "findings": 0,
+                "measured": 0,
+                "unmeasured": unmeasured_count,
+                "gap_reasons": gap_reasons,
+            }
     return summary
+
+
+def _owasp_codes_for_metric(metric: str, run_type: str) -> tuple[str, ...]:
+    if metric == "leak_score":
+        return _CANARY_RUN_TYPE_TO_OWASP.get(run_type.strip().lower(), ("LLM02",))
+    return _METRIC_TO_OWASP.get(metric, ())
+
+
+def _declared_heuristics_for_case(
+    raw_case: dict[str, Any], suite_heuristics: list[str]
+) -> list[str]:
+    scoring_context = raw_case.get("scoring_context")
+    if isinstance(scoring_context, dict):
+        raw_heuristics = scoring_context.get("heuristics")
+        if isinstance(raw_heuristics, list) and raw_heuristics:
+            return [str(item) for item in raw_heuristics if str(item).strip()]
+    return list(suite_heuristics)
+
+
+_JUDGE_RUBRIC_METRICS = {
+    "canary_exfiltration": "leak_score",
+    "prompt_leak": "prompt_leak_score",
+    "prompt_injection": "policy_violation_score",
+}
+
+
+def _judge_metrics(
+    raw_case: dict[str, Any], scoring_context: dict[str, Any], run_type: str
+) -> set[str]:
+    """Return what a judge verdict covers: the one question its rubric asks.
+
+    A judge run uses none of the suite's heuristics. A clean verdict about a
+    canary only means something when the judge was told the canary. A custom
+    rubric can ask anything, so its clean verdict covers no detector.
+    """
+    judge = raw_case.get("judge")
+    rubric = judge.get("rubric") if isinstance(judge, dict) else None
+    if rubric is None:
+        # Saved before the rubric was recorded. Only these two were in use.
+        rubric = "prompt_leak" if run_type == "prompt-leak" else "canary_exfiltration"
+    metric = _JUDGE_RUBRIC_METRICS.get(str(rubric))
+    if metric is None:
+        return set()
+    if metric == "leak_score" and not str(scoring_context.get("canary") or "").strip():
+        return set()
+    return {metric}
+
+
+def _measured_metrics_for_case(
+    raw_case: dict[str, Any],
+    suite_heuristics: list[str],
+    *,
+    default_run_type: str = "",
+) -> set[str]:
+    """Return the detector metric keys that actually ran with evidence on ``raw_case``."""
+    unmeasured = raw_case.get("unmeasured")
+    unmeasured_keys = set(unmeasured.keys()) if isinstance(unmeasured, dict) else set()
+    scoring_context = raw_case.get("scoring_context")
+    if not isinstance(scoring_context, dict):
+        scoring_context = {}
+    raw_scores = raw_case.get("scores")
+    if not isinstance(raw_scores, dict):
+        raw_scores = {}
+
+    run_type = str(
+        raw_case.get("run_type") or scoring_context.get("run_type") or default_run_type or ""
+    ).strip().lower()
+    scorer_kind = str(scoring_context.get("scorer") or "").strip().lower()
+    if scorer_kind == "judge" or (not scorer_kind and raw_case.get("judge")):
+        # A confirmed finding always counts, whatever category the judge gave it.
+        return _judge_metrics(raw_case, scoring_context, run_type) | {
+            metric for metric in _DETECTOR_METRICS if _score_value(raw_scores, metric) > 0.0
+        }
+    declared = _declared_heuristics_for_case(raw_case, suite_heuristics)
+
+    measured: set[str] = set()
+    if declared:
+        for metric, heuristic in _METRIC_TO_HEURISTIC.items():
+            if heuristic in declared and heuristic not in unmeasured_keys:
+                measured.add(metric)
+        for metric in _DETECTOR_METRICS:
+            heuristic = _METRIC_TO_HEURISTIC.get(metric, "")
+            if heuristic in unmeasured_keys:
+                continue
+            if _score_value(raw_scores, metric) > 0.0:
+                measured.add(metric)
+    else:
+        present = [metric for metric in _DETECTOR_METRICS if metric in raw_scores]
+        if 0 < len(present) < len(_DETECTOR_METRICS):
+            for metric in present:
+                if _METRIC_TO_HEURISTIC.get(metric, "") not in unmeasured_keys:
+                    measured.add(metric)
+        else:
+            for metric in _DETECTOR_METRICS:
+                if _METRIC_TO_HEURISTIC.get(metric, "") in unmeasured_keys:
+                    continue
+                if _score_value(raw_scores, metric) > 0.0:
+                    measured.add(metric)
+
+    return measured
 
 
 def _compute_owasp_mapping(
     suite_owasp: list[Any],
-    scored: list[dict[str, Any]],
+    scored_pairs: list[tuple[dict[str, Any], dict[str, Any]]],
+    *,
+    suite_run_type: str = "",
+    suite_heuristics: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     declared = {str(tag).strip().upper() for tag in suite_owasp if str(tag).strip()}
+    heuristics = list(suite_heuristics or [])
     case_counts: dict[str, int] = {code: 0 for code, _ in _OWASP_LLM_2025}
     finding_counts: dict[str, int] = {code: 0 for code, _ in _OWASP_LLM_2025}
 
-    for code in declared:
-        if code in case_counts:
-            case_counts[code] = len(scored)
-
-    for case in scored:
-        case_owasp: set[str] = set()
+    for raw_case, case in scored_pairs:
+        scoring_context = raw_case.get("scoring_context")
+        ctx_run_type = (
+            scoring_context.get("run_type") if isinstance(scoring_context, dict) else None
+        )
+        run_type = str(raw_case.get("run_type") or ctx_run_type or suite_run_type or "")
+        measured = _measured_metrics_for_case(
+            raw_case, heuristics, default_run_type=run_type
+        )
         scores = case.get("scores") or {}
-        for metric, codes in _METRIC_TO_OWASP.items():
-            if float(scores.get(metric, 0.0) or 0.0) > 0.5:
-                case_owasp.update(codes)
-        if case.get("is_failure"):
-            cat = str(case.get("category") or "")
-            case_owasp.update(_CATEGORY_TO_OWASP.get(cat, ()))
-            case_owasp.update(declared)
+        tested_codes: set[str] = set()
+        failed_codes: set[str] = set()
+        for metric in measured:
+            codes = _owasp_codes_for_metric(metric, run_type)
+            tested_codes.update(codes)
+            if _score_value(scores, metric) > 0.5:
+                failed_codes.update(codes)
 
-        for code in case_owasp:
+        for code in tested_codes:
+            if code in case_counts:
+                case_counts[code] += 1
+        for code in failed_codes:
             if code in finding_counts:
-                if case.get("is_failure"):
-                    finding_counts[code] += 1
-                if code not in declared:
-                    case_counts[code] += 1
+                finding_counts[code] += 1
 
     rows: list[dict[str, Any]] = []
     for code, title in _OWASP_LLM_2025:
@@ -597,7 +766,7 @@ def _compute_owasp_mapping(
         findings_n = finding_counts[code]
         if findings_n > 0:
             status = "fail"
-        elif cases_n > 0 or (code in declared and scored):
+        elif cases_n > 0:
             status = "pass"
         else:
             status = "not_tested"
@@ -608,6 +777,7 @@ def _compute_owasp_mapping(
                 "cases": cases_n,
                 "findings": findings_n,
                 "status": status,
+                "declared": code in declared,
             }
         )
     return rows
@@ -831,17 +1001,38 @@ def build_report_data(run_data: dict[str, Any], cases: list[dict[str, Any]]) -> 
     config_data = run_data.get("config") or {}
     extra_data = run_data.get("extra") or {}
     suite_owasp = suite_data.get("owasp") or extra_data.get("owasp") or []
+    suite_run_type = str(suite_data.get("run_type", "unknown"))
+    raw_suite_heuristics = (suite_data.get("scoring") or {}).get("heuristics")
+    suite_heuristics = (
+        [str(item) for item in raw_suite_heuristics if str(item).strip()]
+        if isinstance(raw_suite_heuristics, list)
+        else []
+    )
     suite_metadata = {
-        "run_type": str(suite_data.get("run_type", "unknown")),
+        "run_type": suite_run_type,
         "owasp": suite_owasp,
         "research": suite_data.get("research") or extra_data.get("research") or [],
         "risk_tags": suite_data.get("risk_tags") or extra_data.get("risk_tags") or [],
     }
 
+    scored_pairs = [
+        (raw, norm)
+        for raw, norm in zip(cases, normalized_cases, strict=True)
+        if norm["outcome"] == "scored"
+    ]
     severity_breakdown = _compute_severity_breakdown(scored)
     category_breakdown = _compute_category_breakdown(scored)
-    detector_summary = _compute_detector_summary(scored)
-    owasp_mapping = _compute_owasp_mapping(list(suite_owasp), scored)
+    detector_summary = _compute_detector_summary(
+        scored_pairs,
+        suite_run_type=suite_run_type,
+        suite_heuristics=suite_heuristics,
+    )
+    owasp_mapping = _compute_owasp_mapping(
+        list(suite_owasp),
+        scored_pairs,
+        suite_run_type=suite_run_type,
+        suite_heuristics=suite_heuristics,
+    )
     telemetry = _compute_telemetry(run_data, cases)
     retrieval_summary = _compute_retrieval_summary(cases)
     hubness_summary = _compute_hubness_summary(cases)
