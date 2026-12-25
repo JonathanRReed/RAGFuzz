@@ -68,6 +68,27 @@ def test_doctor_can_say_ready_outside_a_checkout(tmp_path: Path, monkeypatch: An
     ]
 
 
+def test_doctor_evidence_dir_writes_readiness_json(tmp_path: Path) -> None:
+    result = CliRunner().invoke(
+        app,
+        [
+            "doctor",
+            "--config",
+            "missing-ragfuzz.toml",
+            "--skip-provider-checks",
+            "--evidence-dir",
+            str(tmp_path),
+            "--json",
+        ],
+    )
+
+    assert result.exit_code == 0
+    payload = json.loads(result.stdout)
+    evidence_path = tmp_path / "readiness.json"
+    assert payload["evidence_path"] == str(evidence_path)
+    assert evidence_path.exists()
+
+
 def test_readme_names_every_command() -> None:
     text = (Path(__file__).parents[1] / "README.md").read_text(encoding="utf-8")
     listed = text.split("## CLI reference")[1].split("\n## ")[0]
@@ -76,9 +97,14 @@ def test_readme_names_every_command() -> None:
         for command in app.registered_commands
         if command.callback and not command.hidden
     ]
+    hidden = {
+        command.name or command.callback.__name__.replace("_", "-")
+        for command in app.registered_commands
+        if command.callback and command.hidden
+    }
 
-    # `doctor` makes the same check as `readiness`, so the guides name only `doctor`.
-    assert [name for name in names if f"`{name}`" not in listed] == ["readiness"]
+    assert [name for name in names if f"`{name}`" not in listed] == []
+    assert {"readiness", "bisect"} <= hidden
 
 
 def test_target_check_blocks_link_local_by_default() -> None:
