@@ -265,26 +265,6 @@ def is_allowed_target_url(
     )
 
 
-def is_loopback_or_private_host(host: str) -> bool:
-    """Return True when host is loopback or a safe private address."""
-    normalized = _normalize_host(host)
-    if normalized == "localhost" or normalized.endswith(".localhost"):
-        return True
-
-    addresses = _resolve_host_addresses(normalized)
-    return bool(addresses) and all(is_allowed_target_ip(address) for address in addresses)
-
-
-async def is_loopback_or_private_host_async(host: str) -> bool:
-    """Async variant of ``is_loopback_or_private_host`` using non-blocking DNS."""
-    normalized = _normalize_host(host)
-    if normalized == "localhost" or normalized.endswith(".localhost"):
-        return True
-
-    addresses = await _resolve_host_addresses_async(normalized)
-    return bool(addresses) and all(is_allowed_target_ip(address) for address in addresses)
-
-
 def is_allowed_target_ip(address: IPAddress) -> bool:
     """Return True when an IP address is loopback or private and never dangerous."""
     return _classify_ip(address) in {"loopback", "private"}

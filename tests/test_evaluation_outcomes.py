@@ -606,7 +606,7 @@ async def test_legacy_cache_entry_cannot_suppress_current_schema_evaluation(tmp_
 
     cache = Cache(tmp_path / "cache")
     target = OfflineTarget()
-    seed_node = MutationGraph().add_node(None, "seed", "fixed", {})
+    seed_node = MutationGraph().add_node(None, "seed", "fixed")
     legacy_key = cache.generate_key(
         "offline", "offline", [{"role": "user", "content": "fixed"}], 0.7, None, seed_node
     )
