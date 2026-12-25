@@ -34,7 +34,11 @@ jobs:
       - run: uv sync --locked --all-extras --dev
       - run: uv run ruff check ragfuzz
       - run: uv run mypy ragfuzz
-      - run: uv run pytest tests/ -v --cov=ragfuzz --cov-report=xml
+      # One worker per core. "sysmon" lets Python 3.12 and newer count the lines themselves,
+      # which is much faster than coverage's own tracer.
+      - run: uv run pytest tests/ -v -n auto --dist worksteal --durations=15 --cov=ragfuzz --cov-report=xml
+        env:
+          COVERAGE_CORE: sysmon
 
   compatibility:
     if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
@@ -54,7 +58,7 @@ jobs:
             pyproject.toml
             uv.lock
       - run: uv sync --locked --all-extras --dev
-      - run: uv run pytest tests/ -q
+      - run: uv run pytest tests/ -q -n auto --dist worksteal
 
   package:
     runs-on: ubuntu-latest

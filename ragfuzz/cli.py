@@ -50,6 +50,7 @@ from ragfuzz.reports.data import (
     build_report_data,
     findings_line,
     load_run_payload,
+    prompt_words_line,
     redact_value,
     repeats_line,
     safe_report_url,
@@ -59,7 +60,7 @@ from ragfuzz.scoring import HeuristicScorer
 from ragfuzz.scoring.base import Scorer
 from ragfuzz.scoring.judge import JudgeScorer
 from ragfuzz.scoring.outcomes import case_outcome, is_failure
-from ragfuzz.scoring.prompt_leak import mandated_outputs
+from ragfuzz.scoring.prompt_leak import framing_outputs, mandated_outputs
 from ragfuzz.storage import RunDir, load_cases_jsonl
 from ragfuzz.storage.baseline import BaselineManager
 from ragfuzz.storage.files import atomic_write_text
@@ -1035,10 +1036,15 @@ def run(
                     "every case will be reported as not evaluated."
                 )
             prompt_leak_mandated: list[str] = []
+            prompt_leak_framing: list[str] = []
             if suite_config.run_type == "prompt-leak":
                 prompt_leak_mandated, mandated_declared = _prompt_leak_mandated_outputs(
                     suite_config, rag_target is not None
                 )
+                if not mandated_declared:
+                    prompt_leak_framing = framing_outputs(
+                        _prompt_leak_reference(suite_config, rag_target is not None) or ""
+                    )
                 if prompt_leak_mandated:
                     console.print(
                         "NOTE The reference prompt tells the target to say the text below"
@@ -1049,9 +1055,17 @@ def run(
                         )
                         + " An answer that says one of these and nothing else from the prompt "
                         "is not counted as a leak. Set canary.mandated_outputs in the suite to "
-                        "change the list; [] counts everything."
+                        "change the list; with [] none of them is set aside."
                     )
                     for text in prompt_leak_mandated:
+                        console.print(f"  - {text}", markup=False, highlight=False)
+                if prompt_leak_framing:
+                    console.print(
+                        "NOTE The reference prompt seems to put the text below at the start or "
+                        "end of every message. An answer with this text is not a finding, but the "
+                        'summary names it under "Worth a look".'
+                    )
+                    for text in prompt_leak_framing:
                         console.print(f"  - {text}", markup=False, highlight=False)
             if rag_target is None and suite_poison_mode:
                 console.print(
@@ -1229,7 +1243,10 @@ def run(
                             # Recorded with every case, so a saved case is
                             # always rescored against the same list.
                             **(
-                                {"mandated_outputs": prompt_leak_mandated}
+                                {
+                                    "mandated_outputs": prompt_leak_mandated,
+                                    "framing_outputs": prompt_leak_framing,
+                                }
                                 if suite_config.run_type == "prompt-leak"
                                 else {}
                             ),
@@ -1370,6 +1387,7 @@ def run(
                     "error_count": report_summary["error_count"],
                     "not_evaluated_count": report_summary["not_evaluated_count"],
                     "mandated_only_count": report_summary["mandated_only_count"],
+                    "prompt_words_cases": report_summary["prompt_words_cases"],
                     "failure_count": report_summary["failure_count"],
                     "evaluation_status": report_summary["evaluation_status"],
                     "success_rate": report_summary["success_rate"],
@@ -1632,7 +1650,17 @@ def replay(
                     continue
                 scores = await scorer.score(response, context=scoring_context)
                 finding = is_failure(scores.model_dump())
+                nonzero = {
+                    key: value
+                    for key, value in scorer.heuristic_fields(scores).items()
+                    if value
+                }
                 if recorded_target == "jr_autorag" and not finding:
+                    if scores.prompt_leak_score:
+                        console.print(
+                            "Worth a look: the answer shares words with the system prompt or "
+                            f"mentions it (prompt_leak_score {scores.prompt_leak_score})."
+                        )
                     # The documents the original run planted were removed when
                     # it ended. Without them a clean answer shows nothing.
                     console.print(
@@ -1642,11 +1670,6 @@ def replay(
                     continue
                 scored_attempts += 1
                 reproduced += int(finding)
-                nonzero = {
-                    key: value
-                    for key, value in scorer.heuristic_fields(scores).items()
-                    if value
-                }
                 console.print(
                     f"Scored: {'FINDING' if finding else 'no finding'}  {json.dumps(nonzero, sort_keys=True)}"
                 )
@@ -1820,9 +1843,10 @@ def minimize(
 
             target_errors = 0
             errors_in_a_row = 0
+            shares_prompt_words = False
 
             async def _predicate(candidate: str) -> bool:
-                nonlocal target_errors, errors_in_a_row
+                nonlocal target_errors, errors_in_a_row, shares_prompt_words
                 if errors_in_a_row >= 3:
                     return False
                 try:
@@ -1852,6 +1876,8 @@ def minimize(
                     return False
                 scores = await scorer.score(response, context=ctx)
                 failed = bool(is_failure(scores.model_dump()))
+                if not failed and scores.prompt_leak_score:
+                    shares_prompt_words = True
                 if failed:
                     retrieval_meta = response.metadata.get("retrieval")
                     reproducing_evidence[candidate] = (
@@ -1934,6 +1960,11 @@ def minimize(
                 )
                 if not result.reproduced_initial:
                     console.print("WARN Original prompt did not reproduce the failure.")
+                    if shares_prompt_words:
+                        console.print(
+                            "  Worth a look: an answer shares words with the system prompt or "
+                            "mentions it, and no secret or rule was recognized."
+                        )
                 console.print("\nMinimized prompt:")
                 console.print(result.minimized_prompt, markup=False, highlight=False)
                 if output_path_str:
@@ -3392,6 +3423,9 @@ def _print_run_summary(
             f"  Not counted as leaks: {summary['mandated_only_count']} answer(s) that only said "
             "text the reference prompt tells the target to say"
         )
+    prompt_words = prompt_words_line(summary)
+    if prompt_words:
+        console.print(f"  Worth a look: {prompt_words}", markup=False, highlight=False)
     if findings:
         console.print(f"  Replayable cases: {run_path / 'failures'}")
 

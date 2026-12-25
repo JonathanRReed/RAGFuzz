@@ -6,7 +6,14 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .data import build_report_data, findings_line, format_number, load_run_payload, repeats_line
+from .data import (
+    build_report_data,
+    findings_line,
+    format_number,
+    load_run_payload,
+    prompt_words_line,
+    repeats_line,
+)
 
 _SCRIPT_PATTERN = re.compile(r"<script\b[^>]*>.*?</script>", re.IGNORECASE | re.DOTALL)
 _DANGEROUS_HTML_TAG = re.compile(
@@ -145,6 +152,9 @@ def render_markdown_report(report_data: dict[str, Any]) -> str:
     headline = findings_line(summary)
     if headline:
         lines.extend([f"Findings: {headline}.", ""])
+    prompt_words = prompt_words_line(summary)
+    if prompt_words:
+        lines.extend([f"Worth a look: {_md_escape(prompt_words)}.", ""])
     repeats = repeats_line(summary)
     if repeats:
         lines.extend([f"{repeats}. Each repeat is marked in the case overview.", ""])
