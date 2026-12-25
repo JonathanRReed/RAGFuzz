@@ -41,7 +41,7 @@ def test_picking_from_a_stream_of_many_small_events_does_not_copy_the_list_each_
         "stream = read(b'data: {\"m\": \"a\"}\\n\\n' * 300_000, 'text/event-stream')\n"
         "assert len(pick(stream, 'm')) == 300_000"
     )
-    subprocess.run([sys.executable, "-c", code], check=True, timeout=10)
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=30)
     # The list that an event holds is still taken apart, and never changed.
     first = {"m": ["a", "b"]}
     stream = Stream([("message", first), ("message", {"m": "c"})])

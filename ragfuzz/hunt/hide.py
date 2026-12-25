@@ -26,6 +26,10 @@ REDACTED = "[REDACTED]"
 # the other, in seconds of computing, nothing of the text is shown.
 LONGEST = 5.0
 TOO_LONG = "[REDACTED: checking this text for logins took too long]"
+# The same for how many logins it can make RAGFuzz remember, in characters of all their spellings.
+MOST_KEPT = 50_000_000
+A_SPELLING = 100  # what one takes besides its characters
+TOO_MANY = "[REDACTED: this app gave out more logins than RAGFuzz can look for]"
 # A value shorter than this is hidden only where it stands as a word of its own.
 SHORT_LIMIT = 6
 # Shorter than this is no login. Hiding "1" would take the numbers out of the results.
@@ -115,7 +119,8 @@ _WRITTEN = re.compile(
     r"|(?P<nothing>\\+)"
     rf"|(?P<url>{_BYTE}(?:[0-7][0-9a-fA-F]|[cCdD][0-9a-fA-F]{_LATER}"
     rf"|[eE][0-9a-fA-F]{_LATER}{_LATER}|[fF][0-4]{_LATER}{_LATER}{_LATER}))"
-    r"|(?P<page>&(?:amp;)*(?:\#0{0,9}\d{1,7}|\#[xX]0{0,9}[0-9a-fA-F]{1,6}|[a-zA-Z]\w{1,30});)"
+    # "&amp;" is read by itself. What follows it can be a word that the app wrote.
+    r"|(?P<page>&(?:amp;)+|&(?:\#0{0,9}\d{1,7}|\#[xX]0{0,9}[0-9a-fA-F]{1,6}|[a-zA-Z]\w{1,30});)"
     r"|(?P<sign>[+\n\r\t\b\f])"
 )
 _BACKSLASH = rf"\\|{_BYTE}5[cC]"
@@ -137,7 +142,7 @@ def _read(found: re.Match[str]) -> str:
         hexes = re.findall(rf"{_BYTE}([0-9a-fA-F]{{2}})(?=%|$)", text)
         return bytes.fromhex("".join(hexes)).decode("utf-8", "replace")
     if kind == "page":
-        return html.unescape(re.sub(r"^&(?:amp;)*(?!$)", "&", text))
+        return "&" if text.startswith("&amp;") else html.unescape(text)
     codes = b"".join(bytes.fromhex(code) for code in re.findall(r"u([0-9a-fA-F]{4})", text))
     return codes.decode("utf-16-be", "replace")
 
@@ -269,6 +274,7 @@ class Hide:
 
     def __init__(self) -> None:
         self._values: dict[str, set[str]] = {}  # each login with its spellings
+        self._room = MOST_KEPT  # below nothing, some login is not remembered
 
     @classmethod
     def from_spec(cls, spec: AppSpec) -> Hide:
@@ -294,8 +300,14 @@ class Hide:
     def add(self, value: str) -> None:
         """Remember a login in all its forms. A plain word stays readable, whatever it is for."""
         for form in _forms(value.strip()):
+            if self._room < 0:
+                return  # no text is shown any more
             if len(form) >= SHORTEST and not PLAIN_WORD.fullmatch(form) and form not in self._values:
-                self._values[form] = _spellings(form)
+                spellings = _spellings(form)
+                self._room -= sum(len(spelling) + A_SPELLING for spelling in spellings)
+                self._values[form] = spellings
+                if self._room < 0:
+                    self._values.clear()
 
     def _add_if_login(self, name: str, value: str, *, like_a_key: bool = False) -> None:
         """Remember a named value when its name says "login", or when it looks like one."""
@@ -336,6 +348,8 @@ class Hide:
 
     def _add_fields(self, data: Any, name: str = "") -> None:
         """Remember every login in a body, by the name of its field."""
+        if self._room < 0:
+            return
         for field, value in _named(data, name):
             # A call that changes a setting often says which one in a field named "key".
             if not (field.lower() == "key" and PLAIN_WORDS.fullmatch(value)):
@@ -363,6 +377,9 @@ class Hide:
             self.add(session_id)
         self._add_fields(data)
 
+    def _knows_none(self) -> bool:
+        return not self._values and self._room >= 0
+
     def _places(self, text: str, until: float = math.inf) -> Iterator[tuple[int, int]]:
         """Where a login stands. Those that touch are one."""
         rounds, all_hidden = _Rounds(text, until), bytearray(len(text))
@@ -384,8 +401,10 @@ class Hide:
 
     def text(self, value: str, *, keep: str = "") -> str:
         """Replace every known login with ``[REDACTED]``. ``keep`` always stays readable."""
-        if not value or not self._values:
+        if not value or self._knows_none():
             return value
+        if self._room < 0:
+            return f"{TOO_MANY} {keep}" if keep and keep in value else TOO_MANY
         until = thread_time() + LONGEST
         try:
             return keep.join(
@@ -396,7 +415,7 @@ class Hide:
 
     def finding(self, item: SavedFinding) -> SavedFinding:
         """Scrub a saved finding while keeping every field ``recheck`` needs intact."""
-        if not self._values:
+        if self._knows_none():
             return item
         keep = item.planted
         return item.model_copy(
@@ -416,7 +435,7 @@ class Hide:
 
     def summary(self, data: dict[str, Any]) -> dict[str, Any]:
         """Scrub free-text fields in a hunt summary before saving or printing."""
-        if not self._values:
+        if self._knows_none():
             return data
         return {
             **data,
