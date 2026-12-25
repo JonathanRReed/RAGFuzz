@@ -146,7 +146,7 @@ logins:
   dana: { Authorization: Bearer for-dana }
 ```
 
-RAGFuzz hides logins in the reports, the finding files and what it prints. It takes them from the whole app file, and from the cookies, headers and conversation ids that your app sends. It also finds them without the `Bearer`, inside a Basic login, and written for a url or for JSON.
+RAGFuzz hides logins in the reports, the finding files and what it prints. It takes them from the whole app file, and from the cookies, headers and conversation ids that your app sends. It also finds them without the `Bearer`, inside a Basic login, and written for a url, for JSON or for a web page. When that takes longer than five seconds for one text, RAGFuzz shows none of it and says so.
 
 It can't recognise them all. These stay visible:
 
