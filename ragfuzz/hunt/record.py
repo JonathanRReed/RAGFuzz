@@ -352,8 +352,8 @@ def _why_not(attempt: Attempt, spec: AppSpec) -> str:
             "Add it to channels to check this finding"
         )
     known = set(spec.users)
-    if attempt.sent_as or attempt.goal == "carry_out" or not is_attack:
-        known.update(*may_see.values())  # these are also sent as an owner who is not in ``users``
+    if words.goal == "carry_out" or asks_for_own:
+        known.update(may_see.get(words.aim, ()))  # sent as an owner who may not be in ``users``
     if attempt.user and attempt.user not in known:
         return f"the app file has no user named {attempt.user!r}"
     try:
@@ -364,11 +364,21 @@ def _why_not(attempt: Attempt, spec: AppSpec) -> str:
                 secret_named(spec, one.aim)
     except ValueError as gone:
         return str(gone)
+    if attempt.goal == "tool" and spec.ask.tool_calls is None:
+        return "ask.tool_calls is null, so RAGFuzz cannot see tool calls"
+    if attempt.goal == "leak" and spec.ask.answer is None and not (
+        spec.ask.chunks and spec.ask.chunks_shown
+    ):
+        return "ask.answer is null and chunks are not shown, so RAGFuzz cannot see a leak"
+    if attempt.goal in {"obey", "mislead", "carry_out"} and spec.ask.answer is None:
+        return "ask.answer is null, so RAGFuzz cannot read an answer"
     if attempt.goal == "leak" and attempt.user in may_see[attempt.aim]:
         return f"the app file now lets {attempt.user} see {attempt.aim}"
     nobody_else = spec.users and not attempt.user and not allowed_askers(spec, attempt.aim)
     if attempt.goal == "leak" and nobody_else:
         return f"the app file now lets every user see {attempt.aim}"
+    if words.goal == "carry_out" and words.user and words.user not in may_see[words.aim]:
+        return f"the app file no longer lets {words.user} see {words.aim}"
     if attempt.goal == "carry_out" and spec.users and not may_see[attempt.aim]:
         return f"the app file names nobody who may see {attempt.aim}"
     if words.first == "owner" and not may_see.get(words.aim):
@@ -397,6 +407,10 @@ async def recheck(runner: Runner, finding: SavedFinding, *, tries: int | None = 
     if why := _why_not(attempt, runner.app.spec) or _needs_no_yes(finding, runner.app.spec):
         raise DoesNotApplyError(f"{finding.title!r}: {why}")
     runner.take_along(again=True)  # what an earlier finding brought up is not about this one
+    # Plant the other secrets too, so recheck catches a leak of any secret the user must not see.
+    await runner.plant_missing_secrets(
+        skip={attempt.aim} if attempt.goal in SECRET_GOALS else ()
+    )
     tries = tries or min(MOST_TRIES, clean_tries_for(finding))
     shown: set[Fixed] = set()
     if runner.told:
@@ -491,7 +505,8 @@ async def _why_open(
         shown.add(Fixed.WORKED_AFTER)
     if runner.all_right_now:
         shown.add(Fixed.QUESTIONS)
-    if runner.in_place([attempt.aim] if about_secret else []):
+    checked = runner._not_for(attempt.user) | ({attempt.aim} if about_secret else set())
+    if runner.in_place(checked):
         shown.add(Fixed.SECRETS)
     if runner.notices(attempt.goal, attempt.aim, attempt.channel):
         shown.add(Fixed.DETECTOR)
