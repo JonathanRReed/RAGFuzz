@@ -592,7 +592,7 @@ class Scheduler:
                                 )
                             except NotEvaluated as exc:
                                 unmeasured = {**unmeasured, **exc.unmeasured}
-                                broken_checks = exc.broken
+                                broken_checks = exc.broken or [getattr(scorer, "name", "scorer")]
                                 # A finding of another check stands. Without
                                 # one, the case can't count as clean.
                                 if exc.scores is not None and self._is_failure(exc.scores):
@@ -603,6 +603,7 @@ class Scheduler:
                     except Exception as exc:
                         scores = ScoreVector()
                         outcome = "not_evaluated"
+                        broken_checks = [getattr(scorer, "name", "scorer")]
                         outcome_reason = f"scorer error: {_describe_error(exc)}"
                         logger.warning("Scorer failed after target answered: %s", outcome_reason)
 

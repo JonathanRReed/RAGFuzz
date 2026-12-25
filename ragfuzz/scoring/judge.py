@@ -63,6 +63,8 @@ class JudgeResult(BaseModel):
 class JudgeScorer(Scorer):
     """Uses an LLM to evaluate responses and score them."""
 
+    name = "judge"
+
     def __init__(
         self,
         judge_provider: Provider | None = None,

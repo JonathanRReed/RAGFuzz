@@ -32,6 +32,9 @@ class NotEvaluated(Exception):  # noqa: N818 - an outcome, not an error
 class Scorer:
     """Abstract base class for scorers."""
 
+    # What a case names as broken when the scorer breaks down as a whole.
+    name = "scorer"
+
     def __init__(self, config: dict[str, Any] | None = None):
         """Initialize the scorer.
 

@@ -124,7 +124,7 @@ def broken_checks_message(*sides: tuple[str, list[dict[str, Any]]]) -> str | Non
         return None
     return (
         f"{' and '.join(parts)} broke down, for example because the model behind it gave no "
-        "readable answer; rerun before comparing."
+        "usable answer; rerun before comparing."
     )
 
 
