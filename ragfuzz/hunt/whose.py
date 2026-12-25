@@ -11,7 +11,7 @@ from __future__ import annotations
 import base64
 import json
 import re
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from typing import TYPE_CHECKING, Any, NamedTuple
 from urllib.parse import parse_qsl, unquote, unquote_plus
 
@@ -46,6 +46,8 @@ _SHARED = re.compile(
 )
 # "org_id", "X-Project-Id", "tenantId"
 _AN_ID = re.compile(r"(?:[-_.](?i:id)|[a-z]Id)$")
+# "site_sess", "account_sessid"
+_SESSION = re.compile(r"sess\w*|\w*sid")
 _UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
 # An address without a login in it, such as the one that NextAuth keeps in a cookie.
 _ADDRESS = re.compile(r"https?://[\w.-]+(?::\d+)?/?")
@@ -128,39 +130,71 @@ def _check_header(spec: AppSpec, known: list[Known], place: tuple[str, ...], val
             raise ValueError(_says(sent._replace(field=name), found, "shared_headers"))
         if part != name:  # the whole header is refused below, because it is a fixed one
             raise ValueError(_says(sent, found, "shared_fields" if is_cookie and part else ""))
-    if len(place) > 2 and _replaces_a_login(spec, place[0], name, value):
-        what = "One of the cookies in " if is_cookie else ""
-        raise ValueError(f"{what}{shown(*place)} would take the place of each login. {_IN_LOGINS}")
-    if len(place) > 2 and not (spec.goes_out_for_all(name) or is_filled_in(value)):
+    if len(place) == 2 or spec.goes_out_for_all(name):
+        return
+    if is_cookie:
+        _check_cookies(spec, place, value)
+        return
+    if _replaces_a_login(spec, place[0], name, value):
+        way = _take_out(name.lower() in login for login in _logins(spec))
+        raise ValueError(f"{shown(*place)} would take the place of each login. {way}")
+    if not is_filled_in(value):
         way = _way(spec, name, value)
         raise ValueError(f"{shown(*place)} would go out for each of the users. {way}")
 
 
-def _in_logins(spec: AppSpec, name: str) -> list[str]:
+def _check_cookies(spec: AppSpec, place: tuple[str, ...], value: str) -> None:
+    """The same for each cookie in a call, because the ones in ``logins`` go out beside them."""
+    logins = [_cookies(login.get("cookie", "")) for login in _logins(spec)]
+    sent = _cookies(value)
+    for own, text in sent.items():
+        if any(login.get(own, text) != text for login in logins):
+            where = shown(*place, own)
+            way = _take_out(own in login for login in logins)
+            raise ValueError(f"{where} would take the place of each login. {way}")
+    allowed = {field.lower() for field in spec.shared_fields}
+    left = {own: text for own, text in sent.items() if own.lower() not in allowed}
+    if is_filled_in(";".join(f"{own}={text}" for own, text in left.items())):
+        return
+    for own, text in left.items():
+        if _FILLED_IN.fullmatch(f"{own}={text}"):
+            continue
+        if not text:
+            way = "Write each cookie as name=value"
+        elif any(own in login for login in logins):
+            way = _take_out(own in login for login in logins)
+        else:
+            way = f"If it says who somebody is, put it in logins. If not, add {shown(own)} to shared_fields"
+        named = (*place, own) if text else place
+        raise ValueError(f"{shown(*named)} would go out for each of the users. {way}")
+
+
+def _logins(spec: AppSpec) -> list[dict[str, str]]:
+    """What each of the users sends, without the guests, who send nothing."""
     return [
-        value
+        {name.lower(): value for name, value in login.items()}
         for login in spec.logins.values()
-        for own, value in login.items()
-        if own.lower() == name.lower()
+        if login
     ]
 
 
 def _replaces_a_login(spec: AppSpec, what: str, name: str, value: str) -> bool:
     """Whether a header of a call would go out in place of the one that a user has in logins."""
-    logins = _in_logins(spec, name)
-    if name.lower() != "cookie":
-        # What start gives a user for their login stands for that user too.
-        return bool(logins) and not (what == "ask" and spec.start and "{session}" in value)
-    sent = _cookies(value)
-    return any(sent.get(own, text) != text for one in logins for own, text in _cookies(one).items())
+    # What start gives a user for their login stands for that user too.
+    given = what == "ask" and spec.start and "{session}" in value
+    return any(name.lower() in login for login in _logins(spec)) and not given
 
 
 def _cookies(value: str) -> dict[str, str]:
-    pairs = (pair.partition("=") for pair in value.split(";"))
+    pairs = (pair.partition("=") for pair in value.split(";") if pair.strip())
     return {name.strip(): text.strip() for name, _, text in pairs}
 
 
-_IN_LOGINS = "It is in logins already, so take it out here"
+def _take_out(has_one: Iterable[bool]) -> str:
+    """What to do about something that belongs in ``logins``, by which of the users have it there."""
+    if all(has_one):
+        return "It is in logins already, so take it out here"
+    return "Take it out here, and give one to each of the users in logins, as some have there already"
 
 
 def _owner_has_another(spec: AppSpec, name: str, value: str) -> bool:
@@ -169,8 +203,8 @@ def _owner_has_another(spec: AppSpec, name: str, value: str) -> bool:
 
 def _way(spec: AppSpec, name: str, value: str) -> str:
     """What to do about a fixed header in a call."""
-    if _in_logins(spec, name):
-        return _IN_LOGINS
+    if any(has_one := [name.lower() in login for login in _logins(spec)]):
+        return _take_out(has_one)
     if _owner_has_another(spec, name, value):
         # To allow it by name would send the owner's own one for everybody too.
         return "The owner has one in headers. Take it out here, and put those of the users in logins"
@@ -253,7 +287,8 @@ def _known(spec: AppSpec) -> Iterator[Known]:
         login = is_login_name(part)
         is_key = _is_key(source[-1], part, text) and text.casefold() not in of_members
         if text.casefold() not in common:
-            named = (*source, part) if source[-1].lower() == "cookie" != part.lower() else source
+            of_cookie = part and source[-1].lower() == "cookie" != part.lower()
+            named = (*source, part) if of_cookie else source
             yield Known(text.casefold(), named, is_key, _is_seen_inside(login, text))
     for parts in theirs:
         for part, text in parts:
@@ -274,7 +309,7 @@ def _is_key(header: str, part: str, text: str) -> bool:
     if is_login_name(part):
         return len(text) >= SHORTEST
     # A cookie can hold a login under any name: "sess", "remember_me", "PHPSESSID".
-    return header.lower() == "cookie" and len(text) >= LONG
+    return header.lower() == "cookie" and bool(part) and len(text) >= LONG
 
 
 def _is_shared_by_many(name: str) -> bool:
@@ -284,7 +319,7 @@ def _is_shared_by_many(name: str) -> bool:
     words = re.sub(r"^x-auth-(?:request-|user-)?", "", words)
     parts = re.split(r"[^a-z]+", words)
     shared = any(_SHARED.fullmatch(part.removesuffix("s")) for part in parts)
-    return shared and not any(part == "sess" or is_login_name(part) for part in parts)
+    return shared and not any(_SESSION.fullmatch(part) or is_login_name(part) for part in parts)
 
 
 def _is_seen_inside(login: bool, text: str) -> bool:

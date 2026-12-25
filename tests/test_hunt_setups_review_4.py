@@ -92,7 +92,7 @@ def test_a_setting_beside_a_filled_in_cookie_is_fine() -> None:
     sent = sent_for_others(changes)
     assert sent and not [item for item in sent if KEY in item]
     changes["ask"]["headers"]["Cookie"] = "sid={session}; pass=hunter"
-    assert "put those of the users in logins" in refused(**changes)
+    assert "put it in logins" in refused(**changes)
 
 
 def test_the_advice_for_a_header_that_is_also_in_logins_helps() -> None:

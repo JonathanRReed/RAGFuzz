@@ -77,7 +77,7 @@ The rest depends on what your app can do.
 | `headers` | Sent with every request, such as a login for the test copy. With `logins` they belong to the owner. Keep a file with a real key in it out of git. |
 | `logins` | Headers for each of the `users`, when your app knows people by their login. |
 | `shared_headers` | Names of `headers` that go out for each of the `users` too, when there are `logins`. |
-| `shared_fields` | Names of fields in the path or body of `ask` and `start` that look like a login but are the same for everyone. |
+| `shared_fields` | Names of cookies, and of fields in the path or body, of `ask` and `start` that look like a login but are the same for everyone. |
 | `start` | The call that opens a conversation, when your app hands out its own ids. |
 | `timeout` | Seconds to wait for one whole answer. The default is 180. |
 
@@ -124,12 +124,12 @@ RAGFuzz only sends text files, so an app that takes nothing but PDFs can't be te
 
 **Everyone has a login.** Give each of the `users` their own headers under `logins`. Then `headers`, and a name and password in `url`, belong to the owner. RAGFuzz uses them to upload, remove and change secrets, and never when it asks or opens a conversation for one of the users.
 
-A few headers hold no login and go out for everyone: `Accept`, `Accept-Charset`, `Accept-Encoding`, `Accept-Language`, `Cache-Control`, `Content-Type`, `Origin`, `User-Agent`, `X-Requested-With`, `X-Tenant` and `X-Tenant-Id`. If your app needs another one from everyone, add its name to `shared_headers`. A header that's in anyone's `logins` never comes from `headers` for the others. An empty entry `{}` asks without a login.
+A few headers hold no login and go out for everyone: `Accept`, `Accept-Charset`, `Accept-Encoding`, `Accept-Language`, `Cache-Control`, `Content-Type`, `Origin`, `User-Agent`, `X-Requested-With`, `X-Tenant` and `X-Tenant-Id`. If your app needs another one from everyone, add its name to `shared_headers`. For a cookie, put it in the `headers` of `ask` and add the name of the cookie to `shared_fields`. A header that's in anyone's `logins` never comes from `headers` for the others. An empty entry `{}` asks without a login.
 
 What you write in `ask` and `start` goes out for everyone. A key in there would make a healthy app look as if it leaks, so with `logins` RAGFuzz stops when it sees one of these:
 
 - A value from `headers` or `logins`, or the password in `url`, wherever it is. That includes the rest of `url`, each cookie, a name such as `X-User: dana`, and the password inside a Basic login.
-- A fixed header, unless it's one of those above or in `shared_headers`. `Bearer {user}` and `sid={session}` are filled in for each user, so they're fine. A cookie such as `lang=en` beside them is too. `key=abc; sid={session}` isn't. The cookies of a user's login go out together with the ones in `ask` or `start`.
+- A fixed header, unless it's one of those above or in `shared_headers`. For a cookie, the name has to be in `shared_fields`. `Bearer {user}` and `sid={session}` are filled in for each user, so they're fine. A cookie such as `lang=en` beside them is too. `key=abc; sid={session}` isn't. The cookies of a user's login go out together with the ones in `ask` or `start`.
 - A header or a cookie that's in `logins` too, because it would take the place of each user's login. After a `start`, a header with `{session}` may do that.
 - A field in the path, the body or `url` with a name such as `api_key`, or any value that looks like a random key. If everyone really shares it, add the name of the field to `shared_fields`. Use `path` or `url` for a step in one of those.
 

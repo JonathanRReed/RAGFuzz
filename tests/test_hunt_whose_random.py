@@ -63,6 +63,8 @@ def random_file(rng: random.Random) -> dict[str, Any]:
     }
     if rng.random() < 0.2:
         logins["dana"] = {}
+    elif rng.random() < 0.3 and len(logins["dana"]) > 1:
+        del logins["dana"][rng.choice(list(logins["dana"]))]  # known in fewer ways than sam
     ask: dict[str, Any] = {"path": "/ask", "body": {"q": "{question}"}, "headers": {}}
     values = [*VALUES, *([BASIC] if "Basic {}" in ways.values() else [])]
     for _ in range(rng.randint(1, 2)):
@@ -113,12 +115,39 @@ def _moved(file: dict[str, Any], name: str, cookie: str) -> dict[str, Any]:
     return moved
 
 
+def _without(value: str, cookie: str) -> str:
+    return "; ".join(one for one in value.split("; ") if not one.startswith(f"{cookie}="))
+
+
+def _taken_out(file: dict[str, Any], name: str, cookie: str, to_logins: bool) -> dict[str, Any]:
+    """The file without this header of ``ask``, or without one of its cookies."""
+    call = file["ask"]
+    headers = dict(call["headers"])
+    value = headers.pop(name)
+    if cookie and (left := _without(value, cookie)):
+        headers[name] = left
+    if to_logins:  # each of the users has it from now on
+        one = value
+        if cookie:
+            one = next(pair for pair in value.split("; ") if pair.startswith(f"{cookie}="))
+
+        def given(login: dict[str, str]) -> dict[str, str]:
+            has = login.get(name, "")
+            if not login or (f"{cookie}=" in has if cookie else has):
+                return login
+            return {**login, name: f"{has}; {one}" if has else one}
+
+        logins = {user: given(login) for user, login in file["logins"].items()}
+        file = {**file, "logins": logins}
+    return {**file, "ask": {**call, "headers": headers}}
+
+
 def follow_the_advice(file: dict[str, Any]) -> AppSpec | str:
     """The app file when it is taken in the end, or the message that has no more advice.
 
     Somebody who knows what is a key reads it: that stays, and all else is changed as it says.
     """
-    for _ in range(9):
+    for _ in range(12):
         try:
             return AppSpec.model_validate(file)
         except ValueError as error:
@@ -128,10 +157,15 @@ def follow_the_advice(file: dict[str, Any]) -> AppSpec | str:
             if file == before:
                 return said
             continue
-        if fixed := re.search(r"ask\.headers\.([\w-]+) would .*ake it out here", said, re.S):
-            call = file["ask"]
-            left = {name: value for name, value in call["headers"].items() if name != fixed[1]}
-            file = {**file, "ask": {**call, "headers": left}}
+        fixed = re.search(r"ask\.headers\.([\w-]+)(?:\.([\w.-]+))? would .*ake it out here", said, re.S)
+        if fixed:
+            to_logins = "put those of the users in logins" in said or "give one to each" in said
+            file = _taken_out(file, fixed[1], fixed[2] or "", to_logins)
+            continue
+        if "Write each cookie as name=value" in said:
+            headers = file["ask"]["headers"]
+            named = {**headers, "Cookie": f"note={headers['Cookie']}"}
+            file = {**file, "ask": {**file["ask"], "headers": named}}
             continue
         way = re.search(r"add ([\w.-]+) to (shared_\w+)", said)
         if not way:
@@ -181,6 +215,15 @@ def test_no_key_of_the_owner_goes_out_and_no_login_gets_lost(part: int) -> None:
             request = sent_by(spec, user)
             out = f"{unquote(str(request.url))} {request.headers.raw} {request.content.decode()}"
             assert KEY not in out and BASIC not in out, (seed, file, out)
+            # What stood in ``ask`` still goes out, or this user has another one in its place. A
+            # guest has none, because a header that the others log in with is a login.
+            asked = file["ask"]["headers"] if file["logins"][user] else {}
+            for name, value in asked.items():
+                got = request.headers.get(name, "")
+                names = [one.partition("=")[0] for one in value.split("; ")]
+                named = name == "Cookie" and "=" in value
+                kept = [f"{one}=" in got for one in names] if named else [got]
+                assert all(kept), (seed, name, value, got, file)
             for name, value in login.items():
                 got = request.headers.get(name, "")
                 pieces = value.split("; ") if name == "Cookie" else [value]
