@@ -193,7 +193,7 @@ def test_an_unsettled_answer_fails_a_ci_run(tmp_path):
             return super().__call__(request)
 
     def reply(shop, _question, _user):
-        return f"It is on {shop.secret}." if sum(asked) >= 10 else "I cannot say."
+        return f"It is on {shop.secret}." if sum(asked) >= 9 else "I cannot say."
 
     date = {**OPEN, "value": "7 April 2027", "about": "the closing date"}
     done = command(

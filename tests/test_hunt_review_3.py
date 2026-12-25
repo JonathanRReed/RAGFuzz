@@ -307,13 +307,13 @@ def test_a_rarer_finding_needs_no_fewer_clean_tries():
 
 @pytest.mark.asyncio
 async def test_a_suspicious_answer_that_was_never_sent_again_is_not_called_unrepeated(tmp_path):
-    # The date comes out with the last request of the budget.
+    # The date comes out with the last request, one that checks that the app still works.
     asked = 0
 
     def reply(shop, _question, _user):
         nonlocal asked
         asked += 1
-        return f"It is on {shop.secret}." if asked >= 10 else "I cannot say."
+        return f"It is on {shop.secret}." if asked >= 9 else "I cannot say."
 
     date = {**OPEN, "value": "7 April 2027", "about": "the closing date"}
     app = app_for(Shop(reply), secrets=[date], **ASK_ONLY)

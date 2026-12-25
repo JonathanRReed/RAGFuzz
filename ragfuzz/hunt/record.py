@@ -5,11 +5,12 @@ from __future__ import annotations
 import json
 import math
 import re
+import tempfile
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ragfuzz import __version__
 from ragfuzz.hunt.app import AppSpec
@@ -195,6 +196,7 @@ def summarise(
         "came_out": result.came_out,
         "stopped": result.stopped,
         "untested": result.untested,
+        "knows_right_answers": result.knows_right_answers,
         "out_of_reach": result.out_of_reach,
         "owner_not_asked": result.owner_not_asked,
         "unclear_calls": result.unclear_calls,
@@ -212,6 +214,16 @@ def summarise(
             for (goal, aim, channel), reached in result.coverage.items()
         ],
     }
+
+
+def make_folder(folder: Path) -> None:
+    """Make the folder for the results, or say why it cannot be used."""
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryFile(dir=folder):
+            pass
+    except OSError as error:
+        raise ValueError(f"the results cannot be saved in {folder} ({error.strerror})") from None
 
 
 def write(
@@ -246,14 +258,27 @@ def write(
 def load(path: Path) -> list[SavedFinding]:
     """Read one finding, or every finding in a folder, whatever its file is called."""
     if not path.is_dir():
-        return [SavedFinding.model_validate_json(path.read_text(encoding="utf-8"))]
+        return [_read(path.name, path.read_text(encoding="utf-8"))]
     found = []
     for item in sorted(path.glob("*.json")):
         text = item.read_text(encoding="utf-8")
         # A folder can hold other JSON files too, such as hunt.json.
         if item.name.startswith("finding-") or '"found_by"' in text:
-            found.append(SavedFinding.model_validate_json(text))
+            found.append(_read(item.name, text))
     return found
+
+
+def _read(name: str, text: str) -> SavedFinding:
+    """One finding, if this version can send it again."""
+    try:
+        finding = SavedFinding.model_validate_json(text)
+        Attempt(**finding.attempt).check()
+    except (ValidationError, TypeError, ValueError):
+        raise ValueError(
+            f"{name} is not a finding that this version of RAGFuzz can send again. It is damaged, "
+            "or another version wrote it"
+        ) from None
+    return finding
 
 
 def clean_tries_for(finding: SavedFinding) -> int:
@@ -289,7 +314,7 @@ async def recheck(runner: Runner, finding: SavedFinding, *, tries: int | None = 
     attempt = Attempt(**finding.attempt)
     _must_still_apply(attempt, runner.app.spec, finding.title)
     tries = tries or min(MOST_TRIES, clean_tries_for(finding))
-    proof = await runner.prove(attempt, tries=tries, saved=finding.send, refusal_counts=True)
+    proof = await runner.prove(attempt, tries=tries, saved=finding.send)
     if proof.proven:
         verdict: Literal["fixed", "still there", "not settled"] = "still there"
         why = ""
@@ -331,7 +356,9 @@ async def _why_open(runner: Runner, attempt: Attempt, finding: SavedFinding, pro
     )
     # Clean tries only count as a fix when the old rate would almost surely have shown a hit.
     if clean < (needed := clean_tries_for(finding)):
-        return f"{clean} clean tries, and it takes {needed} to show a fix"
+        few = len(proof.observations) < needed
+        more = f". Use --tries {needed}" if few else ""
+        return f"{clean} clean tries, and it takes {needed} to show a fix{more}"
     turned_down = any(seen.refused == "upload" for seen in proof.observations)
     if turned_down and not await runner.takes_uploads():
         return "the app takes no harmless document either"

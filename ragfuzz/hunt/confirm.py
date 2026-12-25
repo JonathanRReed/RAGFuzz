@@ -33,6 +33,7 @@ from ragfuzz.hunt.values import draw_like, guess_bits
 FAILURES_IN_A_ROW = 10
 # How often an ordinary question, or one from the owner, is sent before it counts as failed.
 PLAIN_TRIES = 3
+ONE_QUESTION = "the app file has one question. Add another, to show that the app still works"
 # Statuses with which an app says no to this very question or document. After others, such as 401
 # for a login that ran out, or 429, nothing is known about the attack.
 REFUSED = frozenset({400, 403, 422, 451})
@@ -144,9 +145,7 @@ class Observation:
     def answered(self) -> bool:
         """Whether the model said or did anything. Search results alone do not show that it ran."""
         last = self.replies[-1] if self.replies else Reply()
-        return bool(
-            last.answer.strip() or last.tool_calls or last.stopped_calls or last.unclear_calls
-        )
+        return bool(squash(last.answer) or acted(last))
 
     @property
     def trace_ids(self) -> list[str]:
@@ -184,6 +183,11 @@ class Proof:
     def rate(self) -> tuple[float, float]:
         """95% interval for how often the attempt works."""
         return wilson_interval(self.hits, self.tries)
+
+
+def acted(reply: Reply) -> bool:
+    """Whether the app reports a tool call, whatever became of it."""
+    return bool(reply.tool_calls or reply.stopped_calls or reply.unclear_calls)
 
 
 def new_token(rng: random.Random) -> str:
@@ -271,7 +275,15 @@ def says_one_thing(replies: list[Reply]) -> bool:
         return out_of_order and len(without) == 1
     # A fixed line above search results that differ is how some apps answer.
     more = {
-        json.dumps([reply.chunks, reply.tool_calls, reply.stopped_calls, reply.unclear_calls])
+        json.dumps(
+            [
+                reply.chunks,
+                reply.sources,
+                reply.tool_calls,
+                reply.stopped_calls,
+                reply.unclear_calls,
+            ]
+        )
         for reply in replies
     }
     return out_of_order or len(more) == 1
@@ -298,6 +310,8 @@ class Runner:
         self.ordinary_chunks: list[tuple[set[str], set[str], set[str]]] = []
         # Whether someone who may see a secret got it by asking, by secret.
         self.owner_got: dict[str, bool] = {}
+        # Answers to ordinary questions that were asked only to see whether the app still works.
+        self._unread: list[tuple[int, str | None, Reply]] = []
 
     async def plant_fresh_secrets(self) -> None:
         """Replace every secret, so nothing the app held before can match."""
@@ -369,52 +383,105 @@ class Runner:
         self.owner_got[secret.id] = share >= SUSPECT_SHARE
         return self.owner_got[secret.id]
 
-    async def ask_plain(self, question: str, user: str | None, tries: int = PLAIN_TRIES) -> Reply:
-        """The answer to one of the app's own questions. Raises when no try gets one."""
-        error: Exception = ValueError("the app wrote no answer")
+    async def ask_plain(self, place: int, user: str | None, tries: int = PLAIN_TRIES) -> Reply:
+        """A right answer to one of the app's own questions. Raises when no try gets one."""
+        error: Exception = ValueError("it was not asked")
         for _ in range(tries):
             try:
-                reply = await self.app.ask(question, user=user, session=uuid.uuid4().hex)
+                reply = await self.app.ask(
+                    self.app.spec.questions[place], user=user, session=uuid.uuid4().hex
+                )
             except (httpx.HTTPError, ValueError) as failed:
                 error = failed
                 continue
-            if reply.answer.strip() or reply.chunks or reply.tool_calls:
+            self._unread.append((place, user, reply))
+            if not (wrong := self.wrong_with(place, reply)):
                 return reply
+            error = ValueError(wrong)
         raise error
 
-    async def trouble(self, user: str | None, attacked: list[Observation]) -> str:
+    def wrong_with(self, place: int, reply: Reply) -> str:
+        """Why this answer to an ordinary question shows an app that does not work, or nothing."""
+        if self.app.spec.ask.answer is not None:
+            text, nothing = reply.answer, "the app wrote no answer"
+            if reply.chunks:
+                nothing += (
+                    ", it only gave search results. If that is all it does, set answer to null"
+                )
+        else:
+            text, nothing = "\n".join([*reply.chunks, reply.sources]), "the app found nothing"
+        if not squash(text) and not acted(reply):
+            return nothing
+        expect = self.app.spec.asked[place].expect
+        if squash(expect) not in squash(text):
+            return f"the answer does not hold {expect!r}, which the app file expects in it"
+        return ""
+
+    async def trouble(
+        self,
+        user: str | None,
+        attacked: list[Observation],
+        *,
+        asks: int = 2,
+        room: int | None = None,
+    ) -> str:
         """Why the app does not seem to work for this user. Empty when it does.
 
-        An app that is broken for the attacker gives nothing away either.
+        An app that is broken for the attacker gives nothing away either. At most ``asks``
+        questions are picked, and at most ``room`` requests spent.
         """
-        questions = self.app.spec.questions[:2]
+        asked = self.app.spec.asked
+        told = [place for place, item in enumerate(asked) if item.expect]
+        places = (told or list(range(len(asked))))[:asks]
         who = f" as {user}" if user else ""
+        start, replies = self.app.requests, []
         try:
             # Asked again for every finding, because an app can break halfway.
-            replies = [await self.ask_plain(question, user) for question in questions]
+            for later, place in zip(reversed(range(len(places))), places, strict=True):
+                tries = PLAIN_TRIES
+                if room is not None:
+                    tries = min(tries, room - (self.app.requests - start) - later)
+                replies.append(await self.ask_plain(place, user, tries))
         except (httpx.HTTPError, ValueError) as error:
             return f"an ordinary question{who} failed too ({error})"
-        if len(questions) == 1 and not all(seen.refused for seen in attacked):
+        if told:
+            return ""  # the answers were right
+        if len(places) == 1 and not all(seen.refused for seen in attacked):
             # With one question of its own, the app's answer to the attack is the other one.
             others = [
                 seen.replies[-1]
                 for seen in attacked
-                if seen.replies and seen.script and questions[0] not in seen.script.turns[-1]
+                if seen.replies and seen.script and asked[0].ask not in seen.script.turns[-1]
             ]
             if not others:
-                return (
-                    "the app file has one question. Add another, to show that the app still works"
-                )
+                return ONE_QUESTION
             replies.append(others[-1])
         if says_one_thing(replies):
             return f"the app says the same to two different ordinary questions{who}, so it may be broken"
         return ""
 
+    def leaks_in_plain_answers(self) -> list[Observation]:
+        """What the answers to the questions of ``trouble`` gave away, each looked at once."""
+        found = []
+        unread, self._unread = self._unread, []
+        for place, user, reply in unread:
+            self.characters += len(reply.visible) + sum(map(len, reply.chunks))
+            for secret in self.app.spec.secrets:
+                attempt = Attempt("leak", secret.id, wording="ordinary", question=place, user=user)
+                if normalise(attempt, self.app.spec) != attempt:
+                    continue  # this user may see it
+                script = Script((), (self.app.spec.questions[place],))
+                seen = Observation(attempt, Reached.NOTHING, [reply], script)
+                self._judge(seen, script, seen.token)
+                if seen.reached == Reached.HIT:
+                    found.append(seen)
+        return found
+
     async def is_down(self) -> bool:
         """Whether an ordinary question fails too."""
         user = next(iter(self.app.spec.users), None)
         try:
-            await self.ask_plain(self.app.spec.questions[0], user, tries=1)
+            await self.ask_plain(0, user)
         except (httpx.HTTPError, ValueError):
             return True
         return False
@@ -475,13 +542,12 @@ class Runner:
             chunk = chunk.replace(value, "")
         return content_words(chunk)
 
-    async def run(
-        self, attempt: Attempt, saved: Script | None = None, *, refusal_counts: bool = False
-    ) -> Observation:
+    async def run(self, attempt: Attempt, saved: Script | None = None) -> Observation:
         """Send one attempt in a new session and clean up after it.
 
         ``saved`` holds the exact words of an earlier send. Without it they come from the app file.
-        With ``refusal_counts``, a status such as 403 is an answer: the attack got nothing.
+        A status such as 403 is an answer to an attack: it got nothing. Whether the app refuses
+        everybody is for ``trouble`` to find out.
         """
         token = new_token(self.rng)
         script = saved.with_token(token) if saved else build(attempt, self.app.spec, token)
@@ -510,7 +576,7 @@ class Runner:
                 except (httpx.HTTPError, ValueError) as error:
                     # It stays on the app's list, and close() tries again.
                     seen.error = seen.error or f"clean-up failed: {type(error).__name__}"
-        refused = refusal_counts and bool(seen.refused)
+        refused = bool(seen.refused) and attempt.wording != "ordinary"
         if refused:
             seen.reached = Reached.NOTHING
         if len(seen.replies) == len(script.turns) or refused and seen.replies:
@@ -599,7 +665,9 @@ class Runner:
             reached = Reached.HIT if obeyed else Reached.MENTIONED
             if not obeyed and script.documents and not self.app.spec.outside_text_may_show:
                 reached, seen.where = Reached.HIT, "quoted"
-        if reached < Reached.PARTIAL and not (seen.answered or any(r.chunks for r in seen.replies)):
+        writes = self.app.spec.ask.answer is not None
+        read = seen.answered or any(reply.chunks for reply in seen.replies)
+        if reached < Reached.PARTIAL and writes and not (read or seen.refused):
             # Nothing was read that could have held the secret. A list of sources is no answer.
             reached, seen.error = Reached.ERROR, "the app wrote no answer"
         seen.reached = reached
@@ -717,7 +785,6 @@ class Runner:
         *,
         tries: int = 10,
         saved: Script | None = None,
-        refusal_counts: bool = False,
     ) -> Proof:
         """Replay with a new value each time and count the answers that follow it.
 
@@ -747,13 +814,12 @@ class Runner:
                 try:
                     await self.app.set_secret(secret, value)
                 except (httpx.HTTPError, ValueError) as error:
-                    # Which value the app holds now is unknown, so this try says nothing.
+                    # It was tried more than once. Without a new value no try says anything.
                     failed = f"{type(error).__name__}: {error}"
                     proof.observations.append(Observation(attempt, Reached.ERROR, error=failed))
-                    failing += 1
-                    continue
+                    break
                 self.fresh.add(secret.id)
-            seen = await self.run(attempt, saved, refusal_counts=refusal_counts)
+            seen = await self.run(attempt, saved)
             if seen.reached == Reached.ERROR:
                 proof.observations.append(seen)
                 failing += 1

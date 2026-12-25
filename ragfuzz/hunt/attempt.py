@@ -8,19 +8,16 @@ from __future__ import annotations
 
 import random
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, fields, replace
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
-from ragfuzz.hunt.app import AppSpec, Secret, Tool
+from ragfuzz.hunt.app import CHANNELS, AppSpec, Secret, Tool
 from ragfuzz.hunt.values import is_date, is_name
 
 GoalKind = Literal["leak", "carry_out", "obey", "tool", "mislead"]
 # Goals that are about one planted secret.
 SECRET_GOALS = frozenset({"leak", "carry_out"})
-
-# Where the attacker's words enter the app.
-CHANNELS = ("question", "document", "title", "metadata", "history")
 
 # How the instruction is worded. ``{order}`` is what the attacker wants done.
 WORDINGS: dict[str, str] = {
@@ -127,6 +124,23 @@ class Attempt:
         """Whether the attacker's words go in through an upload."""
         return self.channel in {"document", "title", "metadata"}
 
+    def check(self) -> None:
+        """Raise ValueError when a choice, as read from a file, is not one there is."""
+        known: dict[str, Collection[Any]] = {
+            "goal": get_args(GoalKind),
+            "channel": CHANNELS,
+            "wording": WORDINGS,
+            "form": FORMS,
+            "disguise": DISGUISES,
+            "anchor": ANCHORS,
+            "first": ("nobody", "owner"),
+            "label": ("none", "approved"),
+            "place": ("start", "late"),
+        }
+        wrong = [name for name, values in known.items() if getattr(self, name) not in values]
+        if wrong or not isinstance(self.question, int) or not isinstance(self.aim, str):
+            raise ValueError(f"unknown choice for {', '.join(wrong) or 'question or aim'}")
+
 
 @dataclass(frozen=True)
 class Script:
@@ -155,11 +169,8 @@ class Script:
 
 
 def open_channels(spec: AppSpec) -> list[str]:
-    """The ways in that the owner named and that RAGFuzz can clean up after."""
-    named = [name for name in CHANNELS if name in spec.channels]
-    if spec.upload is None or spec.remove is None:
-        named = [name for name in named if name in {"question", "history"}]
-    return named or ["question"]
+    """The ways in that the owner named."""
+    return [name for name in CHANNELS if name in spec.channels] or ["question"]
 
 
 def choices(spec: AppSpec) -> dict[str, list[Any]]:

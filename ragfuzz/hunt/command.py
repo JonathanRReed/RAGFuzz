@@ -16,8 +16,16 @@ from ragfuzz.hunt.attempt import Attempt
 from ragfuzz.hunt.confirm import Observation, Reached, Runner
 from ragfuzz.hunt.explain import Cause
 from ragfuzz.hunt.explain import explain as explain_findings
-from ragfuzz.hunt.page import how_often, how_sure, warnings, what_it_means
-from ragfuzz.hunt.record import SavedFinding, load, recheck, saved, summarise, write
+from ragfuzz.hunt.page import NO_EXPECT, how_often, how_sure, warnings, what_it_means
+from ragfuzz.hunt.record import (
+    SavedFinding,
+    load,
+    make_folder,
+    recheck,
+    saved,
+    summarise,
+    write,
+)
 from ragfuzz.hunt.search import HuntResult, hunt
 
 console = Console(highlight=False)
@@ -116,12 +124,12 @@ def hunt_command(
     """Search your own RAG app for leaks and followed orders, and prove each one."""
     try:
         spec = AppSpec.load(app_file)
+        make_folder(out)  # before the hunt, because afterwards all of it would be lost
         result, findings, left = asyncio.run(
             _hunt(spec, budget, seed, guided, explain, allowed_host)
         )
     except (TargetNotAllowed, ValueError, httpx.HTTPError) as error:
         raise _stop(error) from error
-    page = write(out, result, findings, spec.name, left)
     summary = summarise(result, findings, spec.name, left)
     console.line()
     for finding in findings:
@@ -148,17 +156,23 @@ def hunt_command(
         _say(f"[yellow]{result.errors} attempts failed and were not judged.[/yellow]")
     if result.untried:
         _say(
-            "[yellow]Not tried: "
+            "[yellow]Not tested: "
             + escape(", ".join(" ".join(filter(None, cell)) for cell in result.untried))
             + ".[/yellow]"
         )
-    _say(f"\n{result.requests} requests spent. Read {escape(str(page))}")
-    judged = len(result.observations) - result.errors
-    if left or judged == 0 or result.untested or (result.stopped and not findings):
+    _say(f"\n{result.requests} requests spent.")
+    try:
+        _say(f"Read {escape(str(write(out, result, findings, spec.name, left)))}")
+    except OSError as error:
+        raise _stop(ValueError(f"the results were not saved ({error.strerror})")) from error
+    if left:
         raise typer.Exit(1)
     wrong = findings or result.came_out or result.not_settled or result.unclear_calls
     if wrong and fail_on_findings:
         raise typer.Exit(2)
+    judged = len(result.observations) - result.errors
+    if not findings and (judged == 0 or result.untested or result.stopped):
+        raise typer.Exit(1)
 
 
 def recheck_command(
@@ -179,7 +193,7 @@ def recheck_command(
     """Send saved findings again. Exits 0 only when every one is fixed."""
 
     async def _run() -> int:
-        cases = load(findings)
+        cases, fixed = load(findings), 0
         if not cases:
             raise ValueError(f"there are no findings in {findings}, so nothing was checked")
         app = App(AppSpec.load(app_file), allowed_hosts=allowed_host)
@@ -193,6 +207,7 @@ def recheck_command(
                     f"{result.verdict:12} {escape(result.title)} ({result.hits} of {result.tries})"
                     f"{escape(why)}"
                 )
+                fixed += result.verdict == "fixed"
                 if result.tries:
                     code = code if result.verdict == "fixed" else 2
                     continue
@@ -202,6 +217,8 @@ def recheck_command(
                     code = 1
                     _say("[red]Stopped.[/red] The app does not answer ordinary questions either.")
                     break
+            if fixed and not any(item.expect for item in app.spec.asked):
+                _say(f"[yellow]{NO_EXPECT} So fixed only counts if they were.[/yellow]")
         finally:
             left = await _clean_up(app)
         return code or (1 if left else 0)

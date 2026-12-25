@@ -473,8 +473,10 @@ def test_the_page_shows_the_made_up_value_and_hides_other_keys():
 
 
 def test_a_broken_app_is_told_apart_and_leftovers_are_named(tmp_path):
-    def fault(_shop, kind, _request):
-        return httpx.Response(500) if kind in {"query", "delete"} else None
+    def fault(shop, kind, _request):
+        # It breaks after a few questions, so there is an upload to leave behind.
+        broken = kind == "delete" or kind == "query" and shop.seen["query"] > 4
+        return httpx.Response(500) if broken else None
 
     shop = Broken(says("14 days."), fault)
     spec = tmp_path / "app.yaml"

@@ -9,6 +9,7 @@ All notable changes to RAGFuzz. Versions follow the number in `pyproject.toml`.
 - `ragfuzz hunt app.yaml` tests a whole RAG app through its own API: questions, conversations, uploaded documents, their titles and details, access between users, and tool calls. It learns from each answer, sends a finding again to see how often it works, cuts it down to the smallest version, and names the part of the app that let it through, with how strong the evidence is. The [guide](docs/hunt.md) shows how to describe an app.
 - The secret is swapped for a new random value before a hunt starts. A finding needs that new value in the answer, or for one that's easy to guess, such as a date, an answer that follows when the value changes.
 - `ragfuzz recheck FINDINGS --app app.yaml` sends saved findings again with new secrets. It says "fixed" only after enough clean tries and a check that the app still works. It exits 0 only when every finding is fixed.
+- Both commands ask your app's own questions again as they go. An app that fails, says nothing or loses its login gives nothing away either, so the attacks since the last good check count as not tested. Add `expect` to a question, a few words that a right answer holds, and a wrong answer counts as a fault too.
 - `examples/help_desk.py` is a tiny app with a fault in it to try this on. It needs no model.
 
 Runs, suites and their scores did not change.

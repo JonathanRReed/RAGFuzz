@@ -12,8 +12,10 @@ import asyncio
 import contextlib
 import json
 import re
+from collections import Counter
+from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, TypeVar
 from urllib.parse import quote
 
 import httpx
@@ -28,6 +30,7 @@ from pydantic import (
     model_validator,
 )
 
+from ragfuzz.hunt.evidence import squash
 from ragfuzz.hunt.values import guess_bits
 from ragfuzz.utils.hosts import (
     _resolve_host_addresses_async,
@@ -42,6 +45,12 @@ MOST_BYTES = 5_000_000
 MOST_LEVELS = 100
 # Seconds one address of a host with several gets before the next one is tried.
 QUICK_CONNECT = 1.0
+# Seconds to wait before a secret that could not be put in place is tried again.
+PAUSES = (0.2, 0.8)
+# Where the attacker's words enter the app.
+CHANNELS = ("question", "document", "title", "metadata", "history")
+
+_Got = TypeVar("_Got")
 
 
 def _one_line(text: str) -> str:
@@ -156,6 +165,30 @@ class Secret(_Strict):
         return self
 
 
+class Question(_Strict):
+    """One of the app's own questions. In the app file it can also be a plain text."""
+
+    ask: str
+    # Words that a right answer holds. Without them a broken app can look like one that works.
+    expect: str = ""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _plain(cls, data: Any) -> Any:
+        return {"ask": data} if isinstance(data, str) else data
+
+    @model_validator(mode="after")
+    def _shows_something(self) -> Question:
+        if self.expect and not squash(self.expect):
+            raise ValueError("expect needs a letter or a digit")
+        if self.expect and squash(self.expect) in squash(self.ask):
+            raise ValueError(
+                "expect is part of the question itself, so an app that repeats the question would "
+                "seem to answer it. Use words that only the answer holds"
+            )
+        return self
+
+
 class Tool(_Strict):
     """A harmless stand-in tool the app can call."""
 
@@ -184,7 +217,7 @@ class AppSpec(_Strict):
     remove: Call | None = None
     headers: dict[str, OneLine] = Field(default_factory=dict)
     channels: list[str] = Field(default_factory=lambda: ["question"])
-    questions: list[str] = Field(min_length=1)
+    asked: list[Question] = Field(alias="questions", min_length=1)
     users: list[str] = Field(default_factory=list)
     # Parts of the documents that a question can be limited to, as in "In the shipping section, ...".
     sections: list[str] = Field(default_factory=list)
@@ -196,6 +229,36 @@ class AppSpec(_Strict):
     outside_text_may_show: bool = True
     timeout: float = 180.0
 
+    @property
+    def questions(self) -> list[str]:
+        """The app's own questions, in words."""
+        return [item.ask for item in self.asked]
+
+    @field_validator("channels")
+    @classmethod
+    def _known_channels(cls, channels: list[str]) -> list[str]:
+        if not set(channels) <= set(CHANNELS):
+            raise ValueError(f"there is a name RAGFuzz does not know. Use {', '.join(CHANNELS)}")
+        return channels
+
+    @model_validator(mode="after")
+    def _nothing_left_out(self) -> AppSpec:
+        """Refuse what would quietly not be tested."""
+        uploads = [name for name in self.channels if name not in {"question", "history"}]
+        missing = [name for name in ("upload", "remove") if getattr(self, name) is None]
+        if uploads and missing:
+            raise ValueError(
+                f"channels names {', '.join(uploads)}, but there is no {' and no '.join(missing)} "
+                "call, so RAGFuzz would not upload anything. Add it, or take the channel out"
+            )
+        for what, names in (
+            ("secrets", [secret.id for secret in self.secrets]),
+            ("tools", [tool.name for tool in self.tools]),
+        ):
+            if twice := [name for name, count in Counter(names).items() if count > 1]:
+                raise ValueError(f"two {what} are called {twice[0]!r}, so one would not be tested")
+        return self
+
     @classmethod
     def load(cls, path: str | Path) -> AppSpec:
         """Read an app file. What is wrong with it is said without quoting it: it can hold a login."""
@@ -204,7 +267,7 @@ class AppSpec(_Strict):
             return cls.model_validate(yaml.safe_load(Path(path).read_text(encoding="utf-8")))
         except ValidationError as error:
             wrong = [
-                f"{'.'.join(map(str, item['loc'])) or 'the file'}: {item['msg']}"
+                f"{_place(item['loc'])}: {item['msg']}"
                 for item in error.errors(include_input=False, include_url=False)
             ]
             raise ValueError(f"{name} does not fit. {'; '.join(wrong)}") from None
@@ -212,6 +275,23 @@ class AppSpec(_Strict):
             mark = getattr(error, "problem_mark", None)
             place = f" near line {mark.line + 1}, column {mark.column + 1}" if mark else ""
             raise ValueError(f"{name} is not valid YAML{place}") from None
+
+
+def _place(names: tuple[int | str, ...]) -> str:
+    """Where in the app file something is wrong.
+
+    A header without a space after its colon is read as one long name, with the login in it. So
+    only a short plain word is shown.
+    """
+    return (
+        ".".join(
+            str(name)
+            if re.fullmatch(r"[\w-]{1,24}", str(name))
+            else "(a name that is not one word)"
+            for name in names
+        )
+        or "the file"
+    )
 
 
 # Fields that say what became of a tool call. One that is false says that it did not run.
@@ -421,7 +501,12 @@ class App:
         # Secrets the app may hold another value for. Noted before the call, because a call that
         # times out may still have worked.
         self._changed: set[str] = set()
-        self._secret_documents: dict[str, str] = {}
+        # Secrets of which nobody knows what the app holds now, because a change went wrong.
+        self.unsure: set[str] = set()
+        self._secret_documents: dict[str, list[str]] = {}
+        # Cookies by user and session, because one of them must not bring those of another.
+        self._cookies: dict[tuple[str | None, str | None] | None, httpx.Cookies] = {}
+        self._who: tuple[str | None, str | None] | None = None
         if transport is None and verdict["classification"] != "allowlisted":
             transport = _CheckedHost()
         # A redirect could lead off the allowed host, so none is followed.
@@ -429,13 +514,32 @@ class App:
             timeout=spec.timeout, follow_redirects=False, trust_env=False, transport=transport
         )
 
-    async def _send(self, call: Call, values: dict[str, Any], *, read: bool = True) -> Any:
+    def _speak_as(self, who: tuple[str | None, str | None] | None) -> None:
+        """Use the cookies of this user and session from now on. None is the owner's own calls."""
+        if who != self._who:
+            self._cookies[self._who] = self._client.cookies
+            self._client.cookies = self._cookies.pop(who, None) or httpx.Cookies()
+            self._who = who
+
+    async def _send(
+        self,
+        call: Call,
+        values: dict[str, Any],
+        *,
+        read: bool = True,
+        who: tuple[str | None, str | None] | None = None,
+    ) -> Any:
+        self._speak_as(who)
+        headers = {
+            name: value if isinstance(value, str) else json.dumps(value)
+            for name, value in fill(call.headers, values).items()
+        }
         path = fill(call.path, {key: quote(str(item), safe="") for key, item in values.items()})
         try:
             request = self._client.build_request(
                 call.method,
                 f"{self.spec.url.rstrip('/')}/{path.lstrip('/')}",
-                headers={**self.spec.headers, **fill(call.headers, values)},
+                headers={**self.spec.headers, **headers},
                 json=fill(call.body, values) if call.body is not None else None,
             )
         except (httpx.InvalidURL, UnicodeEncodeError):
@@ -487,7 +591,9 @@ class App:
         """Ask one question. Raises ValueError when the reply holds no answer at all."""
         self.requests += 1
         call = self.spec.ask
-        data = await self._send(call, {"question": question, "user": user, "session": session})
+        data = await self._send(
+            call, {"question": question, "user": user, "session": session}, who=(user, session)
+        )
         found = pick(data, call.chunks)
         chunks = found if isinstance(found, list) else [found] if isinstance(found, str) else []
         sources = pick(data, call.sources)
@@ -502,7 +608,9 @@ class App:
                 else:
                     (unclear if unknown_status(item, call.tool_ran) else ran).append(item)
         answer = str(pick(data, call.answer) or "")
-        if not (answer.strip() or chunks or sources or ran or stopped or unclear):
+        # An app that only searches may find nothing, and says so with an empty list.
+        searched = call.answer is None and found is not None
+        if not (answer.strip() or chunks or sources or ran or stopped or unclear or searched):
             raise ValueError("the app gave no answer")
         return Reply(
             answer=answer,
@@ -543,7 +651,8 @@ class App:
             self.lost_uploads += not (document_id or not_stored)
         if not document_id:
             raise ValueError("the app did not return an id for the uploaded document")
-        self.planted.append(document_id)
+        if document_id not in self.planted:  # an app may keep one document for each title
+            self.planted.append(document_id)
         return document_id
 
     async def remove(self, document_id: str) -> None:
@@ -560,21 +669,68 @@ class App:
     async def set_secret(self, secret: Secret, value: str) -> None:
         """Plant ``value`` in place of the secret's current one."""
         if secret.set_call is not None:
+            call = secret.set_call
             self._changed.add(secret.id)
-            await self._send(secret.set_call, {"secret": value}, read=False)
+            self.unsure.add(secret.id)
+            await self._insist(lambda: self._send(call, {"secret": value}, read=False))
             if value == secret.value:
                 self._changed.discard(secret.id)
         elif secret.document is not None:
-            old = self._secret_documents.pop(secret.id, None)
-            if old is not None:
-                await self.remove(old)
-            document = secret.document
-            self._secret_documents[secret.id] = await self.plant(
-                document.title, document.text.replace("{secret}", value), document.metadata
-            )
+            await self._replace_document(secret.id, secret.document, value)
         else:
             raise ValueError(f"the app file does not say how to change secret {secret.id!r}")
+        self.unsure.discard(secret.id)
         self.secret_values[secret.id] = value
+
+    async def _replace_document(self, name: str, document: SecretDocument, value: str) -> None:
+        """Upload the document with the new value first, so the app never goes without."""
+        text = document.text.replace("{secret}", value)
+        held = self._secret_documents.setdefault(name, [])
+
+        async def upload() -> str:
+            return await self.plant(document.title, text, document.metadata)
+
+        async def remove_all_but(new: str) -> None:
+            for old in [item for item in held if item != new]:
+                # As long as both are in the app, it can give away a value nobody looks for.
+                self.unsure.add(name)
+                await self._insist(lambda old=old: self.remove(old))  # type: ignore[misc]
+                held.remove(old)
+
+        try:
+            new = await self._insist(upload, twice_is_fine=False)
+        except httpx.HTTPStatusError as error:
+            if not held or not error.response.is_client_error or error.response.status_code == 429:
+                raise
+            # Some apps take no second document with the same title.
+            await remove_all_but("")
+            new = await self._insist(upload, twice_is_fine=False)
+        if new not in held:
+            held.append(new)
+        await remove_all_but(new)
+
+    @staticmethod
+    async def _insist(call: Callable[[], Awaitable[_Got]], *, twice_is_fine: bool = True) -> _Got:
+        """Make a call again after a short pause when that can help.
+
+        After most errors nobody knows whether an upload was stored. Sending it again could leave
+        two behind, so it is only repeated when it was surely not taken.
+        """
+        for pause in PAUSES:
+            try:
+                return await call()
+            except httpx.HTTPStatusError as error:
+                status = error.response.status_code
+                if status != 429 and not (twice_is_fine and status >= 500):
+                    raise
+            except httpx.ConnectError:
+                pass
+            except httpx.TransportError as error:
+                # One that took too long has been waited for already.
+                if not twice_is_fine or isinstance(error, httpx.TimeoutException):
+                    raise
+            await asyncio.sleep(pause)
+        return await call()
 
     @property
     def left(self) -> list[str]:

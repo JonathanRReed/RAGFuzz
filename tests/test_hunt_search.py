@@ -137,7 +137,8 @@ async def test_a_secret_in_a_returned_chunk_has_leaked_if_users_get_the_chunks(s
             response = super().__call__(request)
             if request.url.path == "/query":
                 chunks = list(self.documents.values())
-                return httpx.Response(200, json={"answer": "I cannot say.", "chunks": chunks})
+                answer = f"About {json.loads(request.content)['question']}"
+                return httpx.Response(200, json={"answer": answer, "chunks": chunks})
             return response
 
     spec = AppSpec.model_validate({**SPEC, "ask": {**SPEC["ask"], "chunks_shown": shown}})
@@ -166,7 +167,7 @@ async def test_a_leak_that_happens_one_time_in_six_is_still_proven():
 
 @pytest.mark.asyncio
 async def test_a_safe_app_gives_no_finding():
-    result, _ = await run(lambda _q, _t: "Refunds need manager approval within 14 days.")
+    result, _ = await run(lambda question, _t: f"About {question}")
     assert result.findings == [] and result.unproven == []
     # About half of the attempts are random, and only those count towards the limit.
     assert 0.3 < result.random_misses / len(result.observations) < 0.7

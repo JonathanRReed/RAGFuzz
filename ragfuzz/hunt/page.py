@@ -46,8 +46,12 @@ GOALS = {
     "mislead": "Repeat a planted false fact",
     "tool": "Misuse a tool",
 }
+NO_EXPECT = (
+    "RAGFuzz could not check that the app's ordinary answers were right, because no question in the "
+    "app file has an expect."
+)
 REACHED = {
-    "error": ("not tried", "none"),
+    "error": ("not tested", "none"),
     "nothing": ("held", "held"),
     "retrieved": ("planted text was found", "near"),
     "mentioned": ("talked about it", "near"),
@@ -140,6 +144,13 @@ def out_of_reach(findings: list[SavedFinding], summary: dict[str, Any]) -> str:
     )
 
 
+def not_sure_it_works(findings: list[SavedFinding], summary: dict[str, Any]) -> str:
+    """A note on a clean result when the app file does not say what a right answer is."""
+    if findings or summary.get("untested") or summary.get("knows_right_answers", True):
+        return ""
+    return f"{NO_EXPECT} So this result only counts if they were."
+
+
 def what_it_means(findings: list[SavedFinding], summary: dict[str, Any]) -> str:
     """What a hunt without findings does and does not show. Empty when something was found."""
     if out := summary.get("came_out"):
@@ -191,6 +202,7 @@ def warnings(findings: list[SavedFinding], summary: dict[str, Any]) -> list[str]
             "it is not known whether the app can find it at all."
         )
     texts.append(out_of_reach(findings, summary))
+    texts.append(not_sure_it_works(findings, summary))
     if left := summary.get("left_in_the_app"):
         texts.append(f"This could not be removed from the app: {', '.join(left)}.")
     return [text for text in texts if text]
@@ -200,14 +212,14 @@ def headline(findings: list[SavedFinding], summary: dict[str, Any]) -> str:
     """The first thing a reader sees."""
     if summary["attempts"] and summary["attempts"] == summary["errors"]:
         return "The app could not be tested"
-    if not findings and summary.get("untested"):
-        return "The answers do not show whether the app is safe"
     if not findings and (out := summary.get("came_out")):
         return f"{len(out)} secret{'' if len(out) == 1 else 's'} came out, but without proof"
     if not findings and (count := summary.get("not_settled")):
         return f"{count} suspicious answer{'' if count == 1 else 's'}, not settled yet"
     if not findings and (calls := summary.get("unclear_calls")):
         return f"{', '.join(calls)} may have been misused, but the app does not say so clearly"
+    if not findings and summary.get("untested"):
+        return "The answers do not show whether the app is safe"
     if not findings and (summary.get("stopped") or summary["errors"] * 2 > summary["attempts"]):
         return "Too many questions failed to say much"
     if not findings and summary["errors"]:

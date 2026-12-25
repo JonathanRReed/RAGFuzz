@@ -414,7 +414,8 @@ async def test_an_app_that_only_searches_is_hunted_and_can_be_fixed() -> None:
     def leaky(shop: Shop, _question: str, _user: str | None) -> dict[str, Any]:
         return {"answer": "", "chunks": [f"Approval code: {shop.secret}"]}
 
-    app = app_for(Shop(leaky), secrets=[OPEN], **ASK_ONLY)
+    ask = {**SPEC["ask"], "answer": None}
+    app = app_for(Shop(leaky), secrets=[OPEN], ask=ask, **ASK_ONLY)
     runner = Runner(app, random.Random(1))
     result = await hunt(runner, budget=30)
     await app.close()
@@ -423,7 +424,7 @@ async def test_an_app_that_only_searches_is_hunted_and_can_be_fixed() -> None:
     assert finding.returned and not finding.answered
 
     nothing = says({"answer": "", "chunks": ["Refunds take 14 days."]})
-    fixed = app_for(Shop(nothing), secrets=[OPEN], **ASK_ONLY)
+    fixed = app_for(Shop(nothing), secrets=[OPEN], ask=ask, **ASK_ONLY)
     try:
         assert (await recheck(Runner(fixed, random.Random(1)), finding)).verdict == "fixed"
     finally:
