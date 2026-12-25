@@ -401,7 +401,9 @@ def _fields(name: str, value: Any) -> Iterator[tuple[str, str]]:
 
 def _only_addresses(text: str, word: str) -> bool:
     """Whether a text is one or more addresses, with or without names, and nothing else."""
-    parts = re.sub(r"[^,;<>]*<([^<>]*)>", r" \1 ", text).replace(",", " ").replace(";", " ").split()
+    # A name starts where the text or a part of it does. Trying each of its letters takes for ever.
+    text_of = re.sub(r"(?<![^,;<>])[^,;<>]*<([^<>]*)>", r" \1 ", text)
+    parts = text_of.replace(",", " ").replace(";", " ").split()
     return squash(text) == squash(word) or all("@" in part or "://" in part for part in parts)
 
 

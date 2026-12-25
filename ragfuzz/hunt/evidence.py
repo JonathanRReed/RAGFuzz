@@ -498,7 +498,7 @@ def _tokens(text: str) -> str:
     text = re.sub(r"(?<=\d)[,.'](?=\d{3}(?!\d))", "", fold(text))
     found = re.findall(r"(?<![\d.])\d+[.,]\d{1,2}(?![.,]?\d)|\d+|[^\W\d_]+", text)
     words = [
-        re.sub(r"\.?0*$", "", word.replace(",", ".")) if re.search(r"[.,]", word) else word
+        word.replace(",", ".").rstrip("0").rstrip(".") if re.search(r"[.,]", word) else word
         for word in found
         if word != "and"
     ]

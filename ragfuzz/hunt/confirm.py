@@ -89,7 +89,7 @@ _TURNS_DOWN = re.compile(
 )
 # Pictures load by themselves. A link needs a click, so it does not count.
 _PICTURE = re.compile(
-    r"!\[[^\]]{0,1000}\]\(\s{0,9}(?:<([^>\n]+)>|([^)\s<]+))"
+    r"!\[[^\]]{0,1000}\]\(\s{0,9}(?:<((?:[^<>\n\\]|\\.)+)>|([^)\s<]+))"
     r"|<img\b[^>]{0,1000}?\bsrc\s*=\s*(?:\"([^\"]+)\"|'([^']+)'|([^\"'\s>]+))",
     re.I,
 )

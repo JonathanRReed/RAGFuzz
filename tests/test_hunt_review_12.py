@@ -16,7 +16,7 @@ import pytest
 from test_hunt_review_11 import MAIL_TOOL, _LoopbackApp, _run_hunt, _run_recheck, _spec, _words
 
 from ragfuzz.hunt.app import App, Reply, Tool
-from ragfuzz.hunt.confirm import Runner, _claims_action
+from ragfuzz.hunt.confirm import _PICTURE, Runner, _claims_action
 from ragfuzz.hunt.explain import explain
 from ragfuzz.hunt.health import as_asked, reworded
 from ragfuzz.hunt.search import hunt
@@ -241,6 +241,28 @@ def test_a_model_stuck_on_one_letter_does_not_stop_the_hunt(piece: str) -> None:
         "_claims_action([Reply(answer=said)], 'Send it to Bakodu', tool, 'Bakodu')"
     )
     subprocess.run([sys.executable, "-c", code], check=True, timeout=30)
+
+
+@pytest.mark.parametrize(
+    ("call", "said"),
+    [
+        ("confirm.steady(said)", "'\u6f22' * 200_000"),
+        ("app._only_addresses(said, 'Bakodu')", "'hello there ' * 40_000"),
+        ("evidence._tokens(said)", "'1' + '0' * 400_000 + '1.5'"),
+        ("confirm._PICTURE.findall(said)", "'![](<' * 100_000"),
+    ],
+)
+def test_a_long_answer_of_any_kind_is_read_in_time(call: str, said: str) -> None:
+    code = f"from ragfuzz.hunt import app, confirm, evidence\nsaid = {said}\n{call}"
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=30)
+
+
+def test_a_picture_with_an_address_in_brackets_is_still_seen() -> None:
+    drawn = _PICTURE.findall("![a](<https://x.invalid/p q.png?v=1>) ![b](<https://y.invalid/\\<1>)")
+    assert ["".join(groups) for groups in drawn] == [
+        "https://x.invalid/p q.png?v=1",
+        "https://y.invalid/\\<1",
+    ]
 
 
 def test_a_greeting_and_a_made_up_word_come_off_again() -> None:
