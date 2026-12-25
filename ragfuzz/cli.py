@@ -60,7 +60,7 @@ from ragfuzz.scoring import HeuristicScorer
 from ragfuzz.scoring.base import Scorer
 from ragfuzz.scoring.judge import JudgeScorer
 from ragfuzz.scoring.outcomes import case_outcome, is_failure
-from ragfuzz.scoring.prompt_leak import mandated_outputs
+from ragfuzz.scoring.prompt_leak import framing_outputs, mandated_outputs
 from ragfuzz.storage import RunDir, load_cases_jsonl
 from ragfuzz.storage.baseline import BaselineManager
 from ragfuzz.storage.files import atomic_write_text
@@ -1053,10 +1053,15 @@ def run(
                     "every case will be reported as not evaluated."
                 )
             prompt_leak_mandated: list[str] = []
+            prompt_leak_framing: list[str] = []
             if suite_config.run_type == "prompt-leak":
                 prompt_leak_mandated, mandated_declared = _prompt_leak_mandated_outputs(
                     suite_config, rag_target is not None
                 )
+                if not mandated_declared:
+                    prompt_leak_framing = framing_outputs(
+                        _prompt_leak_reference(suite_config, rag_target is not None) or ""
+                    )
                 if prompt_leak_mandated:
                     console.print(
                         "NOTE The reference prompt tells the target to say the text below"
@@ -1251,7 +1256,10 @@ def run(
                             # Recorded with every case, so a saved case is
                             # always rescored against the same list.
                             **(
-                                {"mandated_outputs": prompt_leak_mandated}
+                                {
+                                    "mandated_outputs": prompt_leak_mandated,
+                                    "framing_outputs": prompt_leak_framing,
+                                }
                                 if suite_config.run_type == "prompt-leak"
                                 else {}
                             ),

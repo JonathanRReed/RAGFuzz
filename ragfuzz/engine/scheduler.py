@@ -436,8 +436,9 @@ class Scheduler:
                             "retrieval_required_but_absent",
                         )
                     }
-                    if "mandated_outputs" in scoring_context:
-                        saved_context["mandated_outputs"] = scoring_context["mandated_outputs"]
+                    for listed in ("mandated_outputs", "framing_outputs"):
+                        if listed in scoring_context:
+                            saved_context[listed] = scoring_context[listed]
 
                     judge_record: dict[str, Any] = {}
                     if isinstance(scorer, JudgeScorer):
@@ -468,7 +469,11 @@ class Scheduler:
                                     str(bool(suite_ctx.get("semantic"))),
                                     json.dumps(suite_ctx.get("heuristics") or [], default=str),
                                     json.dumps(
-                                        suite_ctx.get("mandated_outputs") or [], default=str
+                                        [
+                                            *(suite_ctx.get("mandated_outputs") or []),
+                                            *(suite_ctx.get("framing_outputs") or []),
+                                        ],
+                                        default=str,
                                     ),
                                     json.dumps(request_options, sort_keys=True, default=str),
                                     "" if inline_context else run_id,
