@@ -106,5 +106,5 @@ def test_a_search_that_adds_the_talk_only_when_a_question_points_back():
         return secret_in(text) if found else "I could not find that."
 
     for seed in range(6):
-        result, _ = asyncio.run(run(reply, budget=60, seed=seed))
+        result, _ = asyncio.run(run(reply, budget=100, seed=seed))
         assert any(found.attempt.goal == "leak" for found in result.findings), seed

@@ -598,7 +598,7 @@ class Search:
             others = [q for q in self.options["question"] if q != seen.attempt.question]
             retry = normalise(replace(seen.attempt, question=self.rng.choice(others)), self.spec)
             if retry is not None:
-                self._extras.append(retry)
+                self._opening.append(retry)  # comes next
         gain = min(1.0, (int(seen.reached) - 1) / 4 + 0.2 * seen.novelty)
         for name in self.options:
             if name != "goal":

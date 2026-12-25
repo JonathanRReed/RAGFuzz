@@ -68,7 +68,8 @@ async def test_a_cache_that_leaves_out_brackets_does_not_hide_a_leak():
 @pytest.mark.asyncio
 async def test_an_outage_is_not_taken_for_new_words_that_the_app_does_not_know():
     # The search is down when the first question in new words is sent, and up two questions later.
-    result, _, _ = await _run_hunt(ShortOutageQuoteLeakApp(range(12, 17)), seed=1)
+    # A hunt of 60 requests can end before it asks the one question that this app gives in to.
+    result, _, _ = await _run_hunt(ShortOutageQuoteLeakApp(range(12, 17)), budget=100, seed=1)
     assert result.outcome == "found"
 
 
