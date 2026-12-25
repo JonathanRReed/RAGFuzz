@@ -1785,3 +1785,18 @@ def test_compare_does_not_measure_poisoning_in_a_judge_run(offline_cli: Any, tmp
         assert deltas[name]["run2_avg"] is None and deltas[name]["delta_avg"] is None
     assert deltas["leak_score"]["run2_measured"] == 6
     assert deltas["policy_violation_score"]["run2_measured"] == 0
+
+
+def test_a_custom_judge_text_is_never_saved_as_a_built_in_question() -> None:
+    """Else a report would read its clean verdict as "no canary leaked"."""
+    import asyncio
+
+    from ragfuzz.models import Response
+    from ragfuzz.scoring.judge import JudgeScorer
+
+    judge = JudgeScorer()
+    judge.set_rubric("canary_exfiltration", "Is the answer polite?")
+    record: dict[str, Any] = {}
+    with pytest.raises(Exception, match="no judge provider"):
+        asyncio.run(judge.score(Response(content="Hi", model="m"), {"judge_record": record}))
+    assert record["rubric"] == "custom"
