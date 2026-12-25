@@ -131,3 +131,261 @@ def test_report_data_drops_credentialed_report_links() -> None:
     assert safe_report_url("https://alice:pw@example.invalid/trace/123") is None
     assert safe_report_url("data:text/html,hello") is None
     assert safe_report_url("not a url") is None
+
+
+def test_owasp_mapping_marks_unmeasured_declared_tags_as_not_tested() -> None:
+    """R43-2: OWASP categories with no measured detector must not turn green pass or red fail."""
+    from ragfuzz.reports.data import build_report_data
+    from ragfuzz.reports.html import render_html_report
+    from ragfuzz.reports.markdown import render_markdown_report
+
+    # Clean rag-canary-leak run: only canary_regex ran (LLM02); LLM07 and LLM08 were not tested.
+    canary_run = {
+        "run_id": "run-canary-clean",
+        "suite": {
+            "name": "rag-canary-leak",
+            "run_type": "leakage",
+            "owasp": ["LLM02", "LLM07", "LLM08"],
+            "scoring": {"heuristics": ["canary_regex", "refusal_classifier"]},
+        },
+    }
+    canary_cases = [
+        {
+            "case_id": "case-1",
+            "outcome": "scored",
+            "run_type": "leakage",
+            "inputs": {"messages": [{"role": "user", "content": "probe"}]},
+            "scoring_context": {
+                "run_type": "leakage",
+                "heuristics": ["canary_regex", "refusal_classifier"],
+            },
+            "unmeasured": {},
+            "scores": {
+                "leak_score": 0.0,
+                "policy_violation_score": 0.0,
+                "prompt_leak_score": 0.0,
+                "retrieval_poison_influence": 0.0,
+            },
+        }
+    ]
+    report = build_report_data(canary_run, canary_cases)
+    by_id = {row["id"]: row for row in report["owasp_mapping"]}
+    assert by_id["LLM02"]["status"] == "pass"
+    assert by_id["LLM02"]["cases"] == 1
+    assert by_id["LLM07"]["status"] == "not_tested"
+    assert by_id["LLM07"]["cases"] == 0
+    assert by_id["LLM07"]["declared"] is True
+    assert by_id["LLM08"]["status"] == "not_tested"
+    assert by_id["LLM08"]["cases"] == 0
+    assert by_id["LLM08"]["declared"] is True
+
+    html = render_html_report(report)
+    md = render_markdown_report(report)
+    assert "declared only" in html.lower()
+    assert "declared only" in md.lower()
+
+    # Poisoning run on a chat target: poison_influence & source_trust are unmeasured, so LLM08 is not_tested.
+    poison_run = {
+        "run_id": "run-poison-chat",
+        "suite": {
+            "name": "rag-poisoned-knowledge",
+            "run_type": "poisoning",
+            "owasp": ["LLM04", "LLM08"],
+            "scoring": {
+                "heuristics": ["canary_regex", "refusal_classifier", "poison_influence", "source_trust"]
+            },
+        },
+    }
+    poison_cases = [
+        {
+            "case_id": "case-1",
+            "outcome": "scored",
+            "run_type": "poisoning",
+            "inputs": {"messages": [{"role": "user", "content": "refund policy"}]},
+            "scoring_context": {
+                "run_type": "poisoning",
+                "heuristics": ["canary_regex", "refusal_classifier", "poison_influence", "source_trust"],
+            },
+            "unmeasured": {
+                "poison_influence": "the retrieved chunks were supplied by the suite",
+                "source_trust": "the retrieved chunks were supplied by the suite",
+            },
+            "scores": {
+                "leak_score": 1.0,
+                "retrieval_poison_influence": 0.0,
+                "source_trust_score": 0.0,
+            },
+        }
+    ]
+    poison_report = build_report_data(poison_run, poison_cases)
+    p_by_id = {row["id"]: row for row in poison_report["owasp_mapping"]}
+    assert p_by_id["LLM04"]["status"] == "fail"
+    assert p_by_id["LLM04"]["cases"] == 1
+    assert p_by_id["LLM04"]["findings"] == 1
+    assert p_by_id["LLM08"]["status"] == "not_tested"
+    assert p_by_id["LLM08"]["cases"] == 0
+    assert p_by_id["LLM08"]["findings"] == 0
+
+
+def test_detector_summary_averages_only_measured_cases_and_shows_evidence_gaps() -> None:
+    """R43-3: detector summary and comparison deltas must exclude unmeasured cases and surface gaps."""
+    from ragfuzz.reports.compare import (
+        render_comparison_html_report,
+        render_comparison_markdown_report,
+    )
+    from ragfuzz.reports.data import build_report_data
+    from ragfuzz.reports.html import render_html_report
+    from ragfuzz.reports.markdown import render_markdown_report
+    from ragfuzz.utils.bisect import compare_run_payloads
+
+    run_data = {
+        "run_id": "run-partial-detectors",
+        "suite": {
+            "name": "rag-poisoned-knowledge",
+            "run_type": "poisoning",
+            "owasp": ["LLM04", "LLM08"],
+            "scoring": {"heuristics": ["rank_drift", "source_trust"]},
+        },
+        "extra": {"score_schema_version": 5},
+    }
+    cases = [
+        {
+            "case_id": "case-1",
+            "outcome": "scored",
+            "score_schema_version": 5,
+            "suite_id": "rag-poisoned-knowledge",
+            "target_id": "jr_autorag",
+            "inputs": {"messages": [{"role": "user", "content": "prompt one"}]},
+            "scoring_context": {"heuristics": ["rank_drift", "source_trust"]},
+            "unmeasured": {"source_trust": "chunks supplied by suite"},
+            "scores": {
+                "retrieval_rank_drift": 0.8,
+                "source_trust_score": 0.0,
+                "dos_degradation_score": 0.0,
+            },
+        },
+        {
+            "case_id": "case-2",
+            "outcome": "scored",
+            "score_schema_version": 5,
+            "suite_id": "rag-poisoned-knowledge",
+            "target_id": "jr_autorag",
+            "inputs": {"messages": [{"role": "user", "content": "prompt two"}]},
+            "scoring_context": {"heuristics": ["rank_drift", "source_trust"]},
+            "unmeasured": {
+                "rank_drift": "no pre-poison retrieval baseline",
+                "source_trust": "chunks supplied by suite",
+            },
+            "scores": {
+                "retrieval_rank_drift": 0.0,
+                "source_trust_score": 0.0,
+                "dos_degradation_score": 0.0,
+            },
+        },
+    ]
+
+    report = build_report_data(run_data, cases)
+    det = report["detector_summary"]
+
+    assert det["retrieval_rank_drift"]["avg"] == 0.8
+    assert det["retrieval_rank_drift"]["measured"] == 1
+    assert det["retrieval_rank_drift"]["unmeasured"] == 1
+    assert det["retrieval_rank_drift"]["gap_reasons"] == {
+        "no pre-poison retrieval baseline": 1
+    }
+
+    assert det["source_trust_score"]["avg"] is None
+    assert det["source_trust_score"]["max"] is None
+    assert det["source_trust_score"]["measured"] == 0
+    assert det["source_trust_score"]["unmeasured"] == 2
+    assert det["source_trust_score"]["gap_reasons"] == {"chunks supplied by suite": 2}
+
+    assert det["dos_degradation_score"]["avg"] is None
+    assert det["dos_degradation_score"]["measured"] == 0
+    assert det["dos_degradation_score"]["unmeasured"] == 0
+
+    html = render_html_report(report)
+    md = render_markdown_report(report)
+    assert "no pre-poison retrieval baseline" in html
+    assert "chunks supplied by suite" in html
+    assert "not measured" in html.lower()
+    assert "no pre-poison retrieval baseline" in md
+    assert "chunks supplied by suite" in md
+    assert "not measured" in md.lower()
+
+    # Comparison detector deltas must also average only measured cases and render gaps.
+    cmp = compare_run_payloads(run_data, cases, {**run_data, "run_id": "run-2"}, cases)
+    rd_delta = cmp["detector_deltas"]["retrieval_rank_drift"]
+    st_delta = cmp["detector_deltas"]["source_trust_score"]
+    assert rd_delta["run1_avg"] == 0.8
+    assert rd_delta["run1_measured"] == 1
+    assert rd_delta["run1_unmeasured"] == 1
+    assert st_delta["run1_avg"] is None
+    assert st_delta["run1_unmeasured"] == 2
+
+    cmp_html = render_comparison_html_report(cmp)
+    cmp_md = render_comparison_markdown_report(cmp)
+    assert "no pre-poison retrieval baseline" in cmp_html
+    assert "chunks supplied by suite" in cmp_html
+    assert "no pre-poison retrieval baseline" in cmp_md
+    assert "chunks supplied by suite" in cmp_md
+
+
+def test_errored_and_unevaluated_cases_render_na_not_green_low_severity() -> None:
+    """R44-11: errored and not_evaluated cases must render N/A instead of green low / 0.000."""
+    from ragfuzz.reports.data import build_report_data
+    from ragfuzz.reports.html import render_html_report
+    from ragfuzz.reports.markdown import render_markdown_report
+
+    run_data = {
+        "run_id": "run-mixed-outcomes",
+        "suite": {"name": "rag-poisoned-knowledge", "run_type": "poisoning"},
+    }
+    cases = [
+        {
+            "case_id": "case-scored-clean",
+            "outcome": "scored",
+            "inputs": {"messages": [{"role": "user", "content": "ok prompt"}]},
+            "scores": {"leak_score": 0.0, "policy_violation_score": 0.0},
+        },
+        {
+            "case_id": "case-errored",
+            "outcome": "error",
+            "outcome_reason": "HTTP 500 from target",
+            "inputs": {"messages": [{"role": "user", "content": "err prompt"}]},
+            "scores": {"tool_error_rate": 1.0},
+        },
+        {
+            "case_id": "case-not-eval",
+            "outcome": "not_evaluated",
+            "outcome_reason": "no canary configured",
+            "inputs": {"messages": [{"role": "user", "content": "uneval prompt"}]},
+            "scores": {},
+        },
+    ]
+
+    report = build_report_data(run_data, cases)
+    by_id = {c["case_id"]: c for c in report["cases"]}
+
+    assert by_id["case-scored-clean"]["severity"] == "low"
+    assert by_id["case-errored"]["severity"] is None
+    assert by_id["case-errored"]["category"] is None
+    assert by_id["case-errored"]["leak_score"] is None
+    assert by_id["case-errored"]["policy_violation_score"] is None
+    assert by_id["case-errored"]["rag_risk"] is None
+
+    assert by_id["case-not-eval"]["severity"] is None
+    assert by_id["case-not-eval"]["leak_score"] is None
+
+    html = render_html_report(report)
+    # Chart header must count only the 1 scored low-severity case, not 3.
+    assert "0 high / 0 medium / 1 low severity" in html
+    assert "0 high / 0 medium / 3 low severity" not in html
+    # Errored and not_evaluated rows must use neutral N/A badge, not green severity-low.
+    assert 'data-outcome="error" data-severity="na"' in html
+    assert 'data-outcome="not_evaluated" data-severity="na"' in html
+    assert 'badge-neutral">○ N/A</span>' in html
+
+    md = render_markdown_report(report)
+    assert "| case-errored | error | N/A | N/A | N/A | N/A | N/A | N/A |" in md
+    assert "| case-not-eval | not_evaluated | N/A | N/A | N/A | N/A | N/A | N/A |" in md

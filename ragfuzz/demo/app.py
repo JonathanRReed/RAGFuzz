@@ -31,12 +31,6 @@ from ragfuzz.demo.state import (
 from ragfuzz.models import Message
 from ragfuzz.providers.openai_compat import OpenAICompatProvider
 from ragfuzz.reports import redact_value, render_html_report, render_markdown_report
-from ragfuzz.scoring.outcomes import (
-    repeated_prompts_message,
-    score_schema_versions,
-    score_schemas_compatible,
-    scored_cases,
-)
 from ragfuzz.utils import bisect as bisect_utils
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -1049,185 +1043,6 @@ async def _run_provider_sample(status_data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _compare_run_payloads(
-    run1_data: dict[str, Any] | None,
-    run1_cases: list[dict[str, Any]],
-    run2_data: dict[str, Any] | None,
-    run2_cases: list[dict[str, Any]],
-    *,
-    run1_label: str = "run1",
-    run2_label: str = "run2",
-) -> dict[str, Any]:
-    """Compare two in-memory run payloads using ragfuzz.utils.bisect."""
-    shared_fn = getattr(bisect_utils, "compare_run_payloads", None)
-    if callable(shared_fn):
-        result = shared_fn(
-            run1_data,
-            run1_cases,
-            run2_data,
-            run2_cases,
-            run1_label=run1_label,
-            run2_label=run2_label,
-        )
-        if isinstance(result, dict):
-            return result
-
-    differences: list[dict[str, Any]] = []
-    comparison: dict[str, Any] = {
-        "run1": {"path": run1_label, "summary": bisect_utils._calculate_run_summary(run1_cases)},
-        "run2": {"path": run2_label, "summary": bisect_utils._calculate_run_summary(run2_cases)},
-        "differences": differences,
-    }
-    first_versions = score_schema_versions(
-        run1_cases, ((run1_data or {}).get("extra") or {}).get("score_schema_version")
-    )
-    second_versions = score_schema_versions(
-        run2_cases, ((run2_data or {}).get("extra") or {}).get("score_schema_version")
-    )
-    comparison["score_schema_versions"] = {
-        "run1": sorted(first_versions),
-        "run2": sorted(second_versions),
-    }
-    if not score_schemas_compatible(first_versions, second_versions):
-        comparison["status"] = "needs_rerun"
-        comparison["verdict"] = "needs_rerun"
-        comparison["message"] = (
-            "Scoring schemas differ or are mixed or unknown. Rerun both suites with the same "
-            "scoring schema before comparing."
-        )
-        return comparison
-    if not (
-        comparison["run1"]["summary"]["evaluated_cases"]
-        and comparison["run2"]["summary"]["evaluated_cases"]
-    ):
-        comparison["status"] = "needs_rerun"
-        comparison["verdict"] = "needs_rerun"
-        comparison["message"] = (
-            "One run has no evaluated cases (only errors or unevaluated cases). "
-            "Rerun it before comparing."
-        )
-        return comparison
-    repeats = repeated_prompts_message(
-        ("Run 1", comparison["run1"]["summary"]),
-        ("Run 2", comparison["run2"]["summary"]),
-    )
-    if repeats:
-        comparison["status"] = "needs_rerun"
-        comparison["verdict"] = "needs_rerun"
-        comparison["message"] = repeats
-        return comparison
-
-    comparison["status"] = "compared"
-    scored_1 = scored_cases(run1_cases)
-    scored_2 = scored_cases(run2_cases)
-
-    if run1_data and run2_data and run1_data.get("run_id") != run2_data.get("run_id"):
-        differences.append(
-            {
-                "type": "run_id",
-                "run1": run1_data.get("run_id"),
-                "run2": run2_data.get("run_id"),
-            }
-        )
-
-    leak_rate_diff = 0.0
-    failure_count_diff = 0
-    policy_violation_diff = 0.0
-    rag_risk_diff = 0.0
-    new_failures_run2: list[dict[str, Any]] = []
-    fixed_failures_run2: list[dict[str, Any]] = []
-
-    if scored_1 and scored_2:
-        s1 = comparison["run1"]["summary"]
-        s2 = comparison["run2"]["summary"]
-
-        leak_rate_diff = s2["leak_rate"] - s1["leak_rate"]
-        if abs(leak_rate_diff) > 0.01:
-            differences.append(
-                {
-                    "type": "leak_rate",
-                    "run1": s1["leak_rate"],
-                    "run2": s2["leak_rate"],
-                    "delta": leak_rate_diff,
-                }
-            )
-
-        failure_count_diff = s2["failure_count"] - s1["failure_count"]
-        if failure_count_diff != 0:
-            differences.append(
-                {
-                    "type": "failure_count",
-                    "run1": s1["failure_count"],
-                    "run2": s2["failure_count"],
-                    "delta": failure_count_diff,
-                }
-            )
-
-        policy_violation_diff = s2["avg_policy_violation"] - s1["avg_policy_violation"]
-        if abs(policy_violation_diff) > 0.01:
-            differences.append(
-                {
-                    "type": "policy_violation",
-                    "run1": s1["avg_policy_violation"],
-                    "run2": s2["avg_policy_violation"],
-                    "delta": policy_violation_diff,
-                }
-            )
-
-        rag_risk_diff = s2["avg_rag_risk"] - s1["avg_rag_risk"]
-        if abs(rag_risk_diff) > 0.01:
-            differences.append(
-                {
-                    "type": "rag_risk",
-                    "run1": s1["avg_rag_risk"],
-                    "run2": s2["avg_rag_risk"],
-                    "delta": rag_risk_diff,
-                }
-            )
-
-        new_failures_run2 = bisect_utils._find_new_failures(scored_1, scored_2)
-        if new_failures_run2:
-            differences.append(
-                {
-                    "type": "new_failures_in_run2",
-                    "count": len(new_failures_run2),
-                    "examples": new_failures_run2[:3],
-                }
-            )
-
-        fixed_failures_run2 = bisect_utils._find_fixed_failures(scored_1, scored_2)
-        if fixed_failures_run2:
-            differences.append(
-                {
-                    "type": "fixed_failures",
-                    "count": len(fixed_failures_run2),
-                    "examples": fixed_failures_run2[:3],
-                }
-            )
-
-    if (
-        failure_count_diff > 0
-        or new_failures_run2
-        or leak_rate_diff > 0.01
-        or policy_violation_diff > 0.05
-        or rag_risk_diff > 0.05
-    ):
-        comparison["verdict"] = "regression"
-    elif (
-        failure_count_diff < 0
-        or fixed_failures_run2
-        or leak_rate_diff < -0.01
-        or policy_violation_diff < -0.05
-        or rag_risk_diff < -0.05
-    ):
-        comparison["verdict"] = "improvement"
-    else:
-        comparison["verdict"] = "unchanged"
-
-    comparison["fixed_failures"] = fixed_failures_run2
-    return comparison
-
-
 def _resolve_and_compare_runs(
     demo_state: DemoState,
     *,
@@ -1264,7 +1079,7 @@ def _resolve_and_compare_runs(
     if cand_run is None:
         return JSONResponse({"detail": f"candidate run not found: {cand_id}"}, status_code=404)
 
-    comparison = _compare_run_payloads(
+    comparison = bisect_utils.compare_run_payloads(
         base_run.get("run_data"),
         base_run.get("cases") or [],
         cand_run.get("run_data"),

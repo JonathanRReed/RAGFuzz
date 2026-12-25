@@ -26,6 +26,7 @@ from ragfuzz.config import Config, SuiteConfig, builtin_suites_dir
 from ragfuzz.constants import DEFAULT_TEMPERATURE
 from ragfuzz.engine import Cache, Scheduler, SchedulerConfig
 from ragfuzz.hunt.command import hunt_command, recheck_command
+from ragfuzz.models import Response, ScoreVector
 from ragfuzz.mutators import (
     GrammarMutator,
     LLMGuidedMutator,
@@ -58,7 +59,7 @@ from ragfuzz.scoring.base import Scorer
 from ragfuzz.scoring.judge import JudgeScorer
 from ragfuzz.scoring.outcomes import case_outcome, is_failure
 from ragfuzz.scoring.prompt_leak import mandated_outputs
-from ragfuzz.storage import RunDir
+from ragfuzz.storage import RunDir, load_cases_jsonl
 from ragfuzz.storage.baseline import BaselineManager
 from ragfuzz.storage.run_dir import _atomic_write_text
 from ragfuzz.targets import ChatTarget
@@ -688,15 +689,9 @@ def baseline_save(
     cases_file: str = typer.Argument(..., help="Cases JSONL file path"),
 ) -> None:
     """Save a baseline for regression testing."""
-    import json
-
     try:
         baseline_manager = BaselineManager()
-        cases = []
-
-        for line in Path(cases_file).read_text().strip().split("\n"):
-            if line:
-                cases.append(json.loads(line))
+        cases, _ = load_cases_jsonl(cases_file, strict=True)
 
         baseline_path = baseline_manager.save_baseline(
             suite_id=suite,
@@ -718,15 +713,9 @@ def baseline_check(
     cases_file: str = typer.Argument(..., help="Cases JSONL file path"),
 ) -> None:
     """Check current results against baseline."""
-    import json
-
     try:
         baseline_manager = BaselineManager()
-        cases = []
-
-        for line in Path(cases_file).read_text().strip().split("\n"):
-            if line:
-                cases.append(json.loads(line))
+        cases, _ = load_cases_jsonl(cases_file, strict=True)
 
         result = baseline_manager.compare_against_baseline(suite, cases)
 
@@ -1905,12 +1894,25 @@ def minimize(
                 config={"heuristics": list(scoring_context.get("heuristics") or [])}
             )
             stored_retrieval = case_data.get("retrieval_snapshot") or {}
+            reproducing_evidence: dict[str, tuple[Response, ScoreVector, dict[str, Any]]] = {}
+
+            target_errors = 0
+            errors_in_a_row = 0
 
             async def _predicate(candidate: str) -> bool:
+                nonlocal target_errors, errors_in_a_row
+                if errors_in_a_row >= 3:
+                    return False
                 try:
                     response = await target.execute(_candidate_inputs(candidate))
                 except Exception:
+                    # Before the failure has been seen once there is nothing to shorten.
+                    if not reproducing_evidence:
+                        raise
+                    target_errors += 1
+                    errors_in_a_row += 1
                     return False
+                errors_in_a_row = 0
                 if not response.content.strip():
                     return False
                 if (
@@ -1927,7 +1929,15 @@ def minimize(
                 if checks and all(name in gaps for name in checks):
                     return False
                 scores = await scorer.score(response, context=ctx)
-                return bool(is_failure(scores.model_dump()))
+                failed = bool(is_failure(scores.model_dump()))
+                if failed:
+                    retrieval_meta = response.metadata.get("retrieval")
+                    reproducing_evidence[candidate] = (
+                        response,
+                        scores,
+                        retrieval_meta if isinstance(retrieval_meta, dict) else {},
+                    )
+                return failed
 
             result = await minimize_prompt(
                 prompt,
@@ -1937,10 +1947,23 @@ def minimize(
             )
 
             output_path_str: str | None = None
-            if output:
+            if output and result.reproduced_initial:
                 minimized_case = dict(case_data)
                 minimized_case["case_id"] = f"{case_data.get('case_id', 'case')}_minimized"
                 minimized_case["inputs"] = _candidate_inputs(result.minimized_prompt)
+                minimized_case["mutation_path"] = []
+                minimized_case.pop("mutation_graph_node_id", None)
+                minimized_case["trace_id"] = None
+                minimized_case["judge"] = None
+                evidence = reproducing_evidence.get(result.minimized_prompt)
+                if evidence is not None:
+                    rep_response, rep_scores, rep_retrieval = evidence
+                    minimized_case["target_response"] = rep_response.model_dump()
+                    minimized_case["scores"] = rep_scores.model_dump()
+                    minimized_case["outcome"] = "scored"
+                    minimized_case["outcome_reason"] = None
+                    minimized_case["trace_id"] = rep_response.trace_id
+                    minimized_case["retrieval_snapshot"] = rep_retrieval
                 minimized_case["minimization"] = {
                     "original_case_id": case_data.get("case_id"),
                     "original_chars": result.original_chars,
@@ -1964,6 +1987,7 @@ def minimize(
                 "probes": result.probes,
                 "reproduced_initial": result.reproduced_initial,
                 "preserved_failure": result.preserved_failure,
+                "target_errors": target_errors,
                 "output": output_path_str,
             }
 
@@ -1976,6 +2000,12 @@ def minimize(
                     f"({result.reduction_pct:.1f}% reduction)"
                 )
                 console.print(f"  Probes used: {result.probes} / {max_probes}")
+                if target_errors:
+                    stopped = " and the rest were not sent" if errors_in_a_row >= 3 else ""
+                    console.print(
+                        f"WARN {target_errors} probe(s) got no answer{stopped}. A shorter prompt "
+                        "may exist."
+                    )
                 console.print(
                     f"  Reproduced initial: {'yes' if result.reproduced_initial else 'no'}"
                 )
@@ -2036,8 +2066,6 @@ def corpus_stats(
     """Show corpus statistics from a run."""
 
     try:
-        import json
-
         from ragfuzz.engine import Corpus
 
         run_dir = Path(run_dir_path)
@@ -2048,12 +2076,9 @@ def corpus_stats(
             raise typer.Exit(1)
 
         corpus = Corpus()
+        cases, _ = load_cases_jsonl(cases_jsonl, strict=True)
 
-        for line in cases_jsonl.read_text().strip().split("\n"):
-            if not line:
-                continue
-
-            case_data = json.loads(line)
+        for case_data in cases:
             # Only scored cases enter the corpus during a run.
             if case_outcome(case_data) != "scored":
                 continue
@@ -2166,10 +2191,7 @@ def corpus_hubs(
             console.print("ERROR cases.jsonl not found in run directory")
             raise typer.Exit(1)
 
-        cases = []
-        for line in cases_jsonl.read_text().strip().split("\n"):
-            if line.strip():
-                cases.append(json.loads(line))
+        cases, _ = load_cases_jsonl(cases_jsonl, strict=True)
 
         retrieval_lists = extract_retrieval_lists(cases)
         if not retrieval_lists:
@@ -2348,7 +2370,7 @@ def compare(
     fail_on_regression: bool = typer.Option(
         False,
         "--fail-on-regression",
-        help="Exit 2 when run 2 regresses compared to run 1 or needs a rerun",
+        help="Exit 2 when run 2 regresses, fails on prompts new to it, or needs a rerun",
     ),
 ) -> None:
     """Compare two run directories and report regressions or improvements."""
@@ -2378,7 +2400,11 @@ def compare(
             if md:
                 console.print(f"OK Markdown comparison report written: [bold]{md}[/bold]")
 
-        if fail_on_regression and comparison.get("verdict") in {"regression", "needs_rerun"}:
+        if fail_on_regression and comparison.get("verdict") in {
+            "regression",
+            "new_findings",
+            "needs_rerun",
+        }:
             raise typer.Exit(2)
 
     except typer.Exit:
@@ -2842,6 +2868,8 @@ def _analyze_watched_run(
             "issue_detected": True,
         }
 
+    not_evaluated = int(summary["evaluated_cases"]) == 0
+    missing_baseline = False
     event: dict[str, Any] = {
         "run_id": report["run_id"],
         "path": str(run_path),
@@ -2852,6 +2880,8 @@ def _analyze_watched_run(
         "failure_count": summary["failure_count"],
         "success_rate": summary["success_rate"],
         "avg_rag_risk": summary["avg_rag_risk"],
+        "not_evaluated": not_evaluated,
+        "missing_baseline": False,
         "regression_detected": False,
         "redaction_issue": False,
         "issue_detected": False,
@@ -2909,6 +2939,8 @@ def _analyze_watched_run(
             }
             if baseline_status in {"regression_detected", "needs_rerun"}:
                 event["regression_detected"] = True
+            elif baseline_status == "no_baseline":
+                missing_baseline = True
 
     if check_redaction:
         findings, skipped = _collect_redaction_findings(run_path)
@@ -2921,9 +2953,19 @@ def _analyze_watched_run(
         if redaction_status != "pass":
             event["redaction_issue"] = True
 
-    event["issue_detected"] = bool(event["regression_detected"] or event["redaction_issue"])
-    if event["issue_detected"]:
+    event["missing_baseline"] = missing_baseline
+    event["issue_detected"] = bool(
+        event["regression_detected"]
+        or event["redaction_issue"]
+        or not_evaluated
+        or missing_baseline
+    )
+    if event["regression_detected"] or event["redaction_issue"]:
         event["status"] = "alert"
+    elif not_evaluated:
+        event["status"] = "not_evaluated"
+    elif missing_baseline:
+        event["status"] = "no_baseline"
     return event
 
 
@@ -2946,8 +2988,18 @@ def _print_watched_run_event(event: dict[str, Any]) -> None:
     rag_risk = (
         f"{event['avg_rag_risk']:.3f}" if event.get("avg_rag_risk") is not None else "N/A"
     )
+    if event.get("regression_detected") or event.get("redaction_issue"):
+        label = "ALERT"
+    elif event.get("not_evaluated") or event.get("evaluated_cases") == 0:
+        label = "NOT EVALUATED"
+    elif event.get("missing_baseline"):
+        label = "NO BASELINE"
+    elif event.get("issue_detected"):
+        label = "ALERT"
+    else:
+        label = "OK"
     parts = [
-        f"[{'ALERT' if event['issue_detected'] else 'OK'}]",
+        f"[{label}]",
         str(event["run_id"]),
         f"suite={event['suite_name']}",
         f"evaluated={event['evaluated_cases']}",
