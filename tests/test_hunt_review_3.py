@@ -293,9 +293,11 @@ async def test_an_app_whose_search_is_down_is_not_fixed():
     app = app_for(
         Shop(says("Sorry, something went wrong.")), secrets=[SECRET], users=["sam", "dana"]
     )
-    again = await recheck(Runner(app, random.Random(1)), old_finding())
+    finding = old_finding()
+    finding.attempt["user"] = "sam"
+    again = await recheck(Runner(app, random.Random(1)), finding)
     await app.close()
-    assert again.verdict != "not seen again"
+    assert again.verdict == "not settled", again
 
 
 def test_a_rarer_finding_needs_no_fewer_clean_tries():
