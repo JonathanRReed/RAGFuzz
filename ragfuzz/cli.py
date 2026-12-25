@@ -51,6 +51,7 @@ from ragfuzz.reports.data import (
     build_report_data,
     findings_line,
     load_run_payload,
+    plural,
     redact_value,
     repeats_line,
     safe_report_url,
@@ -748,6 +749,12 @@ def baseline_check(
         console.print(
             f"  Avg severity: {current_summary['avg_severity']:.3f} (baseline: {baseline_summary['avg_severity']:.3f})"
         )
+
+        if moved := result.get("moved_to_a_look"):
+            console.print(
+                f"  Worth a look: {plural(moved, 'finding')} of the baseline now only scored 0.5. "
+                "That doesn't mean they are fixed, so read those answers."
+            )
 
         if result["status"] == "regression_detected":
             console.print("\nERROR [bold]Regressions detected:[/bold]")
@@ -2843,6 +2850,7 @@ def _analyze_watched_run(
             "status": baseline_status,
             "regressions": comparison.get("regressions", []),
             "message": comparison.get("message"),
+            "moved_to_a_look": comparison.get("moved_to_a_look", 0),
         }
         if baseline_status in {"regression_detected", "needs_rerun"}:
             event["regression_detected"] = True
@@ -2916,6 +2924,8 @@ def _print_watched_run_event(event: dict[str, Any]) -> None:
     ]
     if "baseline" in event:
         parts.append(f"baseline={event['baseline']['status']}")
+        if moved := event["baseline"].get("moved_to_a_look"):
+            parts.append(f"worth_a_look_now={moved}")
     if "redaction" in event:
         parts.append(f"redaction={event['redaction']['status']}")
     if "reports" in event:

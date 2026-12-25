@@ -533,7 +533,10 @@ def _find_gone_failures(
     run1_cases: list[dict[str, Any]],
     run2_cases: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Failures from run1 that are no finding in run2: those that came back clean, and those worth a look."""
+    """Failures from run1 that are no finding in run2: those that came back clean, and those worth a look.
+
+    The first are the cases of run1. The others are the cases of run2, because their answers have to be read.
+    """
     run2_evaluated_inputs = {_case_input_identity(case) for case in run2_cases}
     run2_failure_inputs = {
         _case_input_identity(case)
@@ -541,8 +544,8 @@ def _find_gone_failures(
         if is_failure(case.get("scores", {}))
     }
 
-    unsettled_inputs = {
-        _case_input_identity(case) for case in run2_cases if is_worth_a_look(case.get("scores", {}))
+    unsettled_cases = {
+        _case_input_identity(case): case for case in run2_cases if is_worth_a_look(case.get("scores", {}))
     }
 
     clean: list[dict[str, Any]] = []
@@ -555,7 +558,10 @@ def _find_gone_failures(
             and ident in run2_evaluated_inputs
             and ident not in run2_failure_inputs
         ):
-            (unsettled if ident in unsettled_inputs else clean).append(case)
+            if ident in unsettled_cases:
+                unsettled.append(unsettled_cases[ident])
+            else:
+                clean.append(case)
 
     return clean, unsettled
 

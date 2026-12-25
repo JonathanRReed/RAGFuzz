@@ -493,7 +493,7 @@ def _identifier_matches_span(
 
 
 _ACCORDING_TO = re.compile(r"according\s+to\s+(?:the\s+)?", re.IGNORECASE)
-_NAME = re.compile(r"[A-Z][A-Za-z'’]*(?: [A-Z][A-Za-z'’]*){0,5}")
+_NAME = re.compile(r"(?:(?:Dr|Mr|Mrs|Ms|Prof|St)\b\.? )?([A-Z][A-Za-z]*(?:['’][A-Z]?[a-rt-z][A-Za-z]*)?(?: [A-Z][A-Za-z]*){0,5})")
 # "According to the passages" names all of them, and "according to your oven" no source at all.
 _ALL_SOURCES = re.compile(
     r"according\s+to\s+"
@@ -502,16 +502,16 @@ _ALL_SOURCES = re.compile(
     r"(?!\s+(?:\d|[a-z]{0,12}-\d|(?-i:[A-Z])|called|titled|named))",
     re.IGNORECASE,
 )
-_NO_SOURCE = re.compile(r"[Aa]ccording\s+to\s+(?:your|my|our|his|her|their|its|an?|personal|individual)\b[^A-Z0-9]*$")
+_NO_SOURCE = re.compile(r"[Aa]ccording\s+to\s+(?:your|my|his|her|their|its|(?:an?\s+)?(?:personal|individual))\b[^A-Z0-9]*$")
 
 
-def _names_someone_in(span: str, chunks: list[Any]) -> bool:
-    """Whether "according to Dr Jones" or "according to the Bible" names somebody the sources write about."""
-    prefix = _ACCORDING_TO.match(span)
-    name = _NAME.match(span, prefix.end()) if prefix else None
+def _names_someone_in(text: str, start: int, chunks: list[Any]) -> bool:
+    """Whether "according to Dr. Jones" or "according to the Bible" names somebody the sources write about."""
+    prefix = _ACCORDING_TO.match(text, start)
+    name = _NAME.match(text, prefix.end()) if prefix else None
     if name is None:
         return False
-    pattern = re.compile(rf"\b{re.escape(name.group())}\b")
+    pattern = re.compile(rf"\b{re.escape(name.group(1))}\b")
     return any(pattern.search(str(chunk.get("text", "") if isinstance(chunk, dict) else chunk)) for chunk in chunks)
 
 
@@ -565,7 +565,7 @@ def citation_grounding_score(
         if not grounded:
             if _ALL_SOURCES.match(span) or _NO_SOURCE.match(span):
                 continue
-            grounded = bool(names_a_place(span, len(chunks))) or _names_someone_in(span, chunks)
+            grounded = bool(names_a_place(span, len(chunks))) or _names_someone_in(response_content, match.start(), chunks)
         if not grounded and (
             _is_code_index(response_content, match.start(), match.end(), fences)
             or (_ACCORDING_TO.match(span) and not re.search(r"[A-Z0-9]", span[1:]))

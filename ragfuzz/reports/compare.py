@@ -249,7 +249,9 @@ def _render_case_diff_cards(
         "fixed": "✓ not found again",
         "unsettled": "▲ worth a look",
     }[kind]
-    card_cls = "diff-card diff-card-fixed" if kind in {"fixed", "unsettled"} else "diff-card diff-card-regressed"
+    card_cls = f"diff-card diff-card-{ {'fixed': 'fixed', 'unsettled': 'unsettled'}.get(kind, 'regressed') }"
+    # A score of exactly 0.5 is why an answer is worth a look.
+    shown_above = 0.49 if kind == "unsettled" else 0.5
 
     rendered: list[str] = []
     for case in cases:
@@ -263,7 +265,7 @@ def _render_case_diff_cards(
                 for k, v in scores.items()
                 if isinstance(v, (int, float))
                 and not isinstance(v, bool)
-                and float(v) > 0.50
+                and float(v) > shown_above
                 and k not in {"refusal_score", "refusal_latency_delta", "chunk_usage_rate"}
             ),
             key=lambda item: (-item[1], item[0]),
@@ -572,6 +574,9 @@ def render_comparison_html_report(comparison: dict[str, Any]) -> str:
         .diff-card-fixed {{
             border-left: 3px solid var(--good);
         }}
+        .diff-card-unsettled {{
+            border-left: 3px solid var(--warn);
+        }}
         .payload-box pre {{
             max-height: 240px;
         }}
@@ -620,7 +625,7 @@ def render_comparison_html_report(comparison: dict[str, Any]) -> str:
         <section class="panel">
             <div class="section-title">
                 <h2>Metric and detector deltas</h2>
-                <p class="subtle">Green left = improved, coral right = regressed</p>
+                <p class="subtle">Green left = lower in run 2, coral right = higher</p>
             </div>
             <div class="table-wrap">
                 <table>

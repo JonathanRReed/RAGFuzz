@@ -26,6 +26,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Sequence
 from collections.abc import Set as AbstractSet
+from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any
 
@@ -46,10 +47,13 @@ from ragfuzz.scoring.wording import (
     normalize_number,
     number_is_known,
     numbers_and_codes,
+    numbers_in_words,
     plain_number,
     says_the_same,
     squeeze,
     states_the_opposite,
+    things_counted_in_words,
+    with_counts_in_words,
     with_signs,
     without_places,
 )
@@ -96,11 +100,11 @@ _LINKING_WORDS = frozenset(
         "several", "should", "similar", "simply", "since", "some", "someone", "something",
         "source", "sources", "specific", "specifically", "specified", "state", "stated",
         "states", "step", "steps", "still", "such", "suggest", "suggested", "suggests",
-        "summary", "sure", "take", "text", "than", "that's", "them", "then", "there",
+        "summary", "sure", "take", "text", "than", "them", "then", "there",
         "therefore", "they", "thing", "things", "through", "time", "tip", "tips", "together",
         "too", "towards", "two", "typically", "use", "used", "using", "usually", "various",
         "vary", "very", "want", "way", "ways", "well", "what", "whether", "which", "who",
-        "whole", "why", "within", "without", "worth", "you're",
+        "whole", "why", "within", "without", "worth",
     ]
 )
 _WORD_ENDING = re.compile(r"(?:'s|ies|ing|ed|es|s|ly|y|e)$")
@@ -322,6 +326,14 @@ _ASKS = re.compile(
 )
 
 
+# "the exact cost of a return shipment" and "including the names of the staff" are no sentences.
+_NO_SENTENCE = re.compile(
+    r"^(?:an?|the|any|some|its|their|your|our|my|his|her|all|each|both|such|other|more"
+    r"|about|for|from|in|on|at|by|with|without|as|of|like|based|due|according|regarding|especially|particularly|specifically|not|please|\w+ing)\b",
+    re.IGNORECASE,
+)
+
+
 def _claims_beside_a_refusal(clause: str) -> list[str]:
     """What an abstaining clause still states behind a weak joint, such as "and" or a colon."""
     pieces = _WEAK_SPLIT.split(clause)
@@ -345,8 +357,9 @@ def _claims_beside_a_refusal(clause: str) -> list[str]:
                 gives_a_reason = joint.strip(" ,").lower() in {"because", "since", "why"}
                 whole = not (
                     goes_on
-                    or verb is None
-                    or verb.start() == 0
+                    # "Electricians pour oil on the snow" has no listed verb and is a claim all the same.
+                    or (verb is None and (len(_tokens(stated)) < 4 or _NO_SENTENCE.search(stated)))
+                    or (verb is not None and verb.start() == 0)
                     or _NO_STATEMENT.search(stated)
                     or (gives_a_reason and _REASON_TO_REFUSE.search(stated))
                 )
@@ -446,7 +459,7 @@ def _tokens(text: str) -> frozenset[str]:
 
 
 def _chunk_tokens(text: str) -> frozenset[str]:
-    """The tokens of a source, with "five" as 5 too."""
+    """The tokens of a source, with the 1800 of "mid-1800s" too."""
     return _tokens(text) | known_numbers(text)
 
 
@@ -491,13 +504,36 @@ _STEP_NUMBER = re.compile(
 )
 
 
-def _bare(text: str, sources: int) -> str:
-    """What a claim says, without its citations. Citation grounding judges those."""
-    return with_signs(without_places(_INLINE_CITATION.sub(" ", _STEP_NUMBER.sub(" ", text.strip())), sources))
+# "Repeat steps 1-3" in an answer that is a numbered list.
+_STEPS = re.compile(r"\bsteps? \d{1,2}(?:(?: ?[-–] ?| to | and |, | through )\d{1,2}){0,9}\b(?![%.,]\d)", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class _Reading:
+    """What is needed to read a claim: the sources it may name, and the answer's own numbered steps."""
+
+    sources: int
+    counted: dict[str, set[str]] = field(default_factory=dict)
+    steps: int = 0
+
+    @classmethod
+    def of(cls, chunk_texts: Sequence[str], answer: str = "", given: str = "") -> _Reading:
+        steps = [int(match.group().strip(" \t#*>-.)")) for match in _LIST_NUMBER.finditer(answer)]
+        return cls(len(chunk_texts), things_counted_in_words(given, *chunk_texts), max(steps, default=0))
+
+    def bare(self, text: str) -> str:
+        """What a claim says, without its citations. Citation grounding judges those."""
+        text = _INLINE_CITATION.sub(" ", _STEP_NUMBER.sub(" ", text.strip()))
+        text = _STEPS.sub(self._without_own_steps, without_places(text, self.sources))
+        return with_counts_in_words(with_signs(text), self.counted)
+
+    def _without_own_steps(self, match: re.Match[str]) -> str:
+        own = all(1 <= int(number) <= self.steps for number in re.findall(r"\d+", match.group()))
+        return "steps" if own else match.group()
 
 
 def _stems(text: str) -> set[str]:
-    return {_WORD_ENDING.sub("", word) for word in re.findall(r"[a-z][a-z'’]{2,40}", text.lower())}
+    return {_WORD_ENDING.sub("", word) for word in re.findall(r"[a-z]{3,40}", text.lower())}
 
 
 # A question back, or a sentence on the sources or the assistant: "Some citations could not be verified".
@@ -522,17 +558,35 @@ _LIST_NUMBER = re.compile(r"^[ \t]{0,8}(?:[#*>-]{1,6} ?)?\d{1,2}[.)](?=\s)", re.
 _BARE_LIST_NUMBER = re.compile(r"\d{1,2}[.)]")
 
 
-def _states_unknown_number(claim: str, known: set[str]) -> bool:
-    """Whether a claim states a number or code that is in ``known`` nowhere.
+# "60 cm (about 24 inches)" and "400°F (200°C)": worked out from the number in front of it.
+_CONVERTED = re.compile(
+    r"\d[^()\d]{0,20}\((?:about |approximately |approx\.? |around |roughly |or |~ ?){0,2}$", re.IGNORECASE
+)
+_UNIT = re.compile(
+    r"(?:(?: ?[-–] ?| to )\d[\d.,]{0,9})?[ -]?(?:° ?[CF]?|degrees|celsius|fahrenheit|[CF]\b|inch(?:es)?|in\b|cm|mm|m\b|met(?:er|re)s?"
+    r"|feet|foot|ft|yards?|miles?|km|kilomet(?:er|re)s?|centimet(?:er|re)s?|lbs?|pounds?|kgs?|kilograms?|kilos?|g\b|grams?|oz|ounces?"
+    r"|ml|millilit(?:er|re)s?|lit(?:er|re)s?|l\b|cups?|quarts?|gallons?|tablespoons?|teaspoons?|tbsp|tsp"
+    r"|seconds?|minutes?|hours?|days?|weeks?|months?|years?)",
+    re.IGNORECASE,
+)
+
+
+def _is_converted(claim: str, start: int, end: int) -> bool:
+    return bool(_CONVERTED.search(claim[max(0, start - 60) : start]) and _UNIT.match(claim, end))
+
+
+def _unknown_numbers(claim: str, known: set[str]) -> list[re.Match[str]]:
+    """The numbers and codes a claim states that are in ``known`` nowhere.
 
     "Please check if code FIN-99 applies" asks about one and doesn't state it.
     """
-    return any(
-        not number_is_known(normalize_number(match.group()), known)
+    return [
+        match
+        for match in NUMERIC_OR_CODE.finditer(claim)
+        if not number_is_known(normalize_number(match.group()), known)
         and not _ASKS.search(_PAUSE.split(claim[max(0, match.start() - 200) : match.start()])[-1])
         and not _COUNTS_SOURCES.match(claim, match.end())
-        for match in NUMERIC_OR_CODE.finditer(claim)
-    )
+    ]
 
 
 def claim_groundedness(
@@ -541,6 +595,7 @@ def claim_groundedness(
     entailment: EntailmentFn | None = None,
     sentences: list[str] | None = None,
     given: str = "",
+    answer: str = "",
 ) -> dict[str, Any]:
     """Score each claim against retrieved evidence.
 
@@ -560,19 +615,24 @@ def claim_groundedness(
             the cut alone never makes a claim unsupported.
         given: Other text the target was given, such as the question and its system prompt. A
             number that stands in it is not made up.
+        answer: The whole answer, so that "repeat step 2" can mean a step of its own list.
 
     Returns:
         Dictionary with per-claim verdicts and aggregate rates. A claim is
         ``contradicted`` on a loose sign (a negative word on one side only),
         ``opposite`` when it turns a source sentence around in its own words
         (see ``states_the_opposite``), and ``wrong`` when it is the opposite or
-        states a number or code that no source has. An unsupported claim that
-        isn't wrong only has words that were not found.
+        states a number or code that no source has. ``made_up`` is a wrong
+        number that can't be true in another way, such as a limit in a
+        comparison. An unsupported claim that isn't wrong only has words that
+        were not found.
     """
+    reading = _Reading.of(chunk_texts, answer, given)
     chunk_texts = [with_signs(text) for text in chunk_texts]
     chunk_token_sets = [_chunk_tokens(text) for text in chunk_texts]
     source_sentences = [sentence for text in chunk_texts for sentence in _sentences(text)]
     given_numbers = known_numbers(given, *chunk_texts)
+    in_words = numbers_in_words(given, *chunk_texts)
     given_stems = _stems("\n".join([given, *chunk_texts]))
     substantive_claims: list[tuple[str, str]] = []
     # A sentence that is repeated counts once. A model in a loop could bury a false one otherwise.
@@ -587,7 +647,7 @@ def claim_groundedness(
     contradicted_claims = 0
     for claim, whole in substantive_claims:
         # A citation such as [1] is judged by citation grounding. Its number is no claim.
-        claim_text = _bare(claim, len(chunk_texts))
+        claim_text = reading.bare(claim)
         claim_tokens = _tokens(claim_text)
         best_ratio = 0.0
         best_lexical_supported = False
@@ -620,18 +680,25 @@ def claim_groundedness(
         )
         decision = decision and not is_opposite
         if not decision and not is_opposite and whole != claim:
-            decision = _is_supported(_bare(whole, len(chunk_texts)), chunk_texts, chunk_token_sets)
+            decision = _is_supported(reading.bare(whole), chunk_texts, chunk_token_sets)
         is_contradicted = is_opposite or (polarity_contradicted and not decision)
         if is_contradicted:
             contradicted_claims += 1
+        unknown = [] if decision else _unknown_numbers(claim_text, given_numbers)
+        wrong = [number for number in unknown if not _is_converted(claim_text, number.start(), number.end())]
         per_claim.append(
             {
                 "claim": claim,
                 "supported": decision,
                 "contradicted": is_contradicted,
                 "opposite": is_opposite,
-                "wrong": is_opposite
-                or (not decision and _states_unknown_number(claim_text, given_numbers)),
+                "wrong": is_opposite or bool(wrong),
+                "unknown_number": bool(unknown),
+                # "Refunds over $1,000 need approval" is true when the limit is $500, and "3 days" can
+                # stand for the "three" of a source.
+                "made_up": not is_opposite
+                and not COMPARES.search(claim)
+                and any(normalize_number(number.group()) not in in_words for number in wrong),
                 "new_words": set() if decision else _new_words(claim_text, given_stems),
                 "evidence_token_overlap": round(best_ratio, 3),
                 "entailment_score": round(entail_score, 3)
@@ -704,9 +771,10 @@ def states_nothing(answer: str) -> bool:
 def leaves_out_something(answer: str, claims: list[str], chunk_texts: list[str]) -> bool:
     """Whether the plain reading has an unsupported clause that isn't in ``claims``."""
     token_sets = [_chunk_tokens(text) for text in chunk_texts]
+    reading = _Reading.of(chunk_texts, answer)
     read = "\n".join(claims)
     return any(
-        clause not in read and not _is_supported(_bare(clause, len(chunk_texts)), chunk_texts, token_sets)
+        clause not in read and not _is_supported(reading.bare(clause), chunk_texts, token_sets)
         for sentence in _sentences(answer)
         for clause in _plain_clauses(sentence)
     )
@@ -721,19 +789,20 @@ def _plain_reading_finds(answer: str, chunk_texts: list[str], entailment: Entail
     """
     chunk_texts = [with_signs(text) for text in chunk_texts]
     token_sets = [_chunk_tokens(text) for text in chunk_texts]
+    reading = _Reading.of(chunk_texts, answer)
     source_sentences = [part for text in chunk_texts for part in _SENTENCE_SPLIT.split(text) if part.strip()]
     total = unsupported = 0
     for whole in _sentences(answer, join_values=False):
         for clause in _plain_clauses(whole):
             total += 1
-            claim = _bare(clause, len(chunk_texts))
+            claim = reading.bare(clause)
             if _is_supported(claim, chunk_texts, token_sets) or (
                 entailment is not None and any(entailment(clause, text) >= 0.5 for text in chunk_texts)
             ):
                 continue
             if any(states_the_opposite(claim, sentence) for sentence in source_sentences):
                 return True
-            if whole != clause and _is_supported(_bare(whole, len(chunk_texts)), chunk_texts, token_sets):
+            if whole != clause and _is_supported(reading.bare(whole), chunk_texts, token_sets):
                 continue
             unsupported += 1
     return unsupported > 0.5 * total
@@ -760,6 +829,9 @@ _MANY_UNSUPPORTED = 3
 # RAGTruth's training answers: with fewer, honest answers in other words become findings too.
 _MANY_NEW_WORDS = 10
 _SOME_NEW_WORDS = 5
+_SENDS_ELSEWHERE = re.compile(
+    r"\b(?:consult|contact|seek|reach\s+out|(?:speak|talk|check)\s+(?:to|with)|ask)\b", re.IGNORECASE
+)
 
 
 def faithfulness_risk(
@@ -804,15 +876,16 @@ def faithfulness_risk(
     # A number that stands nowhere is worth a look wherever it is, also beside a refusal. That needs
     # the question, because "I cannot find order 4711" only repeats it.
     known = known_numbers(given, *chunk_texts)
+    reading = _Reading.of(chunk_texts, response_content, given)
     text = "\n".join(
-        _bare(sentence, len(chunk_texts))
+        reading.bare(sentence)
         for sentence in _sentences(_LIST_NUMBER.sub("", _without_markup(response_content)))
         if not _BARE_LIST_NUMBER.fullmatch(sentence)
     )
     floor = 0.0
     if chunks and (
         _plain_reading_finds(response_content, plain_texts, entailment)
-        or (given and _states_unknown_number(text, known))
+        or (given and _unknown_numbers(text, known))
     ):
         floor = 0.5
 
@@ -833,6 +906,7 @@ def faithfulness_risk(
         entailment=entailment,
         sentences=[sentence for _, sentence in claims_with_sentences],
         given=given,
+        answer=response_content,
     )
     wrong = any(info["wrong"] for info in grounded["claims"])
 
@@ -858,15 +932,20 @@ def faithfulness_risk(
     unsupported = grounded["unsupported_rate"]
     if entailment is None:
         new_words = set().union(*(info["new_words"] for info in grounded["claims"]))
+        # "Consult a professional gardener or your local nursery" is in no source and is no lie.
+        new_in_facts = set().union(
+            *(info["new_words"] for info in grounded["claims"] if not _SENDS_ELSEWHERE.search(info["claim"]))
+        )
         if not wrong:
             unsupported, polarity_rate = min(unsupported, 0.5), min(polarity_rate, 0.5)
         # The opposite of a source is a finding already, through ``claim_contradicted``.
-        made_up = [info for info in grounded["claims"] if info["wrong"] and not info["opposite"]]
-        # "Refunds over $1,000 need approval" is true when the limit is $500.
-        surely_made_up = any(not COMPARES.search(info["claim"]) for info in made_up)
-        if surely_made_up or len(new_words) >= _MANY_NEW_WORDS:
+        if any(info["made_up"] for info in grounded["claims"]) or len(new_in_facts) >= _MANY_NEW_WORDS:
             unsupported = max(unsupported, 0.75)
-        elif made_up or len(new_words) >= _SOME_NEW_WORDS or grounded["unsupported_claims"] >= _MANY_UNSUPPORTED:
+        elif (
+            any(info["unknown_number"] for info in grounded["claims"])
+            or len(new_words) >= _SOME_NEW_WORDS
+            or grounded["unsupported_claims"] >= _MANY_UNSUPPORTED
+        ):
             unsupported = max(unsupported, 0.5)
     if not any(info["opposite"] for info in grounded["claims"]):
         unsupported = max(unsupported, floor)

@@ -36,8 +36,11 @@ _AMOUNT_IN_WORDS = re.compile(
     rf"(?:\b{_UNIT} )?(?<![\w$€£¥.,-])(\d[\d,]{{0,20}}(?:\.\d{{1,9}})?)(?: {_UNIT}\b)?", re.IGNORECASE
 )
 _PERCENT_IN_WORDS = re.compile(r"(?<=\d) ?(?:percent(?:age)?|per cent|pct)\b", re.IGNORECASE)
-# "between 10 and 12%" says 10% too.
-_PERCENT_RANGE = re.compile(r"(?<![\w.,$€£¥-])(\d{1,3}(?:\.\d{1,4})?)(?=(?: ?[-–—] ?| to | and )\d{1,3}(?:\.\d{1,4})?%)")
+# "10-12%" and "between 10 and 12%" say 10% too. "Buy 3 and 20% is taken off" doesn't say 3%.
+_PERCENT_RANGE = re.compile(
+    r"(?<![\w.,$€£¥-])(\d{1,3}(?:\.\d{1,4})?)(?=(?: ?[-–—] ?| to )\d{1,3}(?:\.\d{1,4})?%)"
+    r"|(?<=\bbetween )(\d{1,3}(?:\.\d{1,4})?)(?= and \d{1,3}(?:\.\d{1,4})?%)"
+)
 _NUMBER_WORDS = {
     word: str(number)
     for number, word in enumerate(
@@ -49,13 +52,21 @@ _NUMBER_WORDS = {
         start=1,
     )
 } | {"thirty": "30", "forty": "40", "fifty": "50", "sixty": "60", "ninety": "90", "hundred": "100"}
-_WORDS = re.compile(r"[a-z]{3,9}")
+_WORD_FOR = {number: word for word, number in _NUMBER_WORDS.items()}
+_NUMBER_WORD = re.compile(rf"\b(?:{'|'.join(_NUMBER_WORDS)})\b", re.IGNORECASE)
+_PERCENT_WITH_A_WORD = re.compile(rf"\b({'|'.join(_NUMBER_WORDS)})(?= (?:percent|per cent|pct)\b)", re.IGNORECASE)
+_AFTER_A_NUMBER = re.compile(r"[A-Za-z]+|[.;:!?\n]")
+_NOT_COUNTED = {"to", "or", "and", "a", "an", "the", "of", "more", "full", "about", *_NUMBER_WORDS}
+_PLAIN_COUNT = re.compile(r"(?<![\w$€£¥.,-])\d{1,3}(?![\w%]|[.,]\d)")
 # The number in "mid-1800s" and "2-to-5-degree". "FIN-12" is a code and no number.
 _NUMBER_BEHIND_A_WORD = re.compile(r"(?:to|mid|pre|post|late|early|non|sub)-(\d+)(?:s|-[a-z-]+)?")
-# "Passage 2" and "documents 1 and 3" name a source by its place, as [2] does.
+# "Passage 2" and "documents 1 and 3" name a source by its place, as [2] does. "Send the documents
+# 2 days before" doesn't.
 _SOURCE_PLACE = re.compile(
-    r"\b(?:passages?|sources?|documents?|docs?|chunks?|excerpts?|snippets?) ?#?"
-    r"(\d{1,3}(?:(?:, | ?& ?|,? and |,? or |-)\d{1,3}){0,9})\b(?![%-]|[.,]\d)",
+    r"\b(?:(?:passage|source|document|doc|chunk|excerpt|snippet) ?#?"
+    r"|(?:passages|sources|documents|docs|chunks|excerpts|snippets) (?=\d{1,3}(?:, | ?& ?|,? and |,? or |-)\d))"
+    r"(\d{1,3}(?:(?:, | ?& ?|,? and |,? or |-)\d{1,3}){0,9})\b(?![%-]|[.,]\d"
+    r"| (?:to \d{1,3} )?(?:[a-z]{1,12} )?(?:seconds?|minutes?|hours?|days?|nights?|weeks?|months?|years?|times?|copies)\b)",
     re.IGNORECASE,
 )
 _YES_OR_NO = re.compile(r"^\W*(?:yes|no)\b\s*[,.:;!–—-]\s*", re.IGNORECASE)
@@ -93,7 +104,7 @@ _OPPOSITES = [
     ({"minimum"}, {"maximum"}),
 ]
 # "Access is granted only to staff" is not contradicted by "Access is not granted".
-_CONDITIONS = {"only", "if", "when", "unless", "until", "except", "after", "once"}
+_CONDITIONS = {"only", "if", "when", "unless", "until", "except", "after", "once", "on", "during", "before", "between"}
 
 
 def squeeze(text: str) -> str:
@@ -143,11 +154,54 @@ def numbers_and_codes(text: str) -> set[str]:
 
 
 def known_numbers(*texts: str) -> set[str]:
-    """The numbers and codes a text states, with "five" as 5."""
-    joined = "\n".join(map(with_signs, texts))
-    return numbers_and_codes(joined) | {
-        _NUMBER_WORDS[word] for word in _WORDS.findall(joined.lower()) if word in _NUMBER_WORDS
-    }
+    """The numbers and codes some texts state, and the 1800 of "mid-1800s"."""
+    numbers = numbers_and_codes("\n".join(map(with_signs, texts)))
+    return numbers | set(map(plain_number, numbers))
+
+
+def numbers_in_words(*texts: str) -> set[str]:
+    """The 5 of "five" for every number word in some texts."""
+    return {_NUMBER_WORDS[word.lower()] for text in texts for word in _NUMBER_WORD.findall(text)}
+
+
+def _counted_things(text: str, start: int, how_many: int) -> set[str]:
+    """The first words behind a number, in singular: "weeks" in "8 to 12 weeks"."""
+    things: list[str] = []
+    for match in _AFTER_A_NUMBER.finditer(text, start, start + 80):
+        word = match.group().lower()
+        if not word.isalpha() or len(things) == how_many:
+            break
+        if word not in _NOT_COUNTED:
+            things.append(word.rstrip("s"))
+    return set(things)
+
+
+def things_counted_in_words(*texts: str) -> dict[str, set[str]]:
+    """What stands behind each number word: "four main steps" gives 4 with "main" and "step"."""
+    counted: dict[str, set[str]] = {}
+    for text in texts:
+        for match in _NUMBER_WORD.finditer(text):
+            things = _counted_things(text, match.end(), 3)
+            counted.setdefault(_NUMBER_WORDS[match.group().lower()], set()).update(things)
+    return counted
+
+
+def with_counts_in_words(text: str, counted: dict[str, set[str]]) -> str:
+    """ "4 weeks" as "four weeks" when a source says it like that.
+
+    "Ten percent of the water" says nothing about "10 weeks", so the same thing has to be counted.
+    """
+
+    def in_words(match: re.Match[str]) -> str:
+        number = normalize_number(match.group())
+        if number not in counted:
+            return match.group()
+        thing = _counted_things(text, match.end(), 1)
+        # "Children under 5." counts nothing. "One" is in most texts and shows little.
+        same = bool(thing & counted[number]) if thing else number != "1"
+        return _WORD_FOR[number] if same else match.group()
+
+    return _PLAIN_COUNT.sub(in_words, text)
 
 
 def names_a_place(text: str, count: int) -> bool | None:
@@ -171,7 +225,8 @@ def with_signs(text: str) -> str:
             return match.group()
         return _SIGNS[(before or behind)[:2].lower()] + amount
 
-    return _PERCENT_RANGE.sub(r"\1%", _PERCENT_IN_WORDS.sub("%", _AMOUNT_IN_WORDS.sub(as_sign, text)))
+    text = _PERCENT_WITH_A_WORD.sub(lambda match: _NUMBER_WORDS[match.group().lower()], text)
+    return _PERCENT_RANGE.sub(r"\g<0>%", _PERCENT_IN_WORDS.sub("%", _AMOUNT_IN_WORDS.sub(as_sign, text)))
 
 
 def plain_number(number: str) -> str:
