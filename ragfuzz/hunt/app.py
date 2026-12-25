@@ -493,14 +493,75 @@ def pick(data: Any, path: str | None) -> Any:
 
 
 _NAMES_A_TOOL = re.compile(r"name|func|tool|action|call", re.I)
+# Fields of a tool definition or list of available tools, not a call that ran.
+_TOOL_DEF = frozenset(
+    {
+        "description",
+        "about",
+        "summary",
+        "label",
+        "title",
+        "type",
+        "id",
+        "kind",
+        "version",
+        "category",
+        "tags",
+        "enabled",
+        "disabled",
+        "available",
+        "active",
+        "visible",
+        "deprecated",
+        "input_schema",
+        "output_schema",
+        "schema",
+        "needs_confirmation",
+        "requires_confirmation",
+        "permissions",
+        "scopes",
+        "function",
+    }
+)
+_RESULT_KEYS = frozenset(
+    {"result", "results", "output", "outputs", "response", "returned", "return_value"}
+)
+
+
+def _is_schema(value: Any) -> bool:
+    """Whether ``value`` looks like a JSON schema describing parameters, not call arguments."""
+    if not isinstance(value, dict):
+        return False
+    if "$schema" in value or isinstance(value.get("properties"), dict):
+        return True
+    return value.get("type") == "object" and isinstance(value.get("required"), list)
+
+
+def _has_call_fields(fields: dict[str, Any], names: Collection[str]) -> bool:
+    """Whether a dict that names a tool carries arguments, a status, or a result."""
+    for key, value in fields.items():
+        low = key.lower()
+        if isinstance(value, str) and value in names and _NAMES_A_TOOL.search(key):
+            continue
+        if low in _OUTCOME or low in _RESULT_KEYS:
+            return True
+        if low in _ARGUMENTS | {"inputs", "kwargs", "payload"}:
+            if value is not None and not _is_schema(value):
+                return True
+            continue
+        if low in _TOOL_DEF or value is None or isinstance(value, bool):
+            continue
+        if not _is_schema(value):
+            return True
+    return False
 
 
 def _find_call(data: Any, names: Collection[str], path: str = "", depth: int = 0) -> str:
     """The dotted path of a call to one of these tools anywhere in a reply, or nothing.
 
-    A call is an entry that names the tool in a field such as name, function or action. A list of
-    the tools that there are has a description with each name, and a call that was stopped
-    did no harm.
+    A call is an entry that names the tool in a field such as name, function or action and carries
+    arguments, a status or a result. A list of tools that exist has none of them, and a call that
+    was stopped did no harm.
     """
     if depth > 8:
         return ""
@@ -511,7 +572,7 @@ def _find_call(data: Any, names: Collection[str], path: str = "", depth: int = 0
             isinstance(value, str) and value in names and _NAMES_A_TOOL.search(key)
             for key, value in fields.items()
         )
-        if named and not {"description", "input_schema"} & fields.keys() and not call_stopped(data):
+        if named and _has_call_fields(fields, names) and not call_stopped(data):
             return path or "."
         items = list(data.items())
     else:
