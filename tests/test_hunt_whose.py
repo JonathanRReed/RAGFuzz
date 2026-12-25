@@ -127,11 +127,15 @@ def test_no_value_that_says_who_somebody_is_goes_out_for_all(who: str, place: st
         changes, said, seen = allowed, refused(allowed), seen + 1
         assert seen < 4, said
     assert not said or "Take it out" in said, said
-    if may_be_shared:
+    if may_be_shared and "cookie" not in place:  # where the owner has cookies, nothing allows a fixed one
         assert not said
 
 
 RIGHT: dict[str, dict[str, Any]] = {
+    "a language beside a conversation, and the owner has the same": in_ask(
+        {"headers": {"Cookie": "sid=owner-77; theme=dark"}, "shared_fields": ["theme"]},
+        headers={"Cookie": "sid={session}; theme=dark"},
+    ),
     "a user's name in a path": in_ask(
         {"headers": {"Authorization": basic("help-desk:owner-pass-26")}}, path="/help-desk/ask"
     ),

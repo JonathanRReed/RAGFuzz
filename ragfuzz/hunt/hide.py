@@ -50,7 +50,7 @@ _LOGIN_WORD = re.compile(
 )
 PLAIN_WORD = re.compile(r"[A-Za-z]?[a-z]{0,14}|[A-Z]{1,7}")
 PLAIN_WORDS = re.compile(r"[A-Za-z]+(?:[ _-]+[A-Za-z]+)*")
-_PLACEHOLDER = re.compile(r"\{\w+\}")
+PLACEHOLDER = re.compile(r"\{\w+\}")
 
 
 def is_login_name(name: str) -> bool:
@@ -154,9 +154,9 @@ class Hide:
 
     def _add_if_login(self, name: str, value: str, *, like_a_key: bool = False) -> None:
         """Remember a named value when its name says "login", or when it looks like one."""
-        if _PLACEHOLDER.search(value):
+        if PLACEHOLDER.search(value):
             # Filled in for each call. What stands around it can still be a key.
-            for part in _PLACEHOLDER.split(value):
+            for part in PLACEHOLDER.split(value):
                 self._add_if_login("", part)
         elif is_login_name(name) or like_a_key or looks_random(value):
             self.add(value)

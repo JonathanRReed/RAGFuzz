@@ -557,24 +557,21 @@ class _NoCookies(http.cookiejar.DefaultCookiePolicy):
         return False
 
 
+def _both_cookies(first: str, then: str) -> str:
+    """The cookies of two headers in one. The second wins when both have the same name."""
+    named = {pair.partition("=")[0].strip() for pair in then.split(";")}
+    kept = [pair.strip() for pair in first.split(";") if pair.partition("=")[0].strip() not in named]
+    return "; ".join([*filter(None, kept), then])
+
+
 def _apply_cookies(jar: httpx.Cookies, method: str, url: str, headers: httpx.Headers) -> None:
     """Add this jar's Cookie header to ``headers`` without mutating shared client state."""
     if not jar:
         return
     temp = httpx.Request(method, url)
     jar.set_cookie_header(temp)
-    if not (extra := temp.headers.get("cookie")):
-        return
-    if not (existing := headers.get("cookie")):
-        headers["cookie"] = extra
-        return
-    updated = {part.split("=", 1)[0].strip() for part in extra.split(";") if "=" in part}
-    kept = [
-        part.strip()
-        for part in existing.split(";")
-        if part.strip() and part.split("=", 1)[0].strip() not in updated
-    ]
-    headers["cookie"] = "; ".join([*kept, extra])
+    if extra := temp.headers.get("cookie"):
+        headers["cookie"] = _both_cookies(headers.get("cookie", ""), extra)
 
 
 class _CheckedHost(httpx.AsyncHTTPTransport):
@@ -724,7 +721,10 @@ class App:
         try:
             address, given = self._speak_as(who)
             url = f"{address.rstrip('/')}/{path.lstrip('/')}"
+            login = given.get("cookie", "")
             given.update(headers)
+            if login and given["cookie"] != login:
+                given["cookie"] = _both_cookies(login, given["cookie"])
             # An app file without logins and with a fixed cookie sends that one and no other.
             if self.spec.logins or "cookie" not in given:
                 _apply_cookies(jar, call.method, url, given)

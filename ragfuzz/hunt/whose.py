@@ -15,17 +15,24 @@ from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any, NamedTuple
 from urllib.parse import parse_qsl, unquote, unquote_plus
 
-from ragfuzz.hunt.hide import HARMLESS, PLAIN_WORD, PLAIN_WORDS, is_login_name, looks_random
+from ragfuzz.hunt.hide import (
+    HARMLESS,
+    PLACEHOLDER,
+    PLAIN_WORD,
+    PLAIN_WORDS,
+    SHORTEST,
+    is_login_name,
+    looks_random,
+)
 
 if TYPE_CHECKING:
     from ragfuzz.hunt.app import AppSpec
 
-# Shorter than this, a value can be the same by chance: "1" is a user and a page number.
-SHORTEST = 4
 # As long as this, a value is the same by chance only when it is made of plain words.
 LONG = 6
-_PLACEHOLDER = re.compile(r"\{\w+\}")
 _SCHEME = re.compile(r"(basic|bearer|digest|token|jwt|api-?key)\s+(.+)", re.I | re.S)
+# One that nobody here has heard of, such as "Key" or "SSWS". Only for a header that is a login.
+_ANY_SCHEME = re.compile(r"([A-Za-z][\w-]*)\s+(\S+)")
 # Fields that say who somebody is, so that a short number in them counts too.
 _WHO = re.compile(
     r"account|as|customer|id|login|member|name|owner|person|role|tenant|uid|user", re.I
@@ -92,11 +99,22 @@ def _calls(spec: AppSpec) -> Iterator[tuple[str, Any]]:
 def _check_header(spec: AppSpec, known: list[Known], place: tuple[str, ...], value: str) -> None:
     name = place[-1]
     shared = spec.goes_out_for_all(name) or name.lower() in map(str.lower, spec.shared_headers)
+    # To share the header by name would send the one that the owner has for everybody too. Then only
+    # one of its cookies can be allowed.
+    owned = not shared and name.lower() in map(str.lower, spec.headers)
+    fields = {field.lower() for field in spec.shared_fields}
     for part, text in _parts(name, value):
         sent = Sent(place, part, text, "value")
         found = next((one for one in known if _holds(sent, one)), None)
-        if found and (found.is_key or not shared):
+        if not found or not found.is_key and (shared or part.lower() in fields):
+            continue
+        if found.is_key or not owned:
             raise ValueError(_says(sent._replace(field=name), found, "shared_headers"))
+        if part != name:  # the whole header is refused below, because it is a fixed one
+            raise ValueError(_says(sent, found, "shared_fields"))
+    in_logins = any(name.lower() == own.lower() for login in spec.logins.values() for own in login)
+    if len(place) > 2 and in_logins and name.lower() != "cookie":
+        raise ValueError(f"{shown(*place)} would take the place of each login. {_way(spec, name)}")
     if len(place) > 2 and not (spec.goes_out_for_all(name) or is_filled_in(value)):
         raise ValueError(f"{shown(*place)} would go out for each of the users. {_way(spec, name)}")
 
@@ -176,7 +194,7 @@ def _known(spec: AppSpec) -> Iterator[Known]:
     for source, part, text in own:
         login = is_login_name(part)
         is_key = login and len(text) >= LONG and not PLAIN_WORD.fullmatch(text)
-        if is_key or text.casefold() not in common:
+        if text.casefold() not in common:
             yield Known(text.casefold(), source, is_key, _is_seen_inside(login, text))
     for parts in theirs.values():
         for part, text in parts:
@@ -206,6 +224,10 @@ def _parts(name: str, value: str) -> Iterator[tuple[str, str]]:
                 return
             yield from (("password", text) for text in _pair(pair))
             return
+    elif is_login_name(name) and (with_scheme := _ANY_SCHEME.fullmatch(value)):
+        yield name, with_scheme.group(2)
+    if "," in value:
+        yield from ((name, item.strip()) for item in value.split(",") if item.strip())
     for piece in re.split(r"[;,\s]+", value):
         named = re.fullmatch(r"([\w.-]+)([=:])(.+)", piece)
         if named and (text := named.group(3).strip('"=')):
@@ -324,4 +346,4 @@ def is_filled_in(value: str) -> bool:
 
 
 def _has_random(value: str) -> bool:
-    return any(map(looks_random, _PLACEHOLDER.split(value)))
+    return any(map(looks_random, PLACEHOLDER.split(value)))

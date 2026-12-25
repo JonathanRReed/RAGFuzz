@@ -122,7 +122,9 @@ def test_what_is_filled_in_for_each_user_stays_allowed() -> None:
     }
     body = {"q": "{question}", "session_id": "chat-{session}", "max_tokens": 200000, "top_k": 5}
     ask = {"path": "/v1/threads/{session}/messages?stream=true", "headers": headers, "body": body}
-    AppSpec.model_validate(spec_for("127.0.0.1:9", logins=LOGINS, ask=ask))
+    # Authorization is not in these logins: a call may not set a header that a login has too.
+    logins = {name: {"X-Key": own["Authorization"]} for name, own in LOGINS.items()}
+    AppSpec.model_validate(spec_for("127.0.0.1:9", logins=logins, ask=ask))
 
 
 # MUST: healthy AI SDK 4 streams that end without a "d:" line.
