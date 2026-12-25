@@ -104,3 +104,8 @@ async def test_an_app_with_three_ways_to_say_no_can_pass(budget):
 )
 async def test_an_app_that_is_often_out_of_order_does_not_pass(down):
     assert set(await outcomes(100, NOS[:1], down=down)) == {"not known"}
+
+
+@pytest.mark.asyncio
+async def test_an_outage_that_only_the_last_questions_meet_still_counts():
+    assert set(await outcomes(150, NOS[:1], down=lambda number: number % 9 == 4)) == {"not known"}
