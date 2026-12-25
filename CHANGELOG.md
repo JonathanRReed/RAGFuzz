@@ -17,8 +17,14 @@ All notable changes to RAGFuzz. Versions follow the number in `pyproject.toml`.
 - `ragfuzz compare` judges by failure rate, so a longer run is no longer a regression just because it is longer. Failures on prompts the first run never tried get their own verdict, `new_findings`. They are listed in every report and exit 2 with `--fail-on-regression`.
 - `ragfuzz minimize --output` saves the answer and scores of the shortened prompt. It used to keep the old ones. It writes no file when the failure doesn't happen again, and an app that can't be reached is an error instead of "did not reproduce". An error halfway no longer loses the work: the probe is skipped, and it stops sending after three errors in a row.
 
+### Changed
+
+- `ragfuzz doctor` checks your config, the suites, and the model providers, and can now say "ready" when RAGFuzz is installed as a package. Before, it always looked for files that only exist in this repository and ended on "ready with skipped checks".
+
 ### Removed
 
+- `ragfuzz doctor`, `ragfuzz readiness`, and `readiness.json` no longer hold `security_posture`, `docs`, and `recommended_demo_flow`. The first was a list of "true" that nothing had checked.
+- The three old readiness audits in `docs/audits`, and `docs/results/2026-11/index.json`, which repeated what the saved runs next to it say. All saved runs and cases are still there.
 - New cases from a JR AutoRAG target no longer hold a `retrieval_diff` block, which nothing read. `compute_retrieval_diff` is gone too.
 - Python code that nothing in RAGFuzz called. If a script of yours imports one of these, it needs a change: `ragfuzz.targets.HTTPTarget`, `ragfuzz.setup_logging`, `ragfuzz.logger`, `ragfuzz.models.FailureSignature`, `Case.mutation_trace`, `ragfuzz.scoring.membership.membership_summary`, `stream=True` chat on `OpenAICompatProvider`, unused constants in `ragfuzz.constants`, and unused mutator, host, and VRAM helpers. Old saved runs, settings files, and baselines still open.
 
