@@ -1171,7 +1171,7 @@ def test_pass2_cockpit_watch_and_compare_api(tmp_path: Path) -> None:
         "outcome": "scored",
         "suite_id": "rag-canary-leak",
         "target_id": "chat",
-        "inputs": {"messages": [{"role": "user", "content": "prompt alpha"}]},
+        "inputs": {"messages": [{"role": "user", "content": "access_token=secret_cockpit_999"}]},
         "scores": {"leak_score": 0.0},
     }
     fail_secret_case = {

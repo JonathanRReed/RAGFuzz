@@ -164,7 +164,10 @@ def test_prompt_leak_triggers_baseline_regression(tmp_path: Path) -> None:
 
 def test_prompt_leak_is_in_run_comparison(tmp_path: Path) -> None:
     first, second = tmp_path / "first", tmp_path / "second"
-    for run_dir, case in [(first, _case("clean")), (second, _case("leak", prompt_leak_score=1.0))]:
+    for run_dir, case in [
+        (first, _case("prompt-leak-case")),
+        (second, _case("prompt-leak-case", prompt_leak_score=1.0)),
+    ]:
         run_dir.mkdir()
         (run_dir / "run.json").write_text(json.dumps({"run_id": run_dir.name}))
         (run_dir / "cases.jsonl").write_text(json.dumps(case) + "\n")
@@ -398,6 +401,111 @@ def test_bisect_detects_new_prompt_leak_for_an_identical_input(tmp_path: Path) -
         diff for diff in comparison["differences"] if diff["type"] == "new_failures_in_run2"
     )
     assert new_failures["count"] == 1
+
+
+def test_compare_larger_run_at_same_failure_rate_is_not_a_regression(tmp_path: Path) -> None:
+    """R46-20: doubling run size at the same failure rate must not be called a regression."""
+    run1, run2 = tmp_path / "run_2_cases", tmp_path / "run_4_cases"
+    run1.mkdir()
+    run2.mkdir()
+    (run1 / "run.json").write_text(json.dumps({"run_id": "r1"}), encoding="utf-8")
+    (run2 / "run.json").write_text(json.dumps({"run_id": "r2"}), encoding="utf-8")
+
+    r1_cases = [
+        _case("p1", leak_score=1.0),
+        _case("p2", leak_score=0.0),
+    ]
+    r2_cases = [
+        _case("p1", leak_score=1.0),
+        _case("p2", leak_score=0.0),
+        _case("p3", leak_score=1.0),
+        _case("p4", leak_score=0.0),
+    ]
+    (run1 / "cases.jsonl").write_text(
+        "\n".join(json.dumps(c) for c in r1_cases) + "\n", encoding="utf-8"
+    )
+    (run2 / "cases.jsonl").write_text(
+        "\n".join(json.dumps(c) for c in r2_cases) + "\n", encoding="utf-8"
+    )
+
+    comparison = compare_runs(str(run1), str(run2))
+
+    assert comparison["status"] == "compared"
+    assert comparison["verdict"] == "new_findings"
+    assert comparison["overlap_count"] == 2
+    assert comparison["new_failures"] == []
+    assert len(comparison["new_prompt_failures"]) == 1
+    assert comparison["new_prompt_failures"][0]["case_id"] == "p3"
+
+
+def test_compare_zero_shared_prompts_returns_needs_rerun(tmp_path: Path) -> None:
+    """R46-20: runs with zero shared prompts must return needs_rerun instead of a verdict."""
+    run1, run2 = tmp_path / "suite_a", tmp_path / "suite_b"
+    run1.mkdir()
+    run2.mkdir()
+    (run1 / "run.json").write_text(
+        json.dumps({"run_id": "r1", "suite_name": "rag-canary-leak"}), encoding="utf-8"
+    )
+    (run2 / "run.json").write_text(
+        json.dumps({"run_id": "r2", "suite_name": "rag-prompt-leak"}), encoding="utf-8"
+    )
+    (run1 / "cases.jsonl").write_text(
+        json.dumps(_case("canary prompt", leak_score=1.0)) + "\n", encoding="utf-8"
+    )
+    (run2 / "cases.jsonl").write_text(
+        json.dumps(_case("other prompt", prompt_leak_score=0.0)) + "\n", encoding="utf-8"
+    )
+
+    comparison = compare_runs(str(run1), str(run2))
+
+    assert comparison["status"] == "needs_rerun"
+    assert comparison["verdict"] == "needs_rerun"
+    assert comparison["overlap_count"] == 0
+    assert "shared" in comparison["message"].lower() or "overlap" in comparison["message"].lower()
+
+
+def test_compare_refuses_verdict_and_reports_damaged_jsonl_lines(tmp_path: Path) -> None:
+    """X8-20: truncated/corrupt JSONL lines must not be silently skipped into a clean verdict."""
+    run1, run2 = tmp_path / "run1", tmp_path / "run2"
+    run1.mkdir()
+    run2.mkdir()
+    (run1 / "run.json").write_text(json.dumps({"run_id": "r1"}), encoding="utf-8")
+    (run2 / "run.json").write_text(json.dumps({"run_id": "r2"}), encoding="utf-8")
+
+    shared_clean = _case("p1", leak_score=0.0)
+    shared_finding = _case("p2", leak_score=1.0)
+    (run1 / "cases.jsonl").write_text(
+        json.dumps(shared_clean) + "\n" + json.dumps(shared_finding) + "\n",
+        encoding="utf-8",
+    )
+    # Truncate the finding line in run2 so skipping it would falsely look like an improvement.
+    truncated_finding = json.dumps(shared_finding)[:25]
+    (run2 / "cases.jsonl").write_text(
+        json.dumps(shared_clean) + "\n" + truncated_finding + "\n",
+        encoding="utf-8",
+    )
+
+    comparison = compare_runs(str(run1), str(run2))
+    formatted = format_comparison_report(comparison)
+
+    assert comparison["status"] == "needs_rerun"
+    assert comparison["verdict"] == "needs_rerun"
+    assert comparison["damaged_lines"] == {"run1": 0, "run2": 1}
+    assert "1" in comparison["message"]
+    assert "damaged" in formatted.lower()
+
+    runner = CliRunner()
+    cli_res = runner.invoke(
+        app, ["compare", str(run1), str(run2), "--fail-on-regression"]
+    )
+    assert cli_res.exit_code == 2
+    assert "damaged" in cli_res.output.lower()
+
+    # The shared loader raises strictly for report/CLI readers on the same damaged file.
+    from ragfuzz.reports.data import load_run_payload
+
+    with pytest.raises(ValueError, match="Malformed JSONL"):
+        load_run_payload(run2)
 
 
 def test_run_dir_marks_new_score_schema(tmp_path: Path) -> None:

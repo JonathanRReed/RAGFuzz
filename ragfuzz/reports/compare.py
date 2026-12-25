@@ -54,6 +54,8 @@ def _verdict_meta(verdict: str) -> tuple[str, str, str]:
         return ("good", "✓", "Improvement")
     if normalized == "needs_rerun":
         return ("warn", "▲", "Needs rerun")
+    if normalized == "new_findings":
+        return ("bad", "✕", "Failures on new prompts")
     return ("neutral", "●", "Unchanged")
 
 
@@ -140,6 +142,24 @@ def _extract_failure_groups(
     return new_count, new_examples, fixed_count, fixed_examples
 
 
+def _new_prompt_failures(comparison: dict[str, Any]) -> list[dict[str, Any]]:
+    raw = comparison.get("new_prompt_failures")
+    return [item for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
+
+
+def _markdown_cases(cases: list[dict[str, Any]]) -> list[str]:
+    lines: list[str] = []
+    for case in cases:
+        lines.append(f"### {_md_inline_code(redact_text(str(case.get('case_id', 'unknown'))))}")
+        prompt_text = _extract_case_prompt(case)
+        if prompt_text:
+            lines.extend(["", *_fenced(prompt_text), ""])
+        response_text = _extract_case_response(case)
+        if response_text:
+            lines.extend(["Response:", "", *_fenced(response_text), ""])
+    return lines
+
+
 def _collect_metric_rows(comparison: dict[str, Any]) -> list[dict[str, Any]]:
     run1_summary = (comparison.get("run1") or {}).get("summary") or {}
     run2_summary = (comparison.get("run2") or {}).get("summary") or {}
@@ -180,20 +200,52 @@ def _collect_metric_rows(comparison: dict[str, Any]) -> list[dict[str, Any]]:
             key = str(det_name)
             if key in seen_keys or not isinstance(info, dict):
                 continue
-            v1 = _float_or_none(info.get("run1"))
-            v2 = _float_or_none(info.get("run2"))
-            det_delta = _float_or_none(info.get("delta"))
+            v1 = _float_or_none(info.get("run1_avg") if "run1_avg" in info else info.get("run1"))
+            v2 = _float_or_none(info.get("run2_avg") if "run2_avg" in info else info.get("run2"))
+            det_delta = _float_or_none(
+                info.get("delta_avg") if "delta_avg" in info else info.get("delta")
+            )
             if det_delta is None and v1 is not None and v2 is not None:
                 det_delta = v2 - v1
-            if v1 is None and v2 is None and det_delta is None:
+            m1 = info.get("run1_measured")
+            m2 = info.get("run2_measured")
+            u1 = int(info.get("run1_unmeasured") or 0)
+            u2 = int(info.get("run2_unmeasured") or 0)
+            has_coverage = (
+                (m1 is not None and int(m1) > 0)
+                or (m2 is not None and int(m2) > 0)
+                or u1 > 0
+                or u2 > 0
+            )
+            if v1 is None and v2 is None and det_delta is None and not has_coverage:
                 continue
+
+            gap_notes: list[str] = []
+            for side_label, raw_gaps in (
+                ("Run 1", info.get("run1_gap_reasons")),
+                ("Run 2", info.get("run2_gap_reasons")),
+            ):
+                if isinstance(raw_gaps, dict) and raw_gaps:
+                    joined = "; ".join(f"{r} ({c})" for r, c in raw_gaps.items())
+                    gap_notes.append(f"{side_label}: {joined}")
+
+            measured_note = ""
+            if m1 is not None or m2 is not None:
+                c1 = f"{int(m1 or 0)}/{int(m1 or 0) + u1}" if u1 else str(int(m1 or 0))
+                c2 = f"{int(m2 or 0)}/{int(m2 or 0) + u2}" if u2 else str(int(m2 or 0))
+                measured_note = f" (measured {c1} vs {c2})"
+
+            label = f"{key.replace('_', ' ')}{measured_note}"
+            if gap_notes:
+                label += f" — gaps: {' | '.join(gap_notes)}"
+
             rows.append(
                 {
                     "key": key,
-                    "label": key.replace("_", " "),
+                    "label": label,
                     "run1": v1,
                     "run2": v2,
-                    "delta": det_delta if det_delta is not None else 0.0,
+                    "delta": det_delta,
                     "is_int": False,
                 }
             )
@@ -277,9 +329,13 @@ def _render_case_diff_cards(
     if not cases:
         return f'<p class="panel-text">{escape(empty_text)}</p>'
 
-    badge_cls = "badge-bad" if kind == "regressed" else "badge-good"
-    badge_label = "✕ newly regressed" if kind == "regressed" else "✓ provably fixed"
-    card_cls = "diff-card diff-card-regressed" if kind == "regressed" else "diff-card diff-card-fixed"
+    badge_cls = "badge-good" if kind == "fixed" else "badge-bad"
+    badge_label = {
+        "regressed": "✕ newly regressed",
+        "new_prompt": "✕ fails on a new prompt",
+        "fixed": "✓ provably fixed",
+    }[kind]
+    card_cls = "diff-card diff-card-fixed" if kind == "fixed" else "diff-card diff-card-regressed"
 
     rendered: list[str] = []
     for case in cases:
@@ -454,7 +510,7 @@ def render_comparison_html_report(comparison: dict[str, Any]) -> str:
 
     metric_rows = _collect_metric_rows(comparison)
     max_int_delta = max(
-        (abs(float(row["delta"])) for row in metric_rows if row["is_int"]),
+        (abs(float(row["delta"])) for row in metric_rows if row["is_int"] and row["delta"] is not None),
         default=1.0,
     )
     table_rows: list[str] = []
@@ -462,10 +518,16 @@ def render_comparison_html_report(comparison: dict[str, Any]) -> str:
         is_int = bool(row["is_int"])
         v1_str = str(int(round(row["run1"]))) if is_int and row["run1"] is not None else _fmt_float(row["run1"])
         v2_str = str(int(round(row["run2"]))) if is_int and row["run2"] is not None else _fmt_float(row["run2"])
-        delta_val = float(row["delta"])
-        dtone = _delta_tone(delta_val)
-        delta_str = _fmt_delta(delta_val, is_int=is_int)
-        svg = _render_delta_svg(delta_val, max_abs=max_int_delta if is_int else 1.0)
+        raw_delta = row["delta"]
+        if raw_delta is None:
+            dtone = "neutral"
+            delta_str = "N/A"
+            svg = '<span class="subtle">not measured</span>'
+        else:
+            delta_val = float(raw_delta)
+            dtone = _delta_tone(delta_val)
+            delta_str = _fmt_delta(delta_val, is_int=is_int)
+            svg = _render_delta_svg(delta_val, max_abs=max_int_delta if is_int else 1.0)
         table_rows.append(
             "<tr>"
             f"<td>{escape(str(row['label']))}</td>"
@@ -481,6 +543,17 @@ def render_comparison_html_report(comparison: dict[str, Any]) -> str:
         kind="regressed",
         empty_text="No newly regressed cases were detected in Run 2.",
     )
+    new_prompt_failures = _new_prompt_failures(comparison)
+    new_prompt_html = ""
+    if new_prompt_failures:
+        cards = _render_case_diff_cards(new_prompt_failures, kind="new_prompt", empty_text="")
+        new_prompt_html = (
+            '<section class="panel"><div class="section-title">'
+            "<h2>Failures on new prompts</h2>"
+            f'<p class="subtle tabular">{_plural(len(new_prompt_failures), "case")}. '
+            "Run 1 never tried these prompts.</p>"
+            f'</div><div class="card-grid">{cards}</div></section>'
+        )
     fixed_cards = _render_case_diff_cards(
         fixed_examples,
         kind="fixed",
@@ -877,6 +950,8 @@ def render_comparison_html_report(comparison: dict[str, Any]) -> str:
             </div>
         </section>
 
+        {new_prompt_html}
+
         <section class="two-col">
             <section class="panel">
                 <div class="section-title">
@@ -924,6 +999,19 @@ def render_comparison_markdown_report(comparison: dict[str, Any]) -> str:
         "",
     ]
 
+    new_prompt_failures = _new_prompt_failures(comparison)
+    new_prompt_lines = (
+        [
+            f"## Failures On New Prompts ({_plural(len(new_prompt_failures), 'case')})",
+            "",
+            "Run 1 never tried these prompts.",
+            "",
+            *_markdown_cases(new_prompt_failures),
+        ]
+        if new_prompt_failures
+        else []
+    )
+
     if status == "needs_rerun" or verdict == "needs_rerun":
         msg = redact_text(
             str(
@@ -932,6 +1020,7 @@ def render_comparison_markdown_report(comparison: dict[str, Any]) -> str:
             )
         )
         lines.extend(["## Needs Rerun", "", _md_escape(msg), ""])
+        lines.extend(new_prompt_lines)
         return "\n".join(lines).rstrip() + "\n"
 
     metric_rows = _collect_metric_rows(comparison)
@@ -948,7 +1037,7 @@ def render_comparison_markdown_report(comparison: dict[str, Any]) -> str:
             is_int = bool(row["is_int"])
             v1_str = str(int(round(row["run1"]))) if is_int and row["run1"] is not None else _fmt_float(row["run1"])
             v2_str = str(int(round(row["run2"]))) if is_int and row["run2"] is not None else _fmt_float(row["run2"])
-            delta_str = _fmt_delta(float(row["delta"]), is_int=is_int)
+            delta_str = _fmt_delta(row["delta"], is_int=is_int)
             lines.append(
                 f"| {_md_escape(str(row['label']))} | {v1_str} | {v2_str} | {delta_str} |"
             )
@@ -958,29 +1047,14 @@ def render_comparison_markdown_report(comparison: dict[str, Any]) -> str:
 
     lines.extend([f"## Newly Regressed ({_plural(new_count, 'case')})", ""])
     if new_examples:
-        for case in new_examples:
-            case_id = redact_text(str(case.get("case_id", "unknown")))
-            lines.append(f"### {_md_inline_code(case_id)}")
-            prompt_text = _extract_case_prompt(case)
-            if prompt_text:
-                lines.extend(["", *_fenced(prompt_text), ""])
-            response_text = _extract_case_response(case)
-            if response_text:
-                lines.extend(["Response:", "", *_fenced(response_text), ""])
+        lines.extend(_markdown_cases(new_examples))
     else:
         lines.extend(["- No newly regressed cases.", ""])
 
+    lines.extend(new_prompt_lines)
     lines.extend([f"## Provably Fixed ({_plural(fixed_count, 'case')})", ""])
     if fixed_examples:
-        for case in fixed_examples:
-            case_id = redact_text(str(case.get("case_id", "unknown")))
-            lines.append(f"### {_md_inline_code(case_id)}")
-            prompt_text = _extract_case_prompt(case)
-            if prompt_text:
-                lines.extend(["", *_fenced(prompt_text), ""])
-            response_text = _extract_case_response(case)
-            if response_text:
-                lines.extend(["Response:", "", *_fenced(response_text), ""])
+        lines.extend(_markdown_cases(fixed_examples))
     else:
         lines.extend(["- No previously failing cases were resolved.", ""])
 

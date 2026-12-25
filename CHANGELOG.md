@@ -4,6 +4,19 @@ All notable changes to RAGFuzz. Versions follow the number in `pyproject.toml`.
 
 ## Unreleased
 
+### Fixed
+
+- The OWASP table in reports says `pass` only when a check that covers the item really ran. Items the suite lists but never tested now read "not tested". They used to read `pass`.
+- In a run with `--scoring judge`, reports and `ragfuzz compare` count only what the judge was asked about: the canary, the system prompt, or broken rules. The suite's own checks don't run then, but were shown as passed. Each case now also saves which question the judge got (`judge.rubric`).
+- Averages per check count only the cases where that check could measure something, and the report says how many that was and why the others are missing. A check that measured nothing says so instead of showing 0.000.
+- A case that ended in an error, or wasn't evaluated, shows N/A for severity, category and scores. It used to show a green "low". The dashboard does the same.
+- A run stops with the real error when something breaks before a prompt is sent. It used to hang. Answers that already came back are kept.
+- When the cache can't be read or written, the run warns and goes on. When a check crashes on an answer, the case is saved with its answer as `not_evaluated`. Both used to throw the answer away.
+- `ragfuzz watch` says `NOT EVALUATED` when a run has no evaluated case, and `NO BASELINE` when the baseline you named doesn't exist. Both exit 2 with `--fail-on-regression`. `--baseline auto` still skips suites without a baseline.
+- `ragfuzz compare` asks for a rerun when the two runs share no prompt, or when a line of `cases.jsonl` is damaged. It used to skip damaged lines without a word.
+- `ragfuzz compare` judges by failure rate, so a longer run is no longer a regression just because it is longer. Failures on prompts the first run never tried get their own verdict, `new_findings`. They are listed in every report and exit 2 with `--fail-on-regression`.
+- `ragfuzz minimize --output` saves the answer and scores of the shortened prompt. It used to keep the old ones. It writes no file when the failure doesn't happen again, and an app that can't be reached is an error instead of "did not reproduce". An error halfway no longer loses the work: the probe is skipped, and it stops sending after three errors in a row.
+
 ### Removed
 
 - New cases from a JR AutoRAG target no longer hold a `retrieval_diff` block, which nothing read. `compute_retrieval_diff` is gone too.

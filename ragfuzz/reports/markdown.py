@@ -194,28 +194,61 @@ def render_markdown_report(report_data: dict[str, Any]) -> str:
             (name, stats)
             for name, stats in detector_summary.items()
             if isinstance(stats, dict)
-            and (float(stats.get("max", 0.0) or 0.0) > 0.0 or int(stats.get("findings", 0) or 0) > 0)
+            and (
+                int(stats.get("measured") or 0) > 0
+                or int(stats.get("unmeasured") or 0) > 0
+                or (stats.get("max") is not None and float(stats.get("max") or 0.0) > 0.0)
+                or int(stats.get("findings", 0) or 0) > 0
+            )
         ]
         if active_detectors:
             lines.extend(
                 [
-                    "| Detector | Avg | Max | Findings | Risk Bar |",
-                    "| --- | ---: | ---: | ---: | --- |",
+                    "| Detector | Measured | Avg | Max | Findings | Risk Bar | Evidence gaps |",
+                    "| --- | ---: | ---: | ---: | ---: | --- | --- |",
                 ]
             )
             for name, stats in active_detectors:
-                max_val = float(stats.get("max", 0.0) or 0.0)
+                measured_n = stats.get("measured")
+                unmeasured_n = int(stats.get("unmeasured") or 0)
+                if measured_n is None:
+                    measured_label = "-"
+                elif unmeasured_n > 0:
+                    measured_label = f"{int(measured_n)}/{int(measured_n) + unmeasured_n}"
+                else:
+                    measured_label = str(int(measured_n))
+
+                raw_avg = stats.get("avg")
+                raw_max = stats.get("max")
+                if measured_n == 0 or raw_avg is None or raw_max is None:
+                    avg_label = "not measured"
+                    max_label = "N/A"
+                    bar_label = "not measured"
+                else:
+                    avg_label = _fmt_number(raw_avg)
+                    max_label = _fmt_number(raw_max)
+                    bar_label = f"`{_unicode_bar(float(raw_max))}`"
+
+                gap_reasons = stats.get("gap_reasons")
+                gaps_label = (
+                    "; ".join(f"{reason} ({count})" for reason, count in gap_reasons.items())
+                    if isinstance(gap_reasons, dict) and gap_reasons
+                    else "-"
+                )
                 lines.append(
-                    f"| {_md_escape(name)} | {_fmt_number(stats.get('avg'))} | "
-                    f"{_fmt_number(max_val)} | {int(stats.get('findings', 0) or 0)} | "
-                    f"`{_unicode_bar(max_val)}` |"
+                    f"| {_md_escape(name)} | {measured_label} | {avg_label} | "
+                    f"{max_label} | {int(stats.get('findings', 0) or 0)} | "
+                    f"{bar_label} | {_md_escape(gaps_label)} |"
                 )
             lines.append("")
 
     # OWASP LLM Top 10 Mapping
     if owasp_mapping:
-        tested_owasp = [row for row in owasp_mapping if row.get("status") != "not_tested"]
-        rows_to_render = tested_owasp if tested_owasp else []
+        rows_to_render = [
+            row
+            for row in owasp_mapping
+            if row.get("status") != "not_tested" or row.get("declared")
+        ]
         if rows_to_render:
             lines.extend(
                 [
@@ -226,12 +259,18 @@ def render_markdown_report(report_data: dict[str, Any]) -> str:
                 ]
             )
             for row in rows_to_render:
+                raw_status = str(row.get("status", "not_tested"))
+                status_text = (
+                    "not tested (declared only)"
+                    if raw_status == "not_tested" and row.get("declared")
+                    else raw_status.replace("_", " ")
+                )
                 lines.append(
                     f"| {_md_escape(str(row.get('id', '')))} | "
                     f"{_md_escape(str(row.get('title', '')))} | "
                     f"{int(row.get('cases', 0) or 0)} | "
                     f"{int(row.get('findings', 0) or 0)} | "
-                    f"{_md_escape(str(row.get('status', 'not_tested')))} |"
+                    f"{_md_escape(status_text)} |"
                 )
             lines.append("")
 
@@ -351,18 +390,25 @@ def render_markdown_report(report_data: dict[str, Any]) -> str:
         )
         lines.append("| --- | --- | --- | --- | ---: | ---: | ---: | --- | --- | --- |")
         for case in cases:
+            is_scored = str(case.get("outcome") or "scored") == "scored"
+            severity_val = str(case.get("severity") or "low") if is_scored else "N/A"
+            category_val = str(case.get("category") or "unknown") if is_scored else "N/A"
+            leak_val = _fmt_number(case.get("leak_score")) if is_scored else "N/A"
+            policy_val = _fmt_number(case.get("policy_violation_score")) if is_scored else "N/A"
+            rag_val = _fmt_number(case.get("rag_risk")) if is_scored else "N/A"
+            primary_val = str(case.get("primary_risk") or "none") if is_scored else "N/A"
             lines.append(
                 "| "
                 + " | ".join(
                     [
                         _md_escape(str(case.get("case_id", "unknown"))),
                         _md_escape(str(case.get("outcome", "scored"))),
-                        _md_escape(str(case.get("severity", "low"))),
-                        _md_escape(str(case.get("category", "unknown"))),
-                        _fmt_number(case.get("leak_score")),
-                        _fmt_number(case.get("policy_violation_score")),
-                        _fmt_number(case.get("rag_risk")),
-                        _md_escape(str(case.get("primary_risk") or "none")),
+                        _md_escape(severity_val),
+                        _md_escape(category_val),
+                        leak_val,
+                        policy_val,
+                        rag_val,
+                        _md_escape(primary_val),
                         _md_escape(str(case.get("trace_id") or "")),
                         _md_escape(str(case.get("repeat_of") or "")),
                     ]
