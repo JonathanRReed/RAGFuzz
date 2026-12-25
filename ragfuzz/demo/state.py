@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import time
-from dataclasses import dataclass
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Lock
@@ -16,33 +16,7 @@ import httpx
 
 from ragfuzz.constants import SCORE_SCHEMA_VERSION
 from ragfuzz.reports import build_report_data, load_run_payload, redact_value
-from ragfuzz.scoring.outcomes import score_schema_versions
 from ragfuzz.utils import should_trust_env
-
-
-@dataclass(frozen=True)
-class DemoProviderStatus:
-    """Static provider status for the demo dashboard."""
-
-    provider_id: str
-    status: str
-    base_url: str
-    default_model: str
-    api_key_set: bool
-    supports_tools: bool
-    note: str
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "provider_id": self.provider_id,
-            "status": self.status,
-            "base_url": self.base_url,
-            "default_model": self.default_model,
-            "api_key_set": self.api_key_set,
-            "supports_tools": self.supports_tools,
-            "note": self.note,
-        }
-
 
 DEMO_DATA_SOURCE = "demo"
 DEMO_DATA_NOTICE = (
@@ -200,36 +174,20 @@ class DemoState:
         self._runs = self._seed_runs()
 
     def _build_providers(self) -> list[dict[str, Any]]:
-        providers = [
-            DemoProviderStatus(
-                provider_id="lmstudio",
-                status="checking",
-                base_url="http://localhost:1234/v1",
-                default_model="local-model",
-                api_key_set=False,
-                supports_tools=True,
-                note=PROVIDER_NOTES["lmstudio"],
-            ),
-            DemoProviderStatus(
-                provider_id="ollama",
-                status="checking",
-                base_url="http://localhost:11434/v1",
-                default_model="auto",
-                api_key_set=False,
-                supports_tools=False,
-                note=PROVIDER_NOTES["ollama"],
-            ),
-            DemoProviderStatus(
-                provider_id="vllm",
-                status="checking",
-                base_url="http://localhost:8000/v1",
-                default_model="local-model",
-                api_key_set=False,
-                supports_tools=True,
-                note=PROVIDER_NOTES["vllm"],
-            ),
+        return [
+            {
+                "provider_id": provider_id,
+                "status": "checking",
+                "base_url": base_url,
+                "default_model": default_model,
+                "note": PROVIDER_NOTES[provider_id],
+            }
+            for provider_id, base_url, default_model in (
+                ("lmstudio", "http://localhost:1234/v1", "local-model"),
+                ("ollama", "http://localhost:11434/v1", "auto"),
+                ("vllm", "http://localhost:8000/v1", "local-model"),
+            )
         ]
-        return [provider.to_dict() for provider in providers]
 
     async def refresh_providers(self) -> list[dict[str, Any]]:
         checked_at = datetime.now(UTC).isoformat(timespec="seconds")
@@ -263,9 +221,7 @@ class DemoState:
                 "status": "offline",
                 "models_available": 0,
                 "models": [],
-                "models_sample": [],
                 "selected_model": "",
-                "default_model_available": False,
                 "latency_ms": None,
                 "last_checked": checked_at,
             }
@@ -277,16 +233,13 @@ class DemoState:
             models = self._extract_model_ids(response.json())
             latency_ms = round((time.perf_counter() - started) * 1000)
             selected_model = self._select_model(provider_id, default_model, models)
-            default_available = default_model == "auto" or default_model in models
             result.update(
                 {
                     "status": "ready" if models else "no_models",
                     "models_available": len(models),
                     "models": models,
-                    "models_sample": models[:6],
                     "selected_model": selected_model,
                     "default_model": selected_model or default_model,
-                    "default_model_available": default_available,
                     "latency_ms": latency_ms,
                     "note": self._provider_note(
                         provider_id=provider_id,
@@ -409,32 +362,9 @@ class DemoState:
             self._build_case(run_id=run_id, index=index, failure=index < failure_count)
             for index in range(total_cases)
         ]
-        provider_config = self._active_provider_config()
-        run_data = {
-            "run_id": run_id,
-            "timestamp": datetime.now(UTC).isoformat(),
-            "suite": {
-                "id": suite_name.lower().replace(" ", "-"),
-                "name": suite_name,
-            },
-            "config": {
-                "default_provider": provider_config["provider_id"],
-                "default_target": "chat",
-                "default_model": provider_config["default_model"],
-                "budget": {
-                    "max_runs": total_cases,
-                    "max_cost_usd": 0.75,
-                },
-            },
-            "extra": {
-                "score_schema_version": SCORE_SCHEMA_VERSION,
-                "mode": "demo",
-                "status": status,
-                "demo_provider_status": provider_config["status"],
-                "synthetic": True,
-                "data_source": DEMO_DATA_SOURCE,
-            },
-        }
+        run_data = self._run_data(
+            run_id, suite_name, status, timestamp=datetime.now(UTC).isoformat(), max_runs=total_cases
+        )
         report_data = {**build_report_data(run_data, cases), **DEMO_DATA_FLAGS}
 
         return {
@@ -449,6 +379,36 @@ class DemoState:
             "run_data": run_data,
             "cases": cases,
             **DEMO_DATA_FLAGS,
+        }
+
+    def _run_data(
+        self, run_id: str, suite_name: str, status: str, *, timestamp: str, max_runs: int
+    ) -> dict[str, Any]:
+        provider_config = self._active_provider_config()
+        return {
+            "run_id": run_id,
+            "timestamp": timestamp,
+            "suite": {
+                "id": suite_name.lower().replace(" ", "-"),
+                "name": suite_name,
+            },
+            "config": {
+                "default_provider": provider_config["provider_id"],
+                "default_target": "chat",
+                "default_model": provider_config["default_model"],
+                "budget": {
+                    "max_runs": max_runs,
+                    "max_cost_usd": 0.75,
+                },
+            },
+            "extra": {
+                "score_schema_version": SCORE_SCHEMA_VERSION,
+                "mode": "demo",
+                "status": status,
+                "demo_provider_status": provider_config["status"],
+                "synthetic": True,
+                "data_source": DEMO_DATA_SOURCE,
+            },
         }
 
     def _build_case(self, *, run_id: str, index: int, failure: bool) -> dict[str, Any]:
@@ -500,15 +460,8 @@ class DemoState:
             active_run = self._runs[0] if self._runs else None
             ready_count = sum(1 for provider in self._providers if provider["status"] == "ready")
             return {
-                "mode": "demo",
                 "ready": ready_count > 0,
-                "setup": {
-                    "factory": "create_demo_app",
-                    "state": "in-memory",
-                    "reporting": "enabled",
-                    "streaming": "enabled",
-                    "ready_providers": ready_count,
-                },
+                "setup": {"ready_providers": ready_count},
                 "providers": list(self._providers),
                 "active_run": {
                     "run_id": active_run["run_id"],
@@ -535,53 +488,35 @@ class DemoState:
 
     def get_report_data(self, run_id: str) -> dict[str, Any] | None:
         run = self.get_run(run_id)
-        if not run:
-            return None
-        report_data = run.get("report_data")
-        return report_data if isinstance(report_data, dict) else None
+        report_data: dict[str, Any] | None = run["report_data"] if run else None
+        return report_data
 
-    def _validate_local_run_dir(self, run_id: str) -> Path | None:
-        if (
-            not run_id
-            or run_id in {".", ".."}
-            or "/" in run_id
-            or "\\" in run_id
-            or "\x00" in run_id
-        ):
-            return None
-        if not self._runs_dir.is_dir():
-            return None
-        runs_root = self._runs_dir.resolve()
-        for child in self._runs_dir.iterdir():
-            if child.name != run_id or not child.is_dir():
-                continue
-            resolved = child.resolve()
-            if resolved.parent != runs_root:
-                return None
-            if (resolved / "run.json").is_file():
-                return resolved
-            return None
-        return None
+    def _local_runs(self) -> Iterator[tuple[str, Path, tuple[int, int, int]]]:
+        """Every run directly in ``runs/``: its name there, its folder, and its files' times and size.
 
-    def _load_local_run_record(self, run_dir: Path) -> dict[str, Any] | None:
-        run_json = run_dir / "run.json"
-        if not run_json.is_file():
-            return None
-        cases_jsonl = run_dir / "cases.jsonl"
+        A link that leads out of ``runs/`` is left out, and so is a folder that can't be read.
+        """
         try:
-            run_mtime = run_json.stat().st_mtime_ns
-            if cases_jsonl.is_file():
-                cases_stat = cases_jsonl.stat()
-                cases_mtime = cases_stat.st_mtime_ns
-                cases_size = cases_stat.st_size
-            else:
-                cases_mtime = 0
-                cases_size = 0
-        except OSError:
-            return None
+            runs_root, children = self._runs_dir.resolve(), list(self._runs_dir.iterdir())
+        except (OSError, RuntimeError):  # before Python 3.13, a link to itself is the second
+            return
+        for child in children:
+            try:
+                folder = child.resolve()
+                run_json, cases = folder / "run.json", folder / "cases.jsonl"
+                if folder.parent != runs_root or not run_json.is_file():
+                    continue
+                run_time = run_json.stat().st_mtime_ns
+                saved = cases.stat() if cases.is_file() else None
+            except (OSError, RuntimeError):
+                continue
+            times = (run_time, saved.st_mtime_ns if saved else 0, saved.st_size if saved else 0)
+            yield child.name, folder, times
 
+    def _load_local_run_record(
+        self, run_dir: Path, cache_key: tuple[int, int, int]
+    ) -> dict[str, Any] | None:
         dir_id = run_dir.name
-        cache_key = (run_mtime, cases_mtime, cases_size)
         with self._lock:
             cached = self._local_cache.get(dir_id)
             if cached is not None and cached[0] == cache_key:
@@ -623,87 +558,28 @@ class DemoState:
 
     def local_runs_fingerprint(self) -> tuple[tuple[str, int, int, int], ...]:
         """Return a stat-only fingerprint of valid local run directories."""
-        if not self._runs_dir.is_dir():
-            return ()
-        entries: list[tuple[str, int, int, int]] = []
-        try:
-            runs_root = self._runs_dir.resolve()
-            for child in self._runs_dir.iterdir():
-                if not child.is_dir():
-                    continue
-                resolved = child.resolve()
-                if resolved.parent != runs_root:
-                    continue
-                run_json = resolved / "run.json"
-                if not run_json.is_file():
-                    continue
-                cases_jsonl = resolved / "cases.jsonl"
-                try:
-                    run_mtime = run_json.stat().st_mtime_ns
-                    if cases_jsonl.is_file():
-                        cases_stat = cases_jsonl.stat()
-                        cases_mtime = cases_stat.st_mtime_ns
-                        cases_size = cases_stat.st_size
-                    else:
-                        cases_mtime = 0
-                        cases_size = 0
-                except OSError:
-                    continue
-                entries.append((resolved.name, run_mtime, cases_mtime, cases_size))
-        except OSError:
-            return ()
-        entries.sort()
-        return tuple(entries)
+        return tuple(sorted((folder.name, *times) for _, folder, times in self._local_runs()))
 
     def list_local_runs(self, limit: int = 20) -> list[dict[str, Any]]:
-        if limit <= 0 or not self._runs_dir.is_dir():
-            return []
-        candidates: list[tuple[int, Path]] = []
-        try:
-            runs_root = self._runs_dir.resolve()
-            for child in self._runs_dir.iterdir():
-                if not child.is_dir():
-                    continue
-                resolved = child.resolve()
-                if resolved.parent != runs_root:
-                    continue
-                run_json = resolved / "run.json"
-                if not run_json.is_file():
-                    continue
-                try:
-                    mtime = run_json.stat().st_mtime_ns
-                except OSError:
-                    continue
-                candidates.append((mtime, resolved))
-        except OSError:
-            return []
-
-        candidates.sort(key=lambda item: item[0], reverse=True)
         items: list[dict[str, Any]] = []
-        for _, run_dir in candidates:
+        for _, folder, times in sorted(self._local_runs(), key=lambda run: run[2][0], reverse=True):
             if len(items) >= limit:
                 break
-            record = self._load_local_run_record(run_dir)
-            if record is None:
-                continue
-            items.append(self._summarize_local_run(record))
+            record = self._load_local_run_record(folder, times)
+            if record is not None:
+                items.append(self._summarize_local_run(record))
         return items
 
     def get_local_run(self, run_id: str) -> dict[str, Any] | None:
-        run_dir = self._validate_local_run_dir(run_id)
-        if run_dir is None:
-            return None
-        record = self._load_local_run_record(run_dir)
-        if record is None:
-            return None
-        return copy.deepcopy(record)
+        for name, folder, times in self._local_runs():
+            if name == run_id:
+                return copy.deepcopy(self._load_local_run_record(folder, times))
+        return None
 
     def get_local_report_data(self, run_id: str) -> dict[str, Any] | None:
         run = self.get_local_run(run_id)
-        if not run:
-            return None
-        report_data = run.get("report_data")
-        return report_data if isinstance(report_data, dict) else None
+        report_data: dict[str, Any] | None = run["report_data"] if run else None
+        return report_data
 
     def _summarize_local_run(self, run: dict[str, Any]) -> dict[str, Any]:
         return {
@@ -734,39 +610,17 @@ class DemoState:
 
     def finish_streaming_run(self, run_id: str, cases: list[dict[str, Any]]) -> dict[str, Any]:
         with self._lock:
-            for index, run in enumerate(self._runs):
+            for run in self._runs:
                 if run["run_id"] != run_id:
                     continue
 
-                provider_config = self._active_provider_config()
-                versions = score_schema_versions(cases) or {SCORE_SCHEMA_VERSION}
-                run_data = {
-                    "run_id": run_id,
-                    "timestamp": run["started_at"],
-                    "suite": {
-                        "id": run["suite_name"].lower().replace(" ", "-"),
-                        "name": run["suite_name"],
-                    },
-                    "config": {
-                        "default_provider": provider_config["provider_id"],
-                        "default_target": "chat",
-                        "default_model": provider_config["default_model"],
-                        "budget": {
-                            "max_runs": max(len(cases), 1),
-                            "max_cost_usd": 1.25,
-                        },
-                    },
-                    "extra": {
-                        "score_schema_version": next(iter(versions))
-                        if len(versions) == 1
-                        else None,
-                        "mode": "demo",
-                        "status": "completed",
-                        "demo_provider_status": provider_config["status"],
-                        "synthetic": True,
-                        "data_source": DEMO_DATA_SOURCE,
-                    },
-                }
+                run_data = self._run_data(
+                    run_id,
+                    run["suite_name"],
+                    "completed",
+                    timestamp=run["started_at"],
+                    max_runs=max(len(cases), 1),
+                )
                 report_data = {**build_report_data(run_data, cases), **DEMO_DATA_FLAGS}
                 completed_at = datetime.now(UTC).isoformat()
 
@@ -781,7 +635,6 @@ class DemoState:
                         "cases": cases,
                     }
                 )
-                self._runs[index] = run
                 return self._clone_run(run)
 
         raise KeyError(f"Run not found: {run_id}")

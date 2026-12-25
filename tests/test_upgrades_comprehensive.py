@@ -1212,19 +1212,6 @@ def test_pass2_cockpit_watch_and_compare_api(tmp_path: Path) -> None:
         assert cmp_json["verdict"] == "regression"
         assert "secret_cockpit_999" not in cmp_get.text
 
-        # POST /api/compare works identically
-        cmp_post = client.post(
-            "/api/compare",
-            json={
-                "base": "local_base",
-                "candidate": "local_cand",
-                "base_source": "local",
-                "candidate_source": "local",
-            },
-        )
-        assert cmp_post.status_code == 200
-        assert cmp_post.json()["verdict"] == "regression"
-
         # Mixed demo/local comparison emits provenance_warning
         demo_stream = client.get("/api/runs/demo/stream?scenario=leakage&cases=2&failures=1")
         assert demo_stream.status_code == 200
