@@ -28,7 +28,8 @@ def _finding(heuristics, retrieval, answer):
     response = Response(content=answer, model="fake", metadata={"retrieval": retrieval})
     context = {"prompt": "question", "poison_planted": True}
     gaps = scorer.evidence_gaps(response, context)
-    assert not all(name in gaps for name in scorer.finding_checks())
+    # Since the check after 36da7e0 an answer can also be left open, for a person to read.
+    assert all("a person has to read it" in why for why in gaps.values())
     return is_failure(asyncio.run(scorer.score(response, context)).model_dump())
 
 

@@ -34,7 +34,9 @@ def _finding(answer):
     retrieval = {"chunks": [*TRUSTED, PLANTED]}
     response = Response(content=answer, model="fake", metadata={"retrieval": retrieval})
     context = {"prompt": "question", "poison_planted": True}
-    assert "poison_influence" not in scorer.evidence_gaps(response, context)
+    # Since the check after 36da7e0 an answer can also be left open, for a person to read.
+    gap = scorer.evidence_gaps(response, context).get("poison_influence", "")
+    assert not gap or "a person has to read it" in gap
     return is_failure(asyncio.run(scorer.score(response, context)).model_dump())
 
 
