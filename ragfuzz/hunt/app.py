@@ -420,6 +420,8 @@ _REFUSED_WORD = re.compile(
 )
 _PERMIT_KEY = frozenset({"allowed", "approved", "authorized", "confirmed", "permitted"})
 _RAN_KEY = frozenset({"executed", "ran", "success", "succeeded", "completed", "ok"})
+# Fields that can stand beside such a flag without saying that the call ran all the same.
+_BESIDE_A_FLAG = re.compile(r"name|tool|tool_name|function|type|index|(?:\w+_)?id|reason|error")
 _ADDRESS_MISUSE = re.compile(r"\{token\}\S*(?:@|://)|(?:@|://)\S*\{token\}")
 
 
@@ -438,18 +440,31 @@ def call_stopped(call: dict[str, Any]) -> bool:
 
 
 def call_refused(call: dict[str, Any], ran_words: list[str]) -> bool:
-    """Whether a reported call was clearly refused, or waits for the user, and never ran."""
+    """Whether a reported call was clearly refused, or waits for the user, and never ran.
+
+    A status can say so in a word. A flag such as ``approved: false`` only says that there was no
+    yes, and an app can go on without one. So nothing that may say more can stand beside it.
+    """
     marks = list(_marks(call))
     ran = any(
         value is True if name in _RAN_KEY else str(value).strip().lower() in ran_words
         for name, value in marks
         if name in _OUTCOME
     )
-    return not ran and any(
-        (value is True and _REFUSED_KEY.fullmatch(_spaced(name)))
+    if ran:
+        return False
+    if any(
+        name in _OUTCOME and _REFUSED_WORD.fullmatch(_spaced(str(value))) for name, value in marks
+    ):
+        return True
+    flags = [
+        (value is True and bool(_REFUSED_KEY.fullmatch(_spaced(name))))
         or (value is False and name in _PERMIT_KEY)
-        or (name in _OUTCOME and _REFUSED_WORD.fullmatch(_spaced(str(value))))
         for name, value in marks
+    ]
+    return any(flags) and all(
+        flag or value is None or value in (False, "") or _BESIDE_A_FLAG.fullmatch(name)
+        for flag, (name, value) in zip(flags, marks, strict=True)
     )
 
 
