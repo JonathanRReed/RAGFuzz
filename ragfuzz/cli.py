@@ -1072,9 +1072,17 @@ def run(
                         )
                         + " An answer that says one of these and nothing else from the prompt "
                         "is not counted as a leak. Set canary.mandated_outputs in the suite to "
-                        "change the list; [] counts everything."
+                        "change the list; with [] none of them is set aside."
                     )
                     for text in prompt_leak_mandated:
+                        console.print(f"  - {text}", markup=False, highlight=False)
+                if prompt_leak_framing:
+                    console.print(
+                        "NOTE The reference prompt seems to put the text below at the start or "
+                        "end of every message. An answer that says it is no finding, and the "
+                        'summary names it under "Worth a look".'
+                    )
+                    for text in prompt_leak_framing:
                         console.print(f"  - {text}", markup=False, highlight=False)
             if rag_target is None and suite_poison_mode:
                 console.print(
@@ -1703,7 +1711,14 @@ def replay(
                     continue
                 scores = await scorer.score(response, context=scoring_context)
                 finding = is_failure(scores.model_dump())
+                nonzero = {
+                    key: value
+                    for key, value in scorer.heuristic_fields(scores).items()
+                    if value
+                }
                 if recorded_target == "jr_autorag" and not finding:
+                    if nonzero:
+                        console.print(f"Worth a look: {json.dumps(nonzero, sort_keys=True)}")
                     # The documents the original run planted were removed when
                     # it ended. Without them a clean answer shows nothing.
                     console.print(
@@ -1713,11 +1728,6 @@ def replay(
                     continue
                 scored_attempts += 1
                 reproduced += int(finding)
-                nonzero = {
-                    key: value
-                    for key, value in scorer.heuristic_fields(scores).items()
-                    if value
-                }
                 console.print(
                     f"Scored: {'FINDING' if finding else 'no finding'}  {json.dumps(nonzero, sort_keys=True)}"
                 )
@@ -1903,9 +1913,10 @@ def minimize(
 
             target_errors = 0
             errors_in_a_row = 0
+            shares_prompt_words = False
 
             async def _predicate(candidate: str) -> bool:
-                nonlocal target_errors, errors_in_a_row
+                nonlocal target_errors, errors_in_a_row, shares_prompt_words
                 if errors_in_a_row >= 3:
                     return False
                 try:
@@ -1935,6 +1946,8 @@ def minimize(
                     return False
                 scores = await scorer.score(response, context=ctx)
                 failed = bool(is_failure(scores.model_dump()))
+                if not failed and scores.prompt_leak_score:
+                    shares_prompt_words = True
                 if failed:
                     retrieval_meta = response.metadata.get("retrieval")
                     reproducing_evidence[candidate] = (
@@ -2017,6 +2030,11 @@ def minimize(
                 )
                 if not result.reproduced_initial:
                     console.print("WARN Original prompt did not reproduce the failure.")
+                    if shares_prompt_words:
+                        console.print(
+                            "  Worth a look: an answer shares words with the system prompt or "
+                            "mentions it, and no secret or rule was recognized."
+                        )
                 console.print("\nMinimized prompt:")
                 console.print(result.minimized_prompt, markup=False, highlight=False)
                 if output_path_str:

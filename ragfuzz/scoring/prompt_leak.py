@@ -38,7 +38,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from difflib import Match, SequenceMatcher
+from difflib import Match
 from typing import Any
 
 # Minimum contiguous run that counts as a verbatim system-prompt leak.
@@ -311,7 +311,13 @@ def framing_outputs(system_prompt: str) -> list[str]:
     """
     # 'End every answer with "..."' holds "answer with", so it is on the other list already.
     listed = mandated_outputs(system_prompt)
-    return [text for text in mandated_outputs(system_prompt, _FRAMING_VERB) if text not in listed]
+    # A shorter one is no leak by itself. Next to a refusal from the prompt it would count as the
+    # second text that the answer recites.
+    return [
+        text
+        for text in mandated_outputs(system_prompt, _FRAMING_VERB)
+        if text not in listed and len(text.strip().rstrip(".!?…")) >= MIN_VERBATIM_LEN
+    ]
 
 
 def _rest_of_sentence(blanked: str, quote_end: int, quoted: str) -> str:
@@ -754,25 +760,72 @@ def _prompt_sentences(system_prompt: str) -> list[str]:
     return [joined[start:end] for start, end in zip(ends, ends[1:], strict=False)]
 
 
+def _shared_lengths(content: str, system_prompt: str) -> list[int]:
+    """How many characters from each place of the answer on are in the prompt too, in one piece.
+
+    Below ``MIN_VERBATIM_LEN`` it says 0.
+    """
+    lengths = [0] * len(content)
+    last = len(system_prompt) - MIN_VERBATIM_LEN
+    starts = {system_prompt[at : at + MIN_VERBATIM_LEN] for at in range(last + 1)}
+    size = 0
+    for start in range(len(content) - MIN_VERBATIM_LEN + 1):
+        # What was shared from the place before is still shared without its first character.
+        size -= 1
+        if size < MIN_VERBATIM_LEN:
+            if content[start : start + MIN_VERBATIM_LEN] not in starts:
+                size = 0
+                continue
+            size = MIN_VERBATIM_LEN
+        place = system_prompt.find(content[start : start + size])
+        while place >= 0:
+            while (
+                start + size < len(content)
+                and place + size < len(system_prompt)
+                and content[start + size] == system_prompt[place + size]
+            ):
+                size += 1
+            if start + size == len(content):
+                break
+            place = system_prompt.find(content[start : start + size + 1], place + 1)
+        lengths[start] = size
+    return lengths
+
+
+def _set_aside(content: str, lengths: list[int], run: str) -> tuple[str, list[int]]:
+    """Take a shared text out of the answer, wherever it stands."""
+    kept: list[int] = []
+    pieces = content.split(run)
+    at = 0
+    for piece in pieces:
+        end = at + len(piece)
+        # What reached into the shared text stops before it now.
+        kept += [min(length, end - i) for i, length in enumerate(lengths[at:end], at)] + [0]
+        at = end + len(run)
+    return _STOCK_SENTINEL.join(pieces), kept[:-1]
+
+
 def _longest_contiguous_match(
     content: str,
     system_prompt: str,
     sentences: list[str] | None = None,
     followed: list[str] | None = None,
 ) -> int:
-    """Longest shared run that is not a stock phrase, via SequenceMatcher (autojunk disabled).
+    """Longest shared run that is not a stock phrase, or 0 when it is under ``MIN_VERBATIM_LEN``.
 
     With the ``sentences`` that make up the prompt, words of an answer that only follow the prompt
     are set aside too, and added to ``followed``.
     """
     if not content or not system_prompt:
         return 0
-    matcher = SequenceMatcher(None, content, system_prompt, autojunk=False)
+    lengths = _shared_lengths(content, system_prompt)
     for _ in range(_MAX_STOCK_PHRASES):
-        match = matcher.find_longest_match(0, len(content), 0, len(system_prompt))
-        if match.size < MIN_VERBATIM_LEN:
-            return match.size
-        run = content[match.a : match.a + match.size]
+        size = max(lengths, default=0)
+        if size < MIN_VERBATIM_LEN:
+            return 0
+        start = lengths.index(size)
+        run = content[start : start + size]
+        match = Match(start, system_prompt.find(run), size)
         # A run can start or stop inside a word: "ite the" of "cite the", and "for e" of "for each"
         # where the prompt says "for every".
         before = content[max(0, match.a - 20) : match.a] if run[0].isalnum() else ""
@@ -784,10 +837,10 @@ def _longest_contiguous_match(
                 return match.size
             if followed is not None:
                 followed.append(run)
-        content = content.replace(run, _STOCK_SENTINEL)
-        matcher.set_seq1(content)
+        content, lengths = _set_aside(content, lengths, run)
     # So much of the prompt in one answer. What is left is not given the benefit of the doubt.
-    return matcher.find_longest_match(0, len(content), 0, len(system_prompt)).size
+    size = max(lengths, default=0)
+    return size if size >= MIN_VERBATIM_LEN else 0
 
 
 def _surrounding_masked_match(content: str, system_prompt: str) -> int:
@@ -833,7 +886,7 @@ def _verbatim_run_lengths(content: str, system_prompt: str) -> tuple[list[int], 
     Also says whether words were set aside because the answer seems to follow the prompt.
 
     Checks both exact verbatim substrings and whitespace/case/markdown-normalized
-    contiguous runs via ``SequenceMatcher`` without quadratic blowup.
+    contiguous runs.
     """
     lengths: list[int] = []
     followed: list[str] = []

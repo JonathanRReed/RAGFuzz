@@ -980,7 +980,11 @@ def build_report_data(run_data: dict[str, Any], cases: list[dict[str, Any]]) -> 
     prompt_words_cases = [
         case["case_id"]
         for case in normalized_cases
-        if case["outcome"] == "scored"
+        # Another check can break down while this one saw something.
+        if (
+            case["outcome"] == "scored"
+            or (case["outcome"] == "not_evaluated" and "prompt_leak" not in case["unmeasured"])
+        )
         and not case["is_failure"]
         and float(case["scores"].get("prompt_leak_score") or 0.0) > 0.0
     ]

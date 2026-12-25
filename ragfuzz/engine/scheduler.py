@@ -470,8 +470,8 @@ class Scheduler:
                                     json.dumps(suite_ctx.get("heuristics") or [], default=str),
                                     json.dumps(
                                         [
-                                            *(suite_ctx.get("mandated_outputs") or []),
-                                            *(suite_ctx.get("framing_outputs") or []),
+                                            suite_ctx.get("mandated_outputs") or [],
+                                            suite_ctx.get("framing_outputs") or [],
                                         ],
                                         default=str,
                                     ),
@@ -598,12 +598,10 @@ class Scheduler:
                             except NotEvaluated as exc:
                                 unmeasured = {**unmeasured, **exc.unmeasured}
                                 broken_checks = exc.broken or [getattr(scorer, "name", "scorer")]
-                                # A finding of another check stands. Without
-                                # one, the case can't count as clean.
-                                if exc.scores is not None and self._is_failure(exc.scores):
-                                    scores = exc.scores
-                                else:
-                                    scores = ScoreVector()
+                                # What the other checks saw stands. Without a
+                                # finding the case can't count as clean.
+                                scores = exc.scores or ScoreVector()
+                                if not self._is_failure(scores):
                                     outcome, outcome_reason = "not_evaluated", str(exc)
                     except Exception as exc:
                         scores = ScoreVector()
