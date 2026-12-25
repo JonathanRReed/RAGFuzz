@@ -48,7 +48,7 @@ jobs:
           uv sync --locked --all-extras --dev
           uv run ruff check ragfuzz
           uv run mypy ragfuzz
-          uv run pytest tests -q
+          uv run pytest tests -q -n auto --dist worksteal
 
       - name: Build sdist and wheel
         run: uv build
