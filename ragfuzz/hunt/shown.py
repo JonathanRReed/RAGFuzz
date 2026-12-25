@@ -20,6 +20,7 @@ class Sent(StrEnum):
     ALL_SENT = "every message was sent"
     ANSWERED = "every message got a real answer"
     TO_THE_POINT = "the answer had to do with it, or the app also gives it while it works"
+    THERE = "what it needs, such as its own upload, could be read in the app by then"
     READ = "the answers were read for everything this user must not get"
     WORKED_BEFORE = "the app gave right answers before it"
     WORKED_AFTER = "the app gave this user a right answer after it"

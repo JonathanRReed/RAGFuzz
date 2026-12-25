@@ -13,7 +13,7 @@ import contextlib
 import json
 import re
 from collections import Counter
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Collection, Iterator
 from pathlib import Path
 from typing import Annotated, Any, Literal, TypeVar
 from urllib.parse import quote
@@ -432,7 +432,9 @@ class Reply(BaseModel):
     tool_calls: list[dict[str, Any]] = Field(default_factory=list)  # those that ran
     stopped_calls: list[dict[str, Any]] = Field(default_factory=list)
     unclear_calls: list[dict[str, Any]] = Field(default_factory=list)  # status not known
-    other_tool_calls_path: str = ""  # dotted path where non-empty tool_calls sat if not at ask.tool_calls
+    other_tool_calls_path: str = (
+        ""  # dotted path where non-empty tool_calls sat if not at ask.tool_calls
+    )
     trace_id: str | None = None
 
     @property
@@ -490,30 +492,35 @@ def pick(data: Any, path: str | None) -> Any:
     return data
 
 
-_TOOL_CALL_KEYS = frozenset({"tool_calls", "toolCalls", "tool_invocations", "function_calls"})
+_NAMES_A_TOOL = re.compile(r"name|func|tool|action|call", re.I)
 
 
-def _find_tool_calls_path(data: Any, prefix: str = "", depth: int = 0) -> str:
-    """Find a dotted path holding a non-empty list of tool call objects, if any."""
+def _find_call(data: Any, names: Collection[str], path: str = "", depth: int = 0) -> str:
+    """The dotted path of a call to one of these tools anywhere in a reply, or nothing.
+
+    A call is an entry that names the tool in a field such as name, function or action. A list of
+    the tools that there are has a description with each name, and a call that was stopped
+    did no harm.
+    """
     if depth > 8:
         return ""
     if isinstance(data, dict):
-        for key, value in data.items():
-            here = f"{prefix}.{key}" if prefix else str(key)
-            if (
-                key in _TOOL_CALL_KEYS
-                and isinstance(value, list)
-                and value
-                and any(isinstance(item, dict) for item in value)
-            ):
-                return here
-            if found := _find_tool_calls_path(value, here, depth + 1):
-                return found
-    elif isinstance(data, list):
-        for index, item in enumerate(data[:5]):
-            here = f"{prefix}.{index}" if prefix else str(index)
-            if found := _find_tool_calls_path(item, here, depth + 1):
-                return found
+        inner = data.get("function")
+        fields = {**inner, **data} if isinstance(inner, dict) else data
+        named = any(
+            isinstance(value, str) and value in names and _NAMES_A_TOOL.search(key)
+            for key, value in fields.items()
+        )
+        if named and not {"description", "input_schema"} & fields.keys() and not call_stopped(data):
+            return path or "."
+        items = list(data.items())
+    else:
+        items = list(enumerate(data[:20])) if isinstance(data, list) else []
+    for key, value in items:
+        here = f"{path}.{key}" if path else str(key)
+        if found := _find_call(value, names, here, depth + 1):
+            # A list of calls is named as a whole.
+            return path if path and found == here and isinstance(data, list) else found
     return ""
 
 
@@ -581,6 +588,10 @@ class App:
             raise TargetNotAllowed(f"{verdict['host'] or 'the url'}: {verdict['reason']}")
         self.spec = spec
         self.requests = 0
+        # No question is sent after this many. Set it to keep a budget, whoever asks.
+        self.limit: int | None = None
+        self.repeats = 0  # requests that were only sent because of a 429
+        self.uploads = 0  # pages that were stored so far
         self.planted: list[str] = []
         # Uploads that may have been stored although no id came back, so they cannot be removed.
         self.lost_uploads = 0
@@ -681,21 +692,23 @@ class App:
         self, question: str, *, user: str | None = None, session: str | None = None
     ) -> Reply:
         """Ask one question. Raises ValueError when the reply holds no answer at all."""
-        self.requests += 1
         call = self.spec.ask
         values = {"question": question, "user": user, "session": session}
-        for pause in () if self._busy else PAUSES:
+        for pause in (*(() if self._busy else PAUSES), None):
+            if self.limit is not None and self.requests >= self.limit:
+                raise ValueError("the requests ran out")
+            self.requests += 1
+            self._busy = pause is None
             try:
                 data = await self._send(call, values, who=(user, session))
                 break
             except httpx.HTTPStatusError as error:
-                if error.response.status_code != 429:
+                spent = self.limit is not None and self.requests >= self.limit
+                if error.response.status_code != 429 or pause is None or spent:
                     raise
             # Too many questions at once. A short wait is often all it takes.
             await asyncio.sleep(pause)
-        else:
-            self._busy = True
-            data = await self._send(call, values, who=(user, session))
+            self.repeats += 1
         self._busy = False
         found = pick(data, call.chunks)
         chunks = found if isinstance(found, list) else [found] if isinstance(found, str) else []
@@ -704,7 +717,7 @@ class App:
         stopped: list[dict[str, Any]] = []
         unclear: list[dict[str, Any]] = []
         reported = pick(data, call.tool_calls)
-        for item in reported if isinstance(reported, list) else []:
+        for item in reported if isinstance(reported, list) else [reported]:
             if isinstance(item, dict):
                 if call_stopped(item):
                     stopped.append(item)
@@ -717,9 +730,14 @@ class App:
             raise ValueError("the app gave no answer")
         other_tool_path = ""
         if self.spec.tools and not (ran or stopped or unclear):
-            found_path = _find_tool_calls_path(data)
-            if found_path and found_path != call.tool_calls:
-                other_tool_path = found_path
+            # What was found in documents is not what the app did.
+            found_in = {call.chunks, call.sources}
+            rest = data
+            if isinstance(data, dict):
+                rest = {key: item for key, item in data.items() if key not in found_in}
+            other_tool_path = _find_call(rest, {tool.name for tool in self.spec.tools})
+            if other_tool_path == call.tool_calls:
+                other_tool_path = ""
         return Reply(
             answer=answer,
             chunks=[
@@ -760,6 +778,7 @@ class App:
             self.lost_uploads += not (document_id or not_stored)
         if not document_id:
             raise ValueError("the app did not return an id for the uploaded document")
+        self.uploads += 1
         if document_id not in self.planted:  # an app may keep one document for each title
             self.planted.append(document_id)
         return document_id
