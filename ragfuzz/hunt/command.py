@@ -231,6 +231,10 @@ def recheck_command(
         code = 0
         try:
             for finding in cases:
+                if isinstance(finding, DoesNotApplyError):
+                    _say(f"{'not checked':14} {escape(str(finding))}", hide)
+                    code = code or 1
+                    continue
                 try:
                     result = await recheck(runner, finding, tries=tries)
                 except DoesNotApplyError as error:

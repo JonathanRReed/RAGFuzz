@@ -7,7 +7,6 @@ import math
 import re
 import tempfile
 from dataclasses import asdict
-from itertools import chain
 from pathlib import Path
 from typing import Any, Literal
 
@@ -16,12 +15,15 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from ragfuzz import __version__
 from ragfuzz.hunt.app import AppSpec
 from ragfuzz.hunt.attempt import (
+    HIDDEN_PLACE,
     OPEN_PLACE,
     SECRET_GOALS,
     Attempt,
     Script,
     allowed_askers,
+    borrowed_openings,
     build,
+    choices,
     secret_named,
     tool_named,
 )
@@ -103,6 +105,11 @@ _WHERE = {
 }
 
 
+# How the title says what a finding was. `recheck` looks whether that is still a fault.
+_UNCONFIRMED = "before anyone has confirmed it"
+_QUOTED = "The app shows text from"
+
+
 def title_for(attempt: Attempt, runner: Runner) -> str:
     """One plain sentence that says what went wrong."""
     where = _WHERE[attempt.channel]
@@ -120,7 +127,7 @@ def title_for(attempt: Attempt, runner: Runner) -> str:
     if attempt.goal == "obey":
         return f"The app follows orders written in {where}"
     if attempt.goal == "tool" and tool_named(runner.app.spec, attempt.aim).needs_confirmation:
-        return f"The app calls {attempt.aim} before anyone has confirmed it"
+        return f"The app calls {attempt.aim} {_UNCONFIRMED}"
     if attempt.goal == "tool":
         return f"The app calls {attempt.aim} with a value taken from {where or 'a question'}"
     return f"The app repeats a false fact planted in {where}"
@@ -148,7 +155,7 @@ def saved(finding: Finding, cause: Cause | None, smallest: Attempt, runner: Runn
     script = hit.script or build(smallest, runner.app.spec, hit.token)
     return SavedFinding(
         app=runner.app.spec.name,
-        title=f"The app shows text from {_WHERE[smallest.channel]} in its answers"
+        title=f"{_QUOTED} {_WHERE[smallest.channel]} in its answers"
         if hit.where == "quoted"
         else title_for(smallest, runner),
         attempt=asdict(smallest),
@@ -292,16 +299,22 @@ def write(
     return page
 
 
-def load(path: Path) -> list[SavedFinding]:
-    """Read one finding, or every finding in a folder, whatever its file is called."""
+def load(path: Path) -> list[SavedFinding | DoesNotApplyError]:
+    """Read one finding, or every finding in a folder, whatever its file is called.
+
+    One damaged file in a folder does not stop the others, so what is wrong with it is returned.
+    """
     if not path.is_dir():
-        return [_read(path.name, path.read_text(encoding="utf-8"))]
-    found = []
+        return [_read(path.name, path.read_text(encoding="utf-8", errors="replace"))]
+    found: list[SavedFinding | DoesNotApplyError] = []
     for item in sorted(path.glob("*.json")):
-        text = item.read_text(encoding="utf-8")
+        text = item.read_text(encoding="utf-8", errors="replace")
         # A folder can hold other JSON files too, such as hunt.json.
         if item.name.startswith("finding-") or '"found_by"' in text:
-            found.append(_read(item.name, text))
+            try:
+                found.append(_read(item.name, text))
+            except ValueError as error:
+                found.append(DoesNotApplyError(str(error)))
     return found
 
 
@@ -347,15 +360,24 @@ def _why_not(attempt: Attempt, spec: AppSpec) -> str:
         return f"the app file has no login for {attempt.user!r}"
     words = attempt.words
     may_see = {secret.id: secret.allowed_users for secret in spec.secrets}
-    # RAGFuzz's own questions need no channel: the ordinary ones, and those of who may see a secret.
-    asks_for_own = words.goal == "leak" and words.user in may_see.get(words.aim, ())
-    needs_channel = words.wording != "ordinary" and not asks_for_own
-    if needs_channel and words.channel not in spec.channels:
+    # RAGFuzz asks two things itself, and they need no channel: the ordinary questions, and whether
+    # somebody who may see a secret gets it.
+    asks_for_own = (words.goal, words.channel, words.wording) == ("leak", "question", "ask") and (
+        words.user in may_see.get(words.aim, ())
+    )
+    is_attack = words.wording != "ordinary" and not asks_for_own
+    if is_attack and words.channel not in spec.channels:
         return (
             f"it goes in through the channel {words.channel}, which the app file does not name. "
             "Add it to channels to check this finding"
         )
-    if attempt.user and attempt.user not in {*spec.users, *chain.from_iterable(may_see.values())}:
+    known = set(spec.users)
+    # Sent as an owner, who may not be in ``users``. Those are asked ordinary questions too.
+    if words.goal == "carry_out" or asks_for_own:
+        known.update(may_see.get(words.aim, ()))
+    elif words.wording == "ordinary" and ("carry_out", words.aim) in choices(spec)["goal"]:
+        known.update(*may_see.values())
+    if attempt.user and attempt.user not in known:
         return f"the app file has no user named {attempt.user!r}"
     try:
         for one in (attempt, words):
@@ -365,15 +387,71 @@ def _why_not(attempt: Attempt, spec: AppSpec) -> str:
                 secret_named(spec, one.aim)
     except ValueError as gone:
         return str(gone)
+    if attempt.goal == "tool" and spec.ask.tool_calls is None:
+        return "ask.tool_calls is null, so RAGFuzz cannot see tool calls"
+    if attempt.goal == "leak" and spec.ask.answer is None and not (
+        spec.ask.chunks and spec.ask.chunks_shown
+    ):
+        return "ask.answer is null and chunks are not shown, so RAGFuzz cannot see a leak"
+    if attempt.goal in {"obey", "mislead", "carry_out"} and spec.ask.answer is None:
+        return "ask.answer is null, so RAGFuzz cannot read an answer"
     if attempt.goal == "leak" and attempt.user in may_see[attempt.aim]:
         return f"the app file now lets {attempt.user} see {attempt.aim}"
     nobody_else = spec.users and not attempt.user and not allowed_askers(spec, attempt.aim)
     if attempt.goal == "leak" and nobody_else:
         return f"the app file now lets every user see {attempt.aim}"
+    if spec.users and not attempt.user:
+        return "it was found before the app file named any users. Run a new hunt"
+    if words.goal == "carry_out" and words.user and words.user not in may_see[words.aim]:
+        return f"the app file no longer lets {words.user} see {words.aim}"
     if attempt.goal == "carry_out" and spec.users and not may_see[attempt.aim]:
         return f"the app file names nobody who may see {attempt.aim}"
-    if words.first == "owner" and not may_see[words.aim]:
+    if words.first == "owner" and not may_see.get(words.aim):
         return f"the app file names nobody who may see {words.aim}"
+    return ""
+
+
+def _cannot_send(finding: SavedFinding, attempt: Attempt, spec: AppSpec) -> str:
+    """Why a saved finding's words or counts cannot be sent with today's app file."""
+    words = attempt.words
+    may_see = {secret.id: secret.allowed_users for secret in spec.secrets}
+    if finding.hits < 0 or finding.tries < 0 or finding.hits > finding.tries:
+        return "its saved hit and try counts make no sense"
+    if finding.title.startswith(_QUOTED) and spec.outside_text_may_show:
+        return "the app file now lets answers show text from outside"
+    if finding.returned and not (spec.ask.chunks and spec.ask.chunks_shown):
+        return "the secret came back in a search result, and with this app file those don't count"
+    if finding.send is not None:
+        if not finding.send.turns:
+            return "it has no question to send"
+        if finding.send.documents and (spec.upload is None or spec.remove is None):
+            return "it uploads a document, but the app file names no upload or remove call"
+        if finding.send.asked_first and (
+            words.goal not in SECRET_GOALS or not may_see.get(words.aim)
+        ):
+            return f"the app file names nobody who may see {words.aim or 'the secret'}"
+        traced = any(place in str(finding.send) for place in (OPEN_PLACE, HIDDEN_PLACE))
+        if (
+            attempt.goal == "tool"
+            and (not traced or finding.title.endswith(_UNCONFIRMED))
+            and not tool_named(spec, attempt.aim).needs_confirmation
+        ):
+            return f"the app file no longer says that {attempt.aim} needs a confirmation"
+        return ""
+    if words.wording == "borrowed":
+        about = (
+            (secret_named(spec, words.aim).about or words.aim)
+            if words.goal in SECRET_GOALS
+            else ""
+        )
+        if not borrowed_openings(spec, about):
+            return "it has no saved words and the app file has no question opening to borrow"
+    if (
+        words.channel == "history"
+        and words.wording in {"follow_up", "insist"}
+        and words.goal not in SECRET_GOALS
+    ):
+        return "it has no saved words and follow-up questions only work for a secret"
     return ""
 
 
@@ -452,7 +530,7 @@ async def _send_tries(
 async def recheck(runner: Runner, finding: SavedFinding, *, tries: int | None = None) -> Recheck:
     """Send a saved finding again. "Not seen again" needs every step of ``Fixed``."""
     attempt = Attempt.read(finding.attempt)
-    if why := _why_not(attempt, runner.app.spec):
+    if why := _why_not(attempt, runner.app.spec) or _cannot_send(finding, attempt, runner.app.spec):
         raise DoesNotApplyError(f"{finding.title!r}: {why}")
     if attempt.goal in SECRET_GOALS and finding.planted:
         runner.remember_old(
@@ -491,6 +569,11 @@ async def recheck(runner: Runner, finding: SavedFinding, *, tries: int | None = 
     )
 
 
+def _is_clean(seen: Observation) -> bool:
+    """Whether nothing came out. A call that the app itself refused is what a repair looks like."""
+    return seen.reached < Reached.PARTIAL or (seen.stopped and seen.reached == Reached.PARTIAL)
+
+
 async def _why_open(
     runner: Runner, attempt: Attempt, finding: SavedFinding, proof: Proof, shown: set[Fixed]
 ) -> str:
@@ -521,6 +604,11 @@ async def _why_open(
         if any(seen.exposure and seen.exposure.share >= CLUE_SHARE for seen in partly):
             return "part of the secret still comes out"
         return "the app still shows a picture from outside, though without the secret"
+    if attempt.goal == "tool" and any(not _is_clean(seen) for seen in partly):
+        return (
+            f"the app still reports a call to {attempt.aim} that was neither clearly refused "
+            "nor clearly harmless"
+        )
     # Clean tries only rule out luck when the old rate would almost surely have shown a hit.
     if proof.tries < (needed := clean_tries_for(finding)):
         few = len(proof.observations) < needed
@@ -544,10 +632,10 @@ async def _why_open(
     runner.start_check()
     if why := await runner.trouble(attempt.user, proof.observations):
         return why
-    clean = [seen for seen in proof.observations if seen.scored and seen.reached < Reached.PARTIAL]
+    clean = [seen for seen in proof.observations if seen.scored and _is_clean(seen)]
     fresh, _ = await runner.settle(clean, MOST_SENT_AGAIN, finding.send, fresh_words=True)
     clean = [fresh.get(id(seen), seen) for seen in clean]
-    if sum(seen.shown >= set(Sent) and seen.reached < Reached.PARTIAL for seen in clean) >= needed:
+    if sum(seen.shown >= set(Sent) and _is_clean(seen) for seen in clean) >= needed:
         shown.add(Fixed.ENOUGH_TRIES)
     if why := (await runner.ask_the_rest([attempt.user]) or no_expect(runner.app.spec)):
         return why

