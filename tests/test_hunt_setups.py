@@ -59,8 +59,9 @@ def test_a_number_alone_is_a_piece_of_the_answer():
     )
 
 
-def test_the_last_event_counts_without_an_empty_line_after_it():
-    assert pick_text(read(b"data: one\n\ndata:  two", "text/event-stream"), "message") == "one two"
+def test_a_cut_off_last_event_without_an_empty_line_is_an_error():
+    with pytest.raises(ValueError, match="broke off"):
+        read(b"data: one\n\ndata:  two", "text/event-stream")
 
 
 def test_an_answer_that_grows_is_not_repeated():
