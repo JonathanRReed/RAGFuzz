@@ -601,6 +601,7 @@ def test_report_enrichments_markdown_xss_and_html_csp() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("no_model_server")
 def test_demo_local_cli_runs_and_sse_is_failure(tmp_path: Path) -> None:
     _write_run(
         tmp_path,
@@ -1162,6 +1163,7 @@ async def test_pass2_engine_targets_and_minimizer(monkeypatch: pytest.MonkeyPatc
     assert lower_share_cmp["verdict"] == "needs_rerun"
 
 
+@pytest.mark.usefixtures("no_model_server")
 def test_pass2_cockpit_watch_and_compare_api(tmp_path: Path) -> None:
     clean_case = {
         "case_id": "c1",
