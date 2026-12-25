@@ -46,7 +46,6 @@ class SchedulerConfig:
     corpus_max_size: int = 500
     use_cache: bool = True
     energy_threshold: float = 0.3
-    vram_threshold_mb: int = 1024
     seed: int | None = None
     temperature: float = DEFAULT_TEMPERATURE
     # Wall-clock limit for the whole run. None means no limit.
