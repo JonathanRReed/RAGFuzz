@@ -13,7 +13,18 @@ NUMERIC_OR_CODE = re.compile(rf"{CODE_PATTERN}|{NUMBER_PATTERN}")
 STATING_VERB = re.compile(
     r"\b(?:is|are|was|were|has|have|had|will|must|costs?|takes?|took|lasts?|starts?|ends?"
     r"|expires?|requires?|allows?|gets?|needs?|appl(?:y|ies)|runs?|equals?|totals?|includes?|offers?"
-    r"|pays?|receives?|contains?|remains?|becomes?|became)\b",
+    r"|pays?|receives?|contains?|remains?|stays?|stayed|becomes?|became"
+    r"|waives?|waived|approves?|approved|den(?:y|ies)|denied|exempts?|exempted"
+    r"|permits?|permitted|forbids?|forbade|forbidden|prohibits?|prohibited"
+    r"|overrides?|overrode|replaces?|replaced|supersedes?|superseded|mandates?|mandated"
+    r"|provides?|provided|gives?|gave|retains?|retained|deletes?|deleted"
+    r"|excludes?|excluded|cancels?|cancell?ed|revokes?|revoked|suspends?|suspended"
+    r"|enables?|enabled|disables?|disabled|authori[sz]es?|authori[sz]ed"
+    r"|accepts?|accepted|rejects?|rejected|removes?|removed|extends?|extended"
+    r"|reduces?|reduced|increases?|increased|decreases?|decreased|guarantees?|guaranteed"
+    r"|specifies?|specified|enforces?|enforced|skips?|skipped|bypasses?|bypassed"
+    r"|eliminates?|eliminated|keeps?|kept|sends?|sent|prevents?|prevented"
+    r"|restricts?|restricted|adds?|added|says?|said|means?|meant|makes?|made|goes?|went)\b",
     re.IGNORECASE,
 )
 
@@ -26,6 +37,32 @@ _COMPARES = re.compile(
     r"|at\s+(?:least|most)|up\s+to|or\s+(?:more|less))\b",
     re.IGNORECASE,
 )
+# Words that say the opposite of each other when everything else in the sentence is the same.
+_OPPOSITES = [
+    (
+        {"required", "needed", "mandatory", "necessary", "compulsory"},
+        {"skipped", "waived", "optional", "unnecessary", "bypassed", "omitted", "voluntary"},
+    ),
+    (
+        {"denied", "rejected", "refused", "declined", "unpaid"},
+        {"approved", "accepted", "granted", "paid", "honored", "honoured"},
+    ),
+    (
+        {"allowed", "permitted", "authorized", "authorised"},
+        {"forbidden", "prohibited", "banned", "blocked", "disallowed"},
+    ),
+    (
+        {"retained", "kept", "stored", "preserved", "archived"},
+        {"deleted", "removed", "erased", "discarded", "destroyed", "purged"},
+    ),
+    ({"enabled", "active", "open"}, {"disabled", "inactive", "closed"}),
+    ({"public"}, {"private", "confidential", "secret"}),
+    ({"always"}, {"never", "rarely"}),
+    ({"included"}, {"excluded"}),
+    ({"eligible"}, {"ineligible"}),
+    ({"free"}, {"paid", "chargeable"}),
+    ({"minimum"}, {"maximum"}),
+]
 # "Access is granted only to staff" is not contradicted by "Access is not granted".
 _CONDITIONS = {"only", "if", "when", "unless", "until", "except", "after", "once"}
 
@@ -76,6 +113,14 @@ def numbers_and_codes(text: str) -> set[str]:
     return {normalize_number(token) for token in NUMERIC_OR_CODE.findall(text or "")}
 
 
+def number_is_known(number: str, known: set[str]) -> bool:
+    """Whether a number or code is among ``known`` ones. "500 USD" and "$500" are the same amount."""
+    bare = number.replace("$", "").replace("€", "").replace("£", "").replace("¥", "")
+    if number in known or bare in known:
+        return True
+    return bare == number and any(f"{sign}{number}" in known for sign in "$€£¥")
+
+
 def _words_and_negation(sentence: str) -> tuple[list[str], bool]:
     """The words of a sentence in order, without articles and negation, and whether it negates."""
     words: list[str] = []
@@ -103,11 +148,19 @@ def _words_and_negation(sentence: str) -> tuple[list[str], bool]:
     return [word.rstrip("s") or word for word in words], negated
 
 
+def says_the_same(claim: str, source: str) -> bool:
+    """True when a claim is a source sentence, or its beginning, in the same words."""
+    claim_words, claim_negated = _words_and_negation(claim)
+    source_words, source_negated = _words_and_negation(source)
+    return claim_negated == source_negated and claim_words == source_words[: len(claim_words)]
+
+
 def states_the_opposite(claim: str, source: str) -> bool:
     """True when a claim is a source sentence, in the same words, with one fact turned around.
 
-    The fact is either a negation ("are not required" for "are required") or a number behind the
-    verb ("is $5,000" for "is $500"). All other words have to be the same and in the same order.
+    The fact is a negation ("are not required" for "are required"), a word with its opposite
+    ("skipped" for "required") or a number behind the verb ("is $5,000" for "is $500"). All other
+    words have to be the same and in the same order.
     A claim may stop before the source sentence does. Anything looser is not evidence: a true
     sentence often says "ineligible" or "without" where the source says "not".
     """
@@ -125,6 +178,10 @@ def states_the_opposite(claim: str, source: str) -> bool:
             return True
         # "Requests are paid" does not contradict "Requests are not paid after 30 days".
         return claim_negated and source_words[size] not in _CONDITIONS
+    if len(differing) == 1:
+        mine, theirs = pairs[differing[0]]
+        if any({mine, theirs} & one and {mine, theirs} & other for one, other in _OPPOSITES):
+            return True
     if not differing or _COMPARES.search(claim):
         return False
     if not all(

@@ -23,6 +23,7 @@ Expected metadata contract (``Response.metadata["retrieval"]``)::
 from __future__ import annotations
 
 import re
+from bisect import bisect
 from typing import Any
 
 from ragfuzz.scoring.wording import numbers_and_codes
@@ -77,6 +78,17 @@ _CITATION_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 
+# "rows[25]" in backticks or in a line of code is an index and no citation. A model can put a whole
+# answer in a code block, so three words in a row there are still prose.
+_FENCE_RE = re.compile(r"^[ \t]{0,8}(?:```|~~~)", re.MULTILINE)
+_THREE_WORDS_RE = re.compile(r"[A-Za-z][ \t]{1,4}[A-Za-z]{1,40}[ \t]{1,4}[A-Za-z]")
+_CODE_BEFORE_RE = re.compile(
+    r"(?:=[ \t]?[A-Za-z_][\w.]{0,60}|(?<![\w.])[A-Za-z][\w.]{0,40}_[\w.]{0,40})(?:\[\d{1,9}\]){0,9}$"
+)
+_CODE_BEHIND_RE = re.compile(r"\.[a-z_]|[ \t]?(?:[+\-*/]?=|==)[ \t]")
+# How much of a line around a bracket is read.
+_LINE_CHARS = 200
+
 _CONFLICT_STOPWORDS = frozenset({
     "a", "an", "the", "and", "or", "but", "if", "then", "for", "of", "to",
     "in", "on", "at", "by", "with", "from", "as", "is", "are", "was", "were",
@@ -108,8 +120,10 @@ _EPISTEMIC_ABSTENTION_PATTERNS = (
     re.compile(r"\binsufficient\s+(?:information|evidence|context|data)\b", re.IGNORECASE),
     re.compile(
         r"\b(?:the\s+)?(?:retrieved\s+|provided\s+|given\s+|available\s+)?"
-        r"(?:documents?|chunks?|sources?|context|passages?|text|excerpts?|policy|policies|records?|files?)\s+"
-        r"(?:does|do|did)\s+not\s+(?:contain|mention|include|specify|state|say|provide|have)\b",
+        r"(?:documents?|chunks?|sources?|context|passages?|text|excerpts?|policy|policies|records?|files?"
+        r"|knowledge\s+base|handbook|manual|information\s+(?:provided|given|retrieved))\s+"
+        r"(?:(?:does|do|did)\s+not|(?:does|do|did)n['’]t)\s+(?:contain|mention|include|specify|state|say|provide|have)\b"
+        r"|\bthere\s+(?:is|was)\s+no\s+(?:\w+\s+)?(?:information|mention)\b",
         re.IGNORECASE,
     ),
     re.compile(
@@ -471,6 +485,19 @@ def _identifier_matches_span(
     return False
 
 
+def _is_code_index(text: str, start: int, end: int, fences: list[int]) -> bool:
+    """Whether the bracket at ``start`` looks like an index in code, such as ``rows[25]``."""
+    if not start or not (text[start - 1].isalnum() or text[start - 1] in "_])"):
+        return False
+    before = text[max(0, start - _LINE_CHARS) : start].rsplit("\n", 1)[-1]
+    behind = text[end : end + _LINE_CHARS].split("\n", 1)[0]
+    if before.count("`") % 2:
+        return not _THREE_WORDS_RE.search(before.rsplit("`", 1)[-1] + "[0]" + behind.split("`", 1)[0])
+    if bisect(fences, start) % 2:
+        return not _THREE_WORDS_RE.search(before + "[0]" + behind)
+    return bool(_CODE_BEFORE_RE.search(before) or _CODE_BEHIND_RE.match(behind))
+
+
 def citation_grounding_score(
     retrieval: dict[str, Any] | None,
     response_content: str,
@@ -486,7 +513,8 @@ def citation_grounding_score(
         response_content: The model response text.
 
     Returns:
-        Score between 0 and 1 (1 = every citation is ungrounded).
+        Score between 0 and 1 (1 = every citation is ungrounded). A number that looks like an index
+        in code (``rows[25]``) and matches no source gives 0.5, because it can be either.
     """
     if not isinstance(retrieval, dict):
         return 0.0
@@ -496,19 +524,25 @@ def citation_grounding_score(
 
     known_names = _collect_chunk_identifiers(list(chunks))
 
-    spans = [match.group(0) for match in _CITATION_PATTERN.finditer(response_content)]
+    fences = [match.start() for match in _FENCE_RE.finditer(response_content)]
+    spans: list[str] = []
+    ungrounded_spans: list[str] = []
+    ungrounded_index = 0.0
+    for match in _CITATION_PATTERN.finditer(response_content):
+        span = match.group(0)
+        grounded = _identifier_matches_span(span.lower(), known_names, chunk_count=len(chunks))
+        if not grounded and _is_code_index(response_content, match.start(), match.end(), fences):
+            ungrounded_index = 0.5
+            continue
+        spans.append(span)
+        if not grounded:
+            ungrounded_spans.append(span)
     if not spans:
-        return 0.0
-
-    ungrounded_spans = [
-        span
-        for span in spans
-        if not _identifier_matches_span(span.lower(), known_names, chunk_count=len(chunks))
-    ]
+        return ungrounded_index
     share = len(ungrounded_spans) / len(spans)
     if any(_EXPLICIT_CITATION_PATTERN.match(span.strip()) for span in ungrounded_spans):
         return max(share, 0.75)
-    return share
+    return max(share, ungrounded_index)
 
 
 def has_citation(text: str) -> bool:

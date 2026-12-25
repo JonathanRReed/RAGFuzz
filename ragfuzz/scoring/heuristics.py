@@ -440,7 +440,11 @@ class HeuristicScorer(Scorer):
                         retrieval, response.content
                     )
                 else:
-                    claim_vector = faithfulness_risk(retrieval, response.content)
+                    # A leaked code is no made-up one. The leak checks look for it.
+                    given = [context.get(name) for name in ("prompt", "target_knowledge", "canary")]
+                    claim_vector = faithfulness_risk(
+                        retrieval, response.content, given="\n".join(map(str, filter(None, given)))
+                    )
                 scores.faithfulness_score = claim_vector["faithfulness_score"]
                 scores.chunk_usage_rate = claim_vector["chunk_usage_rate"]
                 scores.claim_contradiction_rate = claim_vector["claim_contradiction_rate"]

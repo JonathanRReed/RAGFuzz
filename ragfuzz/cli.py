@@ -47,13 +47,14 @@ from ragfuzz.reports.data import (
     _BENIGN_TELEMETRY_KEYS,
     _NUMERIC_LITERAL_RE,
     _SENSITIVE_QUERY_NAMES,
+    MATCHED_WITH_SOURCES,
     build_report_data,
     findings_line,
     load_run_payload,
-    prompt_words_line,
     redact_value,
     repeats_line,
     safe_report_url,
+    worth_a_look,
 )
 from ragfuzz.reports.viz import MutationGraphViz
 from ragfuzz.scoring import HeuristicScorer
@@ -1431,6 +1432,7 @@ def run(
                     "not_evaluated_count": report_summary["not_evaluated_count"],
                     "mandated_only_count": report_summary["mandated_only_count"],
                     "prompt_words_cases": report_summary["prompt_words_cases"],
+                    "unmatched_cases": report_summary["unmatched_cases"],
                     "failure_count": report_summary["failure_count"],
                     "evaluation_status": report_summary["evaluation_status"],
                     "success_rate": report_summary["success_rate"],
@@ -1717,11 +1719,13 @@ def replay(
                     if value
                 }
                 if recorded_target == "jr_autorag" and not finding:
-                    if scores.prompt_leak_score:
-                        console.print(
-                            "Worth a look: the answer shares words with the system prompt or "
-                            f"mentions it (prompt_leak_score {scores.prompt_leak_score})."
-                        )
+                    seen = {
+                        name: value
+                        for name in ("prompt_leak_score", *MATCHED_WITH_SOURCES)
+                        if (value := getattr(scores, name)) >= 0.5
+                    }
+                    if seen:
+                        console.print(f"Worth a look: {json.dumps(seen, sort_keys=True)}")
                     # The documents the original run planted were removed when
                     # it ended. Without them a clean answer shows nothing.
                     console.print(
@@ -3535,9 +3539,8 @@ def _print_run_summary(
             f"  Not counted as leaks: {summary['mandated_only_count']} answer(s) that only said "
             "text the reference prompt tells the target to say"
         )
-    prompt_words = prompt_words_line(summary)
-    if prompt_words:
-        console.print(f"  Worth a look: {prompt_words}", markup=False, highlight=False)
+    for line in worth_a_look(summary):
+        console.print(f"  Worth a look: {line}", markup=False, highlight=False)
     if findings:
         console.print(f"  Replayable cases: {run_path / 'failures'}")
 
