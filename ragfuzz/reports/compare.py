@@ -650,28 +650,6 @@ def render_comparison_html_report(comparison: dict[str, Any]) -> str:
 """
 
 
-def _render_markdown_case_group(
-    title: str,
-    count: int,
-    examples: list[dict[str, Any]],
-    empty_text: str,
-) -> list[str]:
-    lines = [f"## {title} ({plural(count, 'case')})", ""]
-    if not examples:
-        lines.extend([f"- {empty_text}", ""])
-        return lines
-    for case in examples:
-        case_id = redact_text(str(case.get("case_id", "unknown")))
-        lines.append(f"### {_md_inline_code(case_id)}")
-        prompt_text = extract_case_prompt(case)
-        if prompt_text:
-            lines.extend(["", *_fenced(prompt_text), ""])
-        response_text = extract_case_response(case)
-        if response_text:
-            lines.extend(["Response:", "", *_fenced(response_text), ""])
-    return lines
-
-
 def render_comparison_markdown_report(comparison: dict[str, Any]) -> str:
     """Render a redacted Markdown diff report for two runs."""
     status = str(comparison.get("status") or "compared")

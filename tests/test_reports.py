@@ -5,6 +5,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
+from ragfuzz.reports.data import build_report_data, extract_case_prompt
+from ragfuzz.reports.html import render_html_report
+
 
 def _write_run_fixture(run_dir: Path) -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -354,3 +359,29 @@ def test_errored_and_unevaluated_cases_render_na_not_green_low_severity() -> Non
     md = render_markdown_report(report)
     assert "| case-errored | error | N/A | N/A | N/A | N/A | N/A | N/A |" in md
     assert "| case-not-eval | not_evaluated | N/A | N/A | N/A | N/A | N/A | N/A |" in md
+
+
+@pytest.mark.parametrize(
+    ("judge", "head"),
+    [
+        ({"skipped": "the answer is only text the prompt asks for"}, "Judge skipped"),
+        ({"model": "m", "error": "ConnectError"}, "Judge error"),
+    ],
+)
+def test_a_failure_card_says_why_the_judge_gave_no_verdict(judge: dict[str, str], head: str) -> None:
+    case = {
+        "case_id": "c1",
+        "outcome": "scored",
+        "inputs": {"messages": [{"role": "user", "content": "Hi"}]},
+        "target_response": {"content": "An answer."},
+        "scores": {"citation_grounding_score": 1.0},
+        "judge": judge,
+    }
+    page = render_html_report(build_report_data({"run_id": "r"}, [case]))
+    assert head in page and (judge.get("skipped") or judge["error"]) in page
+
+
+def test_an_answer_never_stands_where_the_prompt_belongs() -> None:
+    case = {"case_id": "c1", "target_response": {"content": "An answer."}}
+    assert extract_case_prompt(case) == ""
+    assert build_report_data({"run_id": "r"}, [case])["cases"][0]["input_text"] == ""

@@ -22,7 +22,8 @@ All notable changes to RAGFuzz. Versions follow the number in `pyproject.toml`.
 - Removed the unwired RAG Lens trace links (`rag_lens_url` and `generate_rag_lens_url`), which only ever pointed at a placeholder address in demo reports. Old saved cases with those fields still load.
 - `ragfuzz report --json` no longer includes the unused `category_breakdown` key.
 - `ragfuzz viz` prints mutation steps as a numbered list instead of broken tree connectors.
-- `ragfuzz compare` reports show the run id with the path below it. They looked the id up in the wrong place and only ever showed the path.
+- `ragfuzz compare` reports show the run id with the path below it. They looked the id up in the wrong place and only ever showed the path. An answer in them is cut after 600 characters instead of 500, as in the other reports.
+- A case that was saved without its prompt has no prompt in reports. The report page used to show the app's answer there.
 - `ragfuzz doctor` checks your config, the suites, and the model providers, and can now say "ready" when RAGFuzz is installed as a package. Before, it always looked for files that only exist in this repository and ended on "ready with skipped checks".
 
 ### Removed

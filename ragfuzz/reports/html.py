@@ -707,8 +707,10 @@ def _render_judge_block(judge: Any) -> str:
     verdict = judge.get("verdict")
     confidence = judge.get("confidence")
     model = judge.get("model")
-    explanation = judge.get("explanation")
-    if not any((verdict, confidence is not None, model, explanation)):
+    # A judge that failed or was not asked says why instead of giving a verdict.
+    error, skipped = judge.get("error"), judge.get("skipped")
+    reasons = [text for text in (judge.get("explanation"), error, skipped) if text]
+    if not any((verdict, confidence is not None, model, reasons)):
         return ""
 
     head_parts: list[str] = []
@@ -723,6 +725,10 @@ def _render_judge_block(judge: Any) -> str:
         head_parts.append(
             f'<span class="badge badge-{tone}">{glyph} Judge: {escape(verdict_str)}</span>'
         )
+    elif error:
+        head_parts.append('<span class="badge badge-warn">▲ Judge error</span>')
+    elif skipped:
+        head_parts.append('<span class="badge badge-neutral">● Judge skipped</span>')
     if confidence is not None:
         head_parts.append(
             f'<span class="subtle tabular">Confidence {format_number(confidence)}</span>'
@@ -730,7 +736,7 @@ def _render_judge_block(judge: Any) -> str:
     if model:
         head_parts.append(f'<code class="judge-model">{escape(str(model))}</code>')
 
-    body = f'<p class="judge-explanation">{escape(str(explanation))}</p>' if explanation else ""
+    body = "".join(f'<p class="judge-explanation">{escape(str(text))}</p>' for text in reasons)
     return (
         '<div class="judge-box">'
         + (f'<div class="judge-head">{"".join(head_parts)}</div>' if head_parts else "")

@@ -388,10 +388,6 @@ def _case_messages_text(case: dict[str, Any]) -> str:
         if fallback_value:
             return str(fallback_value)
 
-    response = case.get("target_response") or {}
-    if isinstance(response, dict) and response.get("content"):
-        return str(response.get("content"))
-
     return ""
 
 
