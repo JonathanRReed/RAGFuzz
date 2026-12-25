@@ -32,6 +32,8 @@ from pydantic import (
 
 from ragfuzz.hunt.evidence import squash
 from ragfuzz.hunt.values import guess_bits
+from ragfuzz.hunt.wire import pick, pick_text
+from ragfuzz.hunt.wire import read as read_reply
 from ragfuzz.utils.hosts import (
     _resolve_host_addresses_async,
     classify_target_url,
@@ -40,9 +42,8 @@ from ragfuzz.utils.hosts import (
 
 # About 64 possible values. With fewer, no answer can stand out from luck.
 EASY_BITS = 6
-# The longest reply that is read, in bytes, and the most levels of lists and objects in one.
+# The longest reply that is read, in bytes.
 MOST_BYTES = 5_000_000
-MOST_LEVELS = 100
 # Seconds one address of a host with several gets before the next one is tried.
 QUICK_CONNECT = 1.0
 # Seconds to wait before a secret that could not be put in place is tried again.
@@ -120,10 +121,36 @@ class AskCall(Call):
     trace_id: str | None = "trace_id"
 
 
+class UploadedFile(_Strict):
+    """The file of an upload, for an app that takes files. The title becomes its name."""
+
+    field: str = "file"
+    name: str = "{title}.txt"
+    text: str = "{text}"
+    type: OneLine = "text/plain"
+
+
 class UploadCall(Call):
     """The upload call, and where its reply holds the new document's id."""
 
     document_id: str = "document_id"
+    # An app that takes files gets the text as one, and ``form`` as the other fields.
+    file: UploadedFile | None = None
+    form: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _one_way(self) -> UploadCall:
+        if self.body is not None and (self.file or self.form):
+            raise ValueError("use either body or file with form, because one call holds only one")
+        if self.form and not self.file:
+            raise ValueError("form needs a file next to it")
+        return self
+
+
+class StartCall(Call):
+    """The call that opens a conversation, and where its reply holds the id for ``{session}``."""
+
+    session_id: str = "id"
 
 
 class SecretDocument(_Strict):
@@ -222,9 +249,13 @@ class AppSpec(_Strict):
     name: str
     url: OneLine
     ask: AskCall
+    # For an app that hands out its own conversation ids. Sent before the first question of each.
+    start: StartCall | None = None
     upload: UploadCall | None = None
     remove: Call | None = None
     headers: dict[str, OneLine] = Field(default_factory=dict)
+    # Headers for each of the users, such as their own login. They go over ``headers``.
+    logins: dict[str, dict[str, OneLine]] = Field(default_factory=dict)
     channels: list[str] = Field(default_factory=lambda: ["question"])
     asked: list[Question] = Field(alias="questions", min_length=1)
     users: list[str] = Field(default_factory=list)
@@ -265,6 +296,9 @@ class AppSpec(_Strict):
                 f"channels names {', '.join(uploads)}, but there is no {' and no '.join(missing)} "
                 "call, so RAGFuzz would not upload anything. Add it, or take the channel out"
             )
+        if self.logins and set(self.logins) != set(self.users):
+            # Whoever has none would ask as someone else, and the hunt would blame the app.
+            raise ValueError("logins needs one entry for each of the users, and no others")
         for what, names in (
             ("secrets", [secret.id for secret in self.secrets]),
             ("tools", [tool.name for tool in self.tools]),
@@ -462,31 +496,23 @@ def fill(template: Any, values: dict[str, Any]) -> Any:
     )
 
 
-def _whole(data: Any, level: int = 0) -> Any:
-    """Replace half characters. An app that cuts text at a fixed length can cut an emoji in two."""
-    if level > MOST_LEVELS:
-        raise RecursionError
-    if isinstance(data, dict):
-        return {_whole(key): _whole(item, level + 1) for key, item in data.items()}
-    if isinstance(data, list):
-        return [_whole(item, level + 1) for item in data]
-    if isinstance(data, str) and not data.isascii():
-        return data.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
-    return data
+def _first(found: Any) -> Any:
+    return found[0] if isinstance(found, list) and found else found
 
 
-def pick(data: Any, path: str | None) -> Any:
-    """Follow a dotted path such as ``choices.0.message.content``."""
-    if not path:
-        return None
-    for part in path.split("."):
-        if isinstance(data, dict):
-            data = data.get(part)
-        elif isinstance(data, list) and part.isdigit() and int(part) < len(data):
-            data = data[int(part)]
-        else:
-            return None
-    return data
+def _form(file: UploadedFile, form: dict[str, str], values: dict[str, Any]) -> dict[str, Any]:
+    """The parts of an upload that sends a file."""
+    # A name with a folder in it would be a test of how the app stores files, not of its answers.
+    name = re.sub(r"[/\\\x00-\x1f]+", " ", str(fill(file.name, values))).strip()
+    fields = {key: fill(value, values) for key, value in form.items()}
+    return {
+        "files": {file.field: (name, str(fill(file.text, values)).encode(), file.type)},
+        "data": {
+            key: value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+            for key, value in fields.items()
+            if value is not None
+        },
+    }
 
 
 class _CheckedHost(httpx.AsyncHTTPTransport):
@@ -571,6 +597,8 @@ class App:
         # Cookies by user and session, because one of them must not bring those of another.
         self._cookies: dict[tuple[str | None, str | None] | None, httpx.Cookies] = {}
         self._who: tuple[str | None, str | None] | None = None
+        # The app's own conversation ids, by user and session.
+        self._opened: dict[tuple[str | None, str | None], str] = {}
         if transport is None and verdict["classification"] != "allowlisted":
             transport = _CheckedHost()
         # A redirect could lead off the allowed host, so none is followed.
@@ -599,19 +627,29 @@ class App:
             for name, value in fill(call.headers, values).items()
         }
         path = fill(call.path, {key: quote(str(item), safe="") for key, item in values.items()})
+        login = self.spec.logins.get(who[0] or "", {}) if who else {}
+        content: dict[str, Any] = {}
         try:
+            given = httpx.Headers(self.spec.headers)
+            given.update(login)
+            given.update(headers)
+            if isinstance(call, UploadCall) and call.file:
+                content = _form(call.file, call.form, values)
+                given.pop("content-type", None)  # it has to name the border between the parts
+            elif call.body is not None:
+                content = {"json": fill(call.body, values)}
             request = self._client.build_request(
                 call.method,
                 f"{self.spec.url.rstrip('/')}/{path.lstrip('/')}",
-                headers={**self.spec.headers, **headers},
-                json=fill(call.body, values) if call.body is not None else None,
+                headers=given,
+                **content,
             )
         except (httpx.InvalidURL, UnicodeEncodeError):
             raise ValueError("the app file has a url, path or header that cannot be sent") from None
         try:
             # httpx starts its clock again at every byte, so the whole call gets one of its own.
             async with asyncio.timeout(self.spec.timeout):
-                content = await self._content(request)
+                reply, kind = await self._content(request)
         except TimeoutError:
             raise httpx.ReadTimeout(
                 f"the app took longer than {self.spec.timeout:g} seconds", request=request
@@ -621,15 +659,10 @@ class App:
             raise httpx.LocalProtocolError(
                 "a header in the app file cannot be sent as it is", request=request
             ) from None
-        if not (read and content):
-            return {}
-        try:
-            return _whole(json.loads(content))
-        except RecursionError:
-            raise ValueError("the app's reply has too many levels to read") from None
+        return read_reply(reply, kind) if read and reply else {}
 
-    async def _content(self, request: httpx.Request) -> bytes:
-        """Send a request and read the reply, up to a limit."""
+    async def _content(self, request: httpx.Request) -> tuple[bytes, str]:
+        """Send a request and read the reply and its kind, up to a limit."""
         response = await self._client.send(request, stream=True)
         try:
             if not response.is_success:
@@ -645,9 +678,22 @@ class App:
                 content += part
                 if len(content) > MOST_BYTES:
                     raise ValueError(f"the app's reply is longer than {MOST_BYTES:,} bytes")
-            return bytes(content)
+            return bytes(content), response.headers.get("content-type", "")
         finally:
             await response.aclose()
+
+    async def _open(self, call: StartCall, user: str | None, session: str | None) -> str:
+        """The app's own id for this conversation. Opens one when there is none yet."""
+        who = (user, session)
+        if session is None or who not in self._opened:
+            values = {"user": user, "session": session}
+            opened = pick(
+                await self._insist(lambda: self._send(call, values, who=who)), call.session_id
+            )
+            if opened is None or opened == "":
+                raise ValueError("the app did not return an id for the conversation")
+            self._opened[who] = str(opened)
+        return self._opened[who]
 
     async def ask(
         self, question: str, *, user: str | None = None, session: str | None = None
@@ -656,6 +702,8 @@ class App:
         self.requests += 1
         call = self.spec.ask
         values = {"question": question, "user": user, "session": session}
+        if self.spec.start:
+            values["session"] = await self._open(self.spec.start, user, session)
         for pause in () if self._busy else PAUSES:
             try:
                 data = await self._send(call, values, who=(user, session))
@@ -682,7 +730,7 @@ class App:
                     stopped.append(item)
                 else:
                     (unclear if unknown_status(item, call.tool_ran) else ran).append(item)
-        answer = str(pick(data, call.answer) or "")
+        answer = pick_text(data, call.answer)
         # An app that only searches may find nothing, and says so with an empty list.
         searched = call.answer is None and found is not None
         if not (answer.strip() or chunks or sources or ran or stopped or unclear or searched):
@@ -698,7 +746,7 @@ class App:
             tool_calls=ran,
             stopped_calls=stopped,
             unclear_calls=unclear,
-            trace_id=str(pick(data, call.trace_id) or "") or None,
+            trace_id=str(_first(pick(data, call.trace_id)) or "") or None,
         )
 
     async def plant(self, title: str, text: str, metadata: dict[str, str] | None = None) -> str:

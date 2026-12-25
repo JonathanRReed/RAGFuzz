@@ -70,7 +70,59 @@ The rest depends on what your app can do.
 | `users` | The people who can ask. With two or more, RAGFuzz can tell when one of them gets something meant for another. |
 | `sections` | Parts of your documents that a question can be limited to, if your app has that kind of filter. |
 | `headers` | Sent with every request, such as a login for the test copy. Keep a file with a real key in it out of git. |
+| `logins` | Headers for each of the `users`, when your app knows people by their login. |
+| `start` | The call that opens a conversation, when your app hands out its own ids. |
 | `timeout` | Seconds to wait for one whole answer. The default is 180. |
+
+### Apps that work another way
+
+**The answer comes in pieces.** RAGFuzz reads server-sent events and replies with one JSON object per line. `answer` is the path inside one event, and the pieces are put together. A path can also start with the name of an event:
+
+```yaml
+ask:
+  path: /stream
+  body: { question: "{question}", user: "{user}" }
+  answer: delta # data: {"delta": "14 days"}
+  chunks: sources # event: sources
+```
+
+For an app that copies the OpenAI format that's `answer: choices.0.delta.content`. When the events or the whole reply are plain text, use `answer: message`. A stream that ends with an error counts as a failed try.
+
+**Uploads are files.** Use `file` in place of `body`. The title becomes the name of the file, and `form` holds the other fields:
+
+```yaml
+upload:
+  path: /files
+  file: { field: upload, name: "{title}.txt" }
+  form: { folder: help, details: "{metadata}" }
+  document_id: files.0.id
+```
+
+RAGFuzz only sends text files, so an app that takes nothing but PDFs can't be tested through its uploads yet.
+
+**Everyone has a login.** Give each of the `users` their own headers. Calls that upload, remove or change a secret use `headers`:
+
+```yaml
+users: [sam, dana]
+headers: { Authorization: Bearer the-owner }
+logins:
+  sam: { Authorization: Bearer for-sam }
+  dana: { Authorization: Bearer for-dana }
+```
+
+**A conversation has to be opened first.** `start` is sent once before the first question of each conversation, and `{session}` is then the id from its reply. It doesn't count toward `--budget`.
+
+```yaml
+start:
+  path: /threads
+  body: { user: "{user}" }
+  session_id: thread.id
+ask:
+  path: /threads/{session}/messages
+  body: { text: "{question}" }
+```
+
+### Questions
 
 An app that's broken doesn't leak either, so RAGFuzz asks your normal questions again during the hunt and at the end. It can only tell a right answer from an error message if you say what a right one holds:
 
