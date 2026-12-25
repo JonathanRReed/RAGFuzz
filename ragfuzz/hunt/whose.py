@@ -46,8 +46,8 @@ _SHARED = re.compile(
 )
 # "org_id", "X-Project-Id", "tenantId"
 _AN_ID = re.compile(r"(?:[-_.](?i:id)|[a-z]Id)$")
-# "site_sess", "account_sessid"
-_SESSION = re.compile(r"sess\w*|\w*sid")
+# "site_sess", "account_sessid", "JSESSIONID", "remember_me"
+_SESSION = re.compile(r"\w*sess\w*|\w*sid|remember")
 _UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
 # An address without a login in it, such as the one that NextAuth keeps in a cookie.
 _ADDRESS = re.compile(r"https?://[\w.-]+(?::\d+)?/?")
@@ -152,6 +152,9 @@ def _check_cookies(
     logins = [_cookies(login.get("cookie", "")) for login in _logins(spec)]
     allowed = {field.lower() for field in spec.shared_fields}
     sent = _cookies(value)
+    if len(sent) < sum(bool(pair.strip()) for pair in value.split(";")):
+        # Only one of the two would be checked, and an app may read the other.
+        raise ValueError(f"{shown(*place)} has two cookies with the same name. Keep one of them")
     for own, text in sent.items():
         # Without a name, the text can be the login itself. So it is never shown.
         named = (*place, own) if text else place
