@@ -33,6 +33,7 @@ from ragfuzz.hunt.attempt import (
 )
 from ragfuzz.hunt.confirm import (
     FAILURES_IN_A_ROW,
+    INDEX_PAUSES,
     OUT_OF_REQUESTS,
     PLAIN_TRIES,
     Observation,
@@ -582,10 +583,13 @@ def _untested(result: HuntResult, runner: Runner) -> str:
     return ""
 
 
-async def _once_more(runner: Runner, seen: Observation) -> Observation:
+async def _once_more(
+    runner: Runner, seen: Observation, *, limit: int | None = None
+) -> Observation:
     """Send an attempt again that got no answer the first time."""
-    ordinary = seen.attempt.wording == "ordinary"
-    return await (runner.run_ordinary if ordinary else runner.run)(seen.attempt)
+    if seen.attempt.wording == "ordinary":
+        return await runner.run_ordinary(seen.attempt)
+    return await runner.run(seen.attempt, limit=limit)
 
 
 async def hunt(
@@ -621,7 +625,8 @@ async def hunt(
     }
     failed: list[Observation] = []  # to be sent once more, because anything can fail once
     failing, error = 0, ""
-    await runner.plant_fresh_secrets()
+    setup_limit = start + min(budget - 2, max(len(INDEX_PAUSES) + 1, budget // 5))
+    await runner.plant_fresh_secrets(limit=setup_limit)
     waiting = await runner.ask_ordinary(max(1, budget // 10))
     # At most a tenth of the budget, like the ordinary questions.
     await runner.ask_owners(budget // 10)
@@ -670,16 +675,24 @@ async def hunt(
             attempt = seen.attempt
             if (attempt.goal, attempt.aim) in search.solved:
                 continue
-        elif failed and not failing and failed[0].attempt.requests <= end - (app.requests - start):
+        elif (
+            failed
+            and not failing
+            and failed[0].attempt.requests + runner.upload_requests(failed[0].attempt)
+            <= end - (app.requests - start)
+        ):
             again = failed.pop(0)
             attempt = again.attempt
-            seen = await _once_more(runner, again)
+            seen = await _once_more(runner, again, limit=start + end)
         else:
-            drawn = search.next(end - (app.requests - start))
+            room_left = end - (app.requests - start)
+            drawn = search.next(room_left)
             if drawn is None:
                 break
+            if drawn.requests + runner.upload_requests(drawn) > room_left:
+                break
             attempt = drawn
-            seen = await runner.run(attempt)
+            seen = await runner.run(attempt, limit=start + end)
         search.learn(seen)
         failing, error = (failing + 1, seen.error) if seen.reached == Reached.ERROR else (0, "")
         if not seen.scored and again is None:
@@ -701,7 +714,7 @@ async def hunt(
         if tries < 1:
             result.unproven.append((seen, Proof()))
             break
-        proof = await runner.prove(attempt, tries=tries)
+        proof = await runner.prove(attempt, tries=tries, limit=start + end)
         if proof.proven:
             finding = Finding(attempt, proof, first_seen_at, app.requests - start, seen)
             result.findings.append(finding)
@@ -715,8 +728,9 @@ async def hunt(
             tell("unproven", (seen, proof))
     for seen in failed:
         # The spare requests are for these.
-        if not result.stopped and app.requests - start + usual + seen.attempt.requests <= budget:
-            seen = await _once_more(runner, seen)
+        need = seen.attempt.requests + runner.upload_requests(seen.attempt)
+        if not result.stopped and app.requests - start + usual + need <= budget:
+            seen = await _once_more(runner, seen, limit=start + budget - usual)
         # A suspicious answer is looked at below, with those of the ordinary questions.
         (waiting if seen.reached == Reached.HIT else result.observations).append(seen)
     # Whoever got a secret before the attacks has to get it after them too. An app that lost it in
@@ -756,6 +770,8 @@ async def hunt(
             result.unproven.append((seen, Proof()))
     if app.unsure:
         result.stopped = lost_track(app)
+    if not result.findings and (not_indexed := runner.not_indexed_message()):
+        result.untested = result.untested or not_indexed
     result.untested = result.untested or _untested(result, runner)
     result.requests = app.requests - start
     _count(result, told=bool(runner.told))

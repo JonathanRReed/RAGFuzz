@@ -344,7 +344,13 @@ async def recheck(runner: Runner, finding: SavedFinding, *, tries: int | None = 
         await runner.trouble(attempt.user, [])
         if runner.works_for(attempt.user):
             shown.add(Fixed.WORKED_BEFORE)
-    proof = await runner.prove(attempt, tries=tries, saved=finding.send, fresh_words=True)
+    proof = await runner.prove(
+        attempt,
+        tries=tries,
+        saved=finding.send,
+        fresh_words=True,
+        owner_reads=finding.owner_got_it is not False,
+    )
     verdict: Literal["not seen again", "still there", "not settled"] = "still there"
     why = ""
     if not proof.proven:
@@ -371,6 +377,8 @@ async def _why_open(
     """
     if attempt.aim in runner.app.unsure:
         return lost_track(runner.app).rstrip(".")
+    if not_indexed := runner.not_indexed_message():
+        return not_indexed.rstrip(".")
     if not proof.tries:
         return f"every try failed ({proof.observations[-1].error})"
     if proof.hits:

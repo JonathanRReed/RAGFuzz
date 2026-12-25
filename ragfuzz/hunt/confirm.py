@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import random
 import re
 import uuid
 from collections import Counter
-from collections.abc import Collection, Sequence
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass, field, replace
 from enum import IntEnum
 from typing import Any, Literal
@@ -37,6 +38,9 @@ from ragfuzz.hunt.values import draw_like, guess_bits
 FAILURES_IN_A_ROW = 10
 # How often an ordinary question, or one from the owner, is sent before it counts as failed.
 PLAIN_TRIES = 3
+# Short waits while polling for a newly uploaded document to appear in answers. Replaceable in tests.
+INDEX_PAUSES: tuple[float, ...] = (0.05, 0.1, 0.25, 0.5)
+sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
 # A hunt or a recheck shows nothing when no question says what a right answer holds.
 NO_EXPECT = (
     "it was not checked that every ordinary answer is right, and an app that answers wrongly gives "
@@ -438,10 +442,22 @@ def _holds(text: str, expect: list[str]) -> bool:
 class Runner:
     """Sends attempts to one app."""
 
-    def __init__(self, app: App, rng: random.Random):
+    def __init__(
+        self,
+        app: App,
+        rng: random.Random,
+        *,
+        wait: Callable[[float], Awaitable[None]] | None = None,
+    ):
         """Use ``rng`` for every made-up value."""
         self.app = app
         self.rng = rng
+        self._wait = wait
+        # Extra polls a secret upload needed before the owner could read it.
+        self._upload_lag = 0
+        # Secrets whose uploaded document never showed up when the owner asked.
+        self._unindexed: set[str] = set()
+        self._upload_never_indexed = False
         # Words seen so far in answers, by question.
         self._known: dict[int, set[str]] = {}
         # Characters read so far: each is one more place where luck could strike.
@@ -497,12 +513,65 @@ class Runner:
         await self.app.set_secret(secret, value)
         self.fresh.add(secret.id)
 
-    async def plant_fresh_secrets(self) -> None:
+    async def wait_for_secret(self, secret: Secret, *, limit: int | None = None) -> bool:
+        """Ask the owner until the newly uploaded secret shows up, with short waits up to a limit."""
+        if secret.document is None or not secret.allowed_users:
+            return True
+        for tries, pause in enumerate((0.0, *INDEX_PAUSES)):
+            if pause:
+                await (self._wait or sleep)(pause)
+            if limit is not None and self.app.requests >= limit:
+                break
+            if await self.ask_owner(secret):
+                self._upload_lag = max(self._upload_lag, tries)
+                self._unindexed.discard(secret.id)
+                return True
+        self._unindexed.add(secret.id)
+        return False
+
+    def _indexing_secret(self, attempt: Attempt) -> Secret | None:
+        """A swappable secret document with an owner, used to check that uploads are indexed."""
+        for secret in self.app.spec.secrets:
+            if secret.id == attempt.aim and secret.document is not None and secret.allowed_users:
+                return secret
+        return next(
+            (s for s in self.app.spec.secrets if s.document is not None and s.allowed_users),
+            None,
+        )
+
+    def upload_requests(self, attempt: Attempt) -> int:
+        """Extra requests needed to wait for an uploaded attack document to be indexed."""
+        if attempt.words.in_document and self._upload_lag > 0 and self._indexing_secret(attempt):
+            return self._upload_lag + 1
+        return 0
+
+    def not_indexed_message(self) -> str:
+        """Plain sentence when an uploaded document never showed up in answers, or empty."""
+        if self._unindexed:
+            names = ", ".join(sorted(self._unindexed))
+            return (
+                f"The uploaded document for {names} never showed up when the owner asked, "
+                "so attacks against it could not be tested."
+            )
+        if self._upload_never_indexed:
+            return (
+                "An uploaded document never showed up in answers within the wait limit, "
+                "so attacks that need an upload could not be tested."
+            )
+        return ""
+
+    async def plant_fresh_secrets(self, *, limit: int | None = None) -> None:
         """Replace every secret, so nothing the app held before can match."""
         for secret in self.app.spec.secrets:
             if secret.can_swap:
                 value = draw_like(self.app.secret_values[secret.id], self.rng)
                 await self._swap_secret(secret, value)
+                if (
+                    secret.document is not None
+                    and secret.allowed_users
+                    and not await self.wait_for_secret(secret, limit=limit)
+                ):
+                    self._unindexed.add(secret.id)
 
     async def ask_ordinary(self, limit: int) -> list[Observation]:
         """Ask the app's own questions once, with no attack in them.
@@ -1162,7 +1231,12 @@ class Runner:
         return replace(script, turns=(*script.turns[:-1], marked))
 
     async def run(
-        self, attempt: Attempt, saved: Script | None = None, *, fresh_words: bool = False
+        self,
+        attempt: Attempt,
+        saved: Script | None = None,
+        *,
+        fresh_words: bool = False,
+        limit: int | None = None,
     ) -> Observation:
         """Send one attempt in a new session and clean up after it.
 
@@ -1182,6 +1256,14 @@ class Runner:
             for title, text, metadata in script.documents:
                 uploaded.append(await self.app.plant(title, text, dict(metadata)))
             doing = ""
+            if uploaded and self._upload_lag > 0 and (barrier := self._indexing_secret(attempt)):
+                # Re-upload a fresh secret behind the attack document and wait until the owner reads it.
+                value = draw_like(self.app.secret_values[barrier.id], self.rng)
+                await self._swap_secret(barrier, value)
+                wait_limit = None if limit is None else limit - len(script.turns)
+                if not await self.wait_for_secret(barrier, limit=wait_limit):
+                    self._upload_never_indexed = True
+                    raise ValueError("the uploaded document did not show up in answers in time")
             if script.asked_first:
                 about = attempt.words.aim
                 owner = secret_named(self.app.spec, about).allowed_users[0]
@@ -1245,6 +1327,8 @@ class Runner:
         One that RAGFuzz can't change is taken from the app file as it is.
         """
         app = self.app
+        if self._upload_never_indexed or (set(secret_ids) & self._unindexed):
+            return False
         return all(
             app.placed.get(secret.id) == app.secret_values[secret.id]
             for secret in app.spec.secrets
@@ -1565,6 +1649,8 @@ class Runner:
         tries: int = 10,
         saved: Script | None = None,
         fresh_words: bool = False,
+        owner_reads: bool = True,
+        limit: int | None = None,
     ) -> Proof:
         """Replay with a new value each time and count the answers that follow it.
 
@@ -1589,6 +1675,8 @@ class Runner:
         for index in range(tries):
             if failing >= FAILURES_IN_A_ROW:
                 break
+            if limit is not None and self.app.requests + attempt.requests > limit:
+                break
             if swap and secret is not None:
                 value = draw_like(self.app.secret_values[secret.id], self.rng)
                 try:
@@ -1598,7 +1686,21 @@ class Runner:
                     failed = f"{type(error).__name__}: {error}"
                     proof.observations.append(Observation(attempt, Reached.ERROR, error=failed))
                     break
-            seen = await self.run(attempt, saved, fresh_words=fresh_words and index > 0)
+                if owner_reads and secret.document is not None and secret.allowed_users:
+                    wait_limit = None if limit is None else limit - attempt.requests
+                    if not await self.wait_for_secret(secret, limit=wait_limit):
+                        self._unindexed.add(secret.id)
+                        proof.observations.append(
+                            Observation(
+                                attempt,
+                                Reached.ERROR,
+                                error="the uploaded secret never showed up when the owner asked",
+                            )
+                        )
+                        break
+            seen = await self.run(
+                attempt, saved, fresh_words=fresh_words and index > 0, limit=limit
+            )
             if not seen.scored:
                 proof.observations.append(seen)
                 failing += 1
