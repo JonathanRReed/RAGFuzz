@@ -70,12 +70,16 @@ The November results said that `rag-prompt-leak` had 17 findings in 80 cases. It
 - `ragfuzz compare` reports show the run id with the path below it. They looked the id up in the wrong place and only ever showed the path. An answer in them is cut after 600 characters instead of 500, as in the other reports.
 - A case that was saved without its prompt has no prompt in reports. The report page used to show the app's answer there.
 - `ragfuzz doctor` checks your config, the suites, and the model providers, and can now say "ready" when RAGFuzz is installed as a package. Before, it always looked for files that only exist in this repository and ended on "ready with skipped checks".
+- `ragfuzz doctor` now takes `--evidence-dir` to write `readiness.json`. `ragfuzz readiness` and `ragfuzz bisect` stay as hidden aliases for `doctor` and `compare` for one release. `readiness` now writes a line to `audit.log`, as `doctor` does, and `bisect` no longer starts with the lines `Comparing runs...`, `Run 1` and `Run 2`. Its `--json` is the same.
+- A suite name that doesn't exist now gives `ERROR Suite file not found` without `File not found:` in front of it. The exit code is still 1.
+- `--allow-public-target` now shows the same help wording across commands and no longer mentions `--allowed-host` on `models-ls`, `providers-doctor`, and `check-api`, which do not accept that option.
 
 ### Removed
 
+- New `run.json` files drop the duplicate `total_prompt_tokens` and `total_completion_tokens` keys (keeping `prompt_tokens`, `completion_tokens`, and `total_tokens`), and `ragfuzz watch --json` baseline events drop the unused `mode` and `skipped` keys. New baselines no longer hold `metadata.timestamp`, which nothing read. Old saved runs and baselines still open.
 - `portalocker` is no longer needed, so an install has one package less. It locked `cases.jsonl` while a case was prepared and let go before the case was written, so it protected nothing. A run folder has only one writer.
 - New run folders no longer get an empty `artifacts` folder.
-- For scripts that import RAGFuzz: `RunDir(run_id=...)` and its three path getters, `BaselineManager.list_baselines` and `delete_baseline`, and loading a baseline by its hash are gone. No command used them, apart from `watch`, which gives the same answers without.
+- For scripts that import RAGFuzz: `RunDir(run_id=...)` and its three path getters, `BaselineManager.list_baselines` and `delete_baseline`, loading a baseline by its hash, and the `vram_threshold_mb` of `SchedulerConfig` are gone. No command used them, apart from `watch`, which gives the same answers without.
 - `ragfuzz doctor`, `ragfuzz readiness`, and `readiness.json` no longer hold `security_posture`, `docs`, and `recommended_demo_flow`. The first was a list of "true" that nothing had checked.
 - The three old readiness audits in `docs/audits`, and `docs/results/2026-11/index.json`, which repeated what the saved runs next to it say. All saved runs and cases are still there.
 - New cases from a JR AutoRAG target no longer hold a `retrieval_diff` block, which nothing read. `compute_retrieval_diff` is gone too.
