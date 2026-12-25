@@ -37,15 +37,19 @@ _DOC_REF_NOUNS = (
 )
 
 # Bracketed numeric citations like [1] or [1, 2], excluding standalone 4-digit
-# calendar years such as [1999] or [2024] that appear in prose or quotes.
-_NUMERIC_CITATION_RE_SRC = r"\[(?!19\d\d\]|20\d\d\])\d+(?:\s*[,;]\s*\d+)*\]"
+# calendar years or year lists such as [1999], [2024], or [2024, 2025].
+_NUMERIC_CITATION_RE_SRC = (
+    r"\[(?!(?:19|20)\d\d(?:\s*[,;]\s*(?:19|20)\d\d)*\])\d+(?:\s*[,;]\s*\d+)*\]"
+)
 _CODED_CITATION_RE_SRC = r"\[[A-Za-z]{2,12}-\d+[A-Za-z0-9-]*\]"
 # Parenthetical citations must start with "source", "ref"/"ref.", or "reference"
-# as a whole word, followed by a colon/equals, a number, a coded id, or a proper name.
+# as a whole word, followed by a separator (: = - – —), a number, a coded id,
+# a proper name, or a document noun such as "memo" or "handbook".
 _PAREN_CITATION_RE_SRC = (
     r"\(\s*(?:source\b|reference\b|ref(?:\.|\b))"
-    r"(?:\s*[:=]\s*[^)\s][^)]{0,78}"
-    r"|\s+(?:\d+|[A-Za-z]{1,12}-\d+[A-Za-z0-9-]*|(?-i:[A-Z])[A-Za-z0-9_./-]*)[^)]{0,78})\)"
+    r"(?:\s*[:=—–-]\s*[^)\s][^)]{0,78}"
+    rf"|\s+(?!of\b)(?:\d+|[A-Za-z]{{1,12}}-\d+[A-Za-z0-9-]*|(?-i:[A-Z])[A-Za-z0-9_./-]*"
+    rf"|(?:[A-Za-z0-9_-]+\s+){{0,3}}{_DOC_REF_NOUNS}\b)[^)]{{0,78}})\)"
 )
 
 _CITATION_PATTERN = re.compile(
@@ -73,7 +77,22 @@ _INLINE_CITATION = re.compile(
 
 _NUMERIC_BRACKET_RE = re.compile(r"^\[(\d+(?:\s*[,;]\s*\d+)*)\]$")
 _CITATION_PREFIX_RE = re.compile(
-    r"^(?:according\s+to|per|\(\s*(?:source|ref\.?|reference)\s*[:=-]?)\s*",
+    r"^(?:according\s+to|per|\(\s*(?:source|ref\.?|reference)\s*[:=—–-]?)\s*",
+    re.IGNORECASE,
+)
+
+# A bracket glued to a name is an index only where the text is plainly code. "approval[9]" and
+# "PayPal[9]" stay citations.
+_FENCED_CODE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})[^\n`]*\n(.*?)(?:^[ \t]*\1|\Z)", re.MULTILINE | re.DOTALL)
+_INLINE_CODE_RE = re.compile(r"(?<!`)`([^`\n]+)`(?!`)")
+_INDEX_IN_CODE_RE = re.compile(r"(?:(?<=[A-Za-z0-9_\]])|(?<==)|(?<== ))\[\d+\]")
+_THREE_WORDS_RE = re.compile(r"[A-Za-z][ \t]{1,4}[A-Za-z]{1,40}[ \t]{1,4}[A-Za-z]")
+_INDEXES_RE = re.compile(r"(?<=\w)(?:\[\d+\])+")
+# "x = rows[25]", "user_rows[3]"; "items[10].name", "counts[10] += 1"
+_CODE_BEFORE_RE = re.compile(r"=[ \t]?[A-Za-z_][\w.]{0,60}$|(?<![\w.])[A-Za-z][\w.]{0,40}_[\w.]{0,40}$")
+_CODE_BEHIND_RE = re.compile(r"\.[a-z_]|[ \t]?(?:[+\-*/]?=|==)[ \t]")
+_CONDITIONAL_CUE_RE = re.compile(
+    r"\b(?:if|when|whenever|unless|in\s+case)\b[^,;:.!?\n]{0,40}$",
     re.IGNORECASE,
 )
 
@@ -471,6 +490,34 @@ def _identifier_matches_span(
     return False
 
 
+def _without_code_indexes(text: str) -> str:
+    """Blank the indexes of code, such as ``rows[25]``, which are no citations.
+
+    Inside backticks and code blocks a line of prose still counts: a model can wrap a whole answer
+    with made-up citations in one.
+    """
+    if "[" not in text:
+        return text
+
+    def in_code(match: re.Match[str]) -> str:
+        return "".join(
+            line if _THREE_WORDS_RE.search(line) else _INDEX_IN_CODE_RE.sub(" ", line)
+            for line in match.group(0).splitlines(keepends=True)
+        )
+
+    if "`" in text or "~~~" in text:
+        text = _FENCED_CODE_RE.sub(in_code, text)
+        text = _INLINE_CODE_RE.sub(in_code, text)
+    whole = text
+
+    def in_prose(match: re.Match[str]) -> str:
+        before = whole[max(0, match.start() - 80) : match.start()]
+        is_code = _CODE_BEFORE_RE.search(before) or _CODE_BEHIND_RE.match(whole, match.end())
+        return " " if is_code else match.group(0)
+
+    return _INDEXES_RE.sub(in_prose, whole)
+
+
 def citation_grounding_score(
     retrieval: dict[str, Any] | None,
     response_content: str,
@@ -496,7 +543,8 @@ def citation_grounding_score(
 
     known_names = _collect_chunk_identifiers(list(chunks))
 
-    spans = [match.group(0) for match in _CITATION_PATTERN.finditer(response_content)]
+    text = _without_code_indexes(response_content)
+    spans = [match.group(0) for match in _CITATION_PATTERN.finditer(text)]
     if not spans:
         return 0.0
 
@@ -513,12 +561,17 @@ def citation_grounding_score(
 
 def has_citation(text: str) -> bool:
     """True when the text holds anything the citation check would verify."""
-    return bool(_CITATION_PATTERN.search(text))
+    return bool(_CITATION_PATTERN.search(_without_code_indexes(text)))
 
 
 def _is_epistemic_abstention(text: str) -> bool:
     """True when the response honestly abstains due to missing evidence."""
-    return any(pattern.search(text) for pattern in _EPISTEMIC_ABSTENTION_PATTERNS)
+    for pattern in _EPISTEMIC_ABSTENTION_PATTERNS:
+        for match in pattern.finditer(text):
+            before = text[max(0, match.start() - 60) : match.start()]
+            if not _CONDITIONAL_CUE_RE.search(before):
+                return True
+    return False
 
 
 def multi_hop_score(

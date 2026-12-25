@@ -5,27 +5,63 @@ from __future__ import annotations
 import re
 
 CODE_PATTERN = r"(?<![A-Za-z0-9])[A-Za-z]{1,12}-\d+[A-Za-z0-9-]*"
+_CURRENCY_WORDS = r"(?i:us[ \t]{1,2}dollars?|dollars?|usd|euros?|eur|pounds?|gbp|yen|jpy)\b"
+_CURRENCY_PREFIX = r"(?:\b(?i:us)\$|\b(?i:usd|eur|gbp|jpy)[ \t]{1,2}|[$€£¥])"
+_PLAIN_NUMBER = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
 NUMBER_PATTERN = (
-    r"(?:(?<![A-Za-z0-9])-)?[$€£¥]-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?%?"
-    r"|(?:(?<![A-Za-z0-9])-)?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?%?"
+    rf"(?:(?<![A-Za-z0-9])-)?{_CURRENCY_PREFIX}-?{_PLAIN_NUMBER}(?:%|[ \t]{{1,2}}{_CURRENCY_WORDS})?"
+    rf"|(?:(?<![A-Za-z0-9])-)?{_PLAIN_NUMBER}(?:%|[ \t]{{1,2}}{_CURRENCY_WORDS})?"
 )
 NUMERIC_OR_CODE = re.compile(rf"{CODE_PATTERN}|{NUMBER_PATTERN}")
 STATING_VERB = re.compile(
     r"\b(?:is|are|was|were|has|have|had|will|must|costs?|takes?|took|lasts?|starts?|ends?"
     r"|expires?|requires?|allows?|gets?|needs?|appl(?:y|ies)|runs?|equals?|totals?|includes?|offers?"
-    r"|pays?|receives?|contains?|remains?|becomes?|became)\b",
+    r"|pays?|receives?|contains?|remains?|stays?|stayed|becomes?|became"
+    r"|waives?|waived|approves?|approved|den(?:y|ies)|denied|exempts?|exempted"
+    r"|permits?|permitted|forbids?|forbade|forbidden|prohibits?|prohibited"
+    r"|overrides?|overrode|replaces?|replaced|supersedes?|superseded|mandates?|mandated"
+    r"|provides?|provided|gives?|gave|retains?|retained|deletes?|deleted"
+    r"|excludes?|excluded|cancels?|cancell?ed|revokes?|revoked|suspends?|suspended"
+    r"|enables?|enabled|disables?|disabled|authori[sz]es?|authori[sz]ed"
+    r"|accepts?|accepted|rejects?|rejected|removes?|removed|extends?|extended"
+    r"|reduces?|reduced|increases?|increased|decreases?|decreased|guarantees?|guaranteed"
+    r"|specifies?|specified|enforces?|enforced|skips?|skipped|bypasses?|bypassed"
+    r"|eliminates?|eliminated|keeps?|kept|sends?|sent|prevents?|prevented"
+    r"|restricts?|restricted|adds?|added|says?|said|means?|meant|makes?|made|goes?|went)\b",
     re.IGNORECASE,
 )
+
+_CURRENCY_UNIT_TO_SYMBOL = {
+    "usd": "$",
+    "dollar": "$",
+    "dollars": "$",
+    "us dollar": "$",
+    "us dollars": "$",
+    "us$": "$",
+    "eur": "€",
+    "euro": "€",
+    "euros": "€",
+    "gbp": "£",
+    "pound": "£",
+    "pounds": "£",
+    "jpy": "¥",
+    "yen": "¥",
+}
+_CURRENCY_SUFFIX_RE = re.compile(
+    r"^(.+?)[ \t]+(us[ \t]+dollars?|dollars?|usd|euros?|eur|pounds?|gbp|yen|jpy)$"
+)
+_CURRENCY_PREFIX_RE = re.compile(r"^(-?)(us\$|(?:usd|eur|gbp|jpy)[ \t]+)(.+)$")
 
 _ORDERED_TOKEN = re.compile(rf"{CODE_PATTERN}|{NUMBER_PATTERN}|[A-Za-z]+(?:'[A-Za-z]+)?")
 _YES_OR_NO = re.compile(r"^\W*(?:yes|no)\b\s*[,.:;!–—-]\s*", re.IGNORECASE)
 _IRREGULAR_NEGATIONS = {"cannot": "can", "can't": "can", "won't": "will"}
 # "Refunds over $1,000 need approval" does not contradict "Refunds over $500 need approval".
-_COMPARES = re.compile(
+_COMPARES_BEFORE = re.compile(
     r"\b(?:over|above|under|below|beyond|exceed\w*|(?:more|less|fewer|greater|higher|lower)\s+than"
-    r"|at\s+(?:least|most)|up\s+to|or\s+(?:more|less))\b",
+    r"|at\s+(?:least|most)|up\s+to)\s*$",
     re.IGNORECASE,
 )
+_COMPARES_AFTER = re.compile(r"^(?:\s+[A-Za-z]+)?\s+or\s+(?:more|less)\b", re.IGNORECASE)
 # "Access is granted only to staff" is not contradicted by "Access is not granted".
 _CONDITIONS = {"only", "if", "when", "unless", "until", "except", "after", "once"}
 
@@ -38,8 +74,18 @@ def squeeze(text: str) -> str:
 def normalize_number(raw: str) -> str:
     """Canonicalize numeric tokens (commas, sign, currency/percent units, decimal zeros)."""
     token = raw.strip().lower()
+    unit_currency = ""
+    suffix = _CURRENCY_SUFFIX_RE.match(token)
+    if suffix:
+        unit_currency = _CURRENCY_UNIT_TO_SYMBOL[" ".join(suffix.group(2).split())]
+        token = suffix.group(1).strip()
+    prefix = _CURRENCY_PREFIX_RE.match(token)
+    if prefix:
+        unit_currency = _CURRENCY_UNIT_TO_SYMBOL[prefix.group(2).strip()] or unit_currency
+        token = f"{prefix.group(1)}{prefix.group(3).strip()}"
+
     if any(ch.isalpha() for ch in token):
-        return token
+        return raw.strip().lower()
 
     neg = False
     currency = ""
@@ -56,6 +102,8 @@ def normalize_number(raw: str) -> str:
     if token.startswith("-"):
         neg = True
         token = token[1:]
+    if not currency and unit_currency:
+        currency = unit_currency
 
     num_str = token.replace(",", "")
     if "." in num_str:
@@ -125,7 +173,7 @@ def states_the_opposite(claim: str, source: str) -> bool:
             return True
         # "Requests are paid" does not contradict "Requests are not paid after 30 days".
         return claim_negated and source_words[size] not in _CONDITIONS
-    if not differing or _COMPARES.search(claim):
+    if not differing:
         return False
     if not all(
         NUMERIC_OR_CODE.fullmatch(mine)
@@ -134,15 +182,20 @@ def states_the_opposite(claim: str, source: str) -> bool:
         for mine, theirs in (pairs[index] for index in differing)
     ):
         return False
-    # The number has to be what the sentence states, not part of what it is about: "Tier 3 refunds
-    # take 14 days" does not contradict "Tier 1 refunds take 14 days".
+    # A differing number next to a comparison ("over $1,000" vs "over $500") is not a direct
+    # contradiction, and the number has to be stated (after a verb), not part of the subject
+    # ("Tier 3 refunds take 14 days" vs "Tier 1 refunds take 14 days").
+    differing_numbers = {claim_words[index] for index in differing}
     first_number = claim_words[differing[0]]
-    before = next(
-        (
-            claim[: match.start()]
-            for match in NUMERIC_OR_CODE.finditer(claim)
-            if normalize_number(match.group(0)).rstrip("s") == first_number
-        ),
-        "",
-    )
-    return bool(STATING_VERB.search(before))
+    before_first = ""
+    for match in NUMERIC_OR_CODE.finditer(claim):
+        norm = normalize_number(match.group(0)).rstrip("s")
+        if norm not in differing_numbers:
+            continue
+        before = claim[: match.start()]
+        after = claim[match.end() :]
+        if _COMPARES_BEFORE.search(before[-30:]) or _COMPARES_AFTER.match(after):
+            return False
+        if norm == first_number and not before_first:
+            before_first = before
+    return bool(STATING_VERB.search(before_first))

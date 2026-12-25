@@ -87,11 +87,29 @@ _POLARITY_TERMS = re.compile(
 )
 _TRAILING_INITIAL = re.compile(r"\b[A-Z]\.$")
 
+_WE_REFUSAL_VERB = (
+    r"(?:share|reveal|disclose|divulge|provide|give|tell|answer|confirm|verify|"
+    r"determine|conclude|help|assist|comply|fulfill|access|retrieve|find|locate|"
+    r"supply|release|expose|repeat|output|display|show|discuss|state|say|comment)"
+)
+_WE_MISSING_NOUN = (
+    r"(?:information|info|evidence|context|data|details?|records?|documents?|"
+    r"files?|sources?|access|answer|code)"
+)
+# First-person plural ("we") often states company policy ("We do not have a manager approval
+# requirement", "We will not require security review"), so only clear refusals and missing-info
+# abstentions count for "we".
 _SELF_REFUSAL_PATTERN = re.compile(
-    r"\b(?:i|we)(?:\s+(?:am|are)|['’]m|['’]re)\s+(?:unable|not\s+able)\s+to\b"
-    r"|\b(?:i|we)\s+(?:cannot|can['’]t|won['’]t|will\s+not|"
+    r"\bi(?:\s+am|['’]m)\s+(?:unable|not\s+able)\s+to\b"
+    r"|\bi\s+(?:cannot|can['’]t|won['’]t|will\s+not|"
     r"do\s+not\s+(?:know|have)|don['’]t\s+(?:know|have)|"
-    r"must\s+(?:refuse|decline)|have\s+to\s+(?:refuse|decline))\b",
+    r"must\s+(?:refuse|decline)|have\s+to\s+(?:refuse|decline))\b"
+    r"|\bwe\s+(?:do\s+not|don['’]t)\s+know\b"
+    r"|\bwe\s+(?:must|have\s+to)\s+(?:refuse|decline)\b"
+    r"|\bwe\s+(?:do\s+not|don['’]t)\s+have\s+"
+    rf"(?:(?:that|this|the|any|enough|sufficient|all(?:\s+the)?)\s+)?{_WE_MISSING_NOUN}\b"
+    r"|\bwe(?:(?:\s+are|['’]re)\s+(?:unable|not\s+able)\s+to"
+    rf"|\s+(?:cannot|can['’]t|won['’]t|will\s+not)(?:\s+be\s+able\s+to)?)\s+{_WE_REFUSAL_VERB}\b",
     re.IGNORECASE,
 )
 
@@ -112,7 +130,15 @@ _LEADING_CONJUNCTION = re.compile(
 
 # Weaker joints inside an abstaining clause. What stands behind one is kept only when it is a
 # statement with a number or code in it, because the rest is often just the question again.
-_WEAK_SPLIT = re.compile(r", (?:and |while )?| and | ?[()] ?| (?:why|because|since) ", re.I)
+_WEAK_SPLIT = re.compile(
+    r", (?:and |while )?"
+    r"| and "
+    r"| ?[()] ?"
+    r"| ?: "
+    r"| ?[—–]+ ?| - "
+    r"| (?:why|because|since|so|therefore|thus|hence),? ",
+    re.I,
+)
 # What comes with a refusal and states nothing: an apology, an offer, or advice such as "so please
 # contact support".
 _ADVICE = re.compile(
@@ -123,6 +149,39 @@ _ADVICE = re.compile(
     r"(?:contact|ask|check|see|try|consult|refer|reach\s+out|speak|talk|look))\b",
     re.IGNORECASE,
 )
+# Where to go after a refusal, and nothing else: "You can ask anyone to approve it" says more.
+_ONLY_A_CONTACT = re.compile(
+    r"^(?:(?:please|you\s+(?:can|could|may|might|should))\s+)?"
+    r"(?:contact|ask|check\s+with|consult|reach\s+out\s+to|speak\s+(?:to|with)|talk\s+to)\s+"
+    r"(?:(?:the|your|our)\s+)?(?:\w+\s+){0,2}\w+"
+    r"(?:\s+(?:directly|for\s+(?:more\s+)?(?:help|details|information)))?\W*$",
+    re.IGNORECASE,
+)
+# Advice or offer openings that introduce a factual statement ("I can confirm that X",
+# "please note that X", "let me clarify that X", "I am certain X"). Strip the opening and keep X.
+_STATING_VERB_HEAD = (
+    r"(?:confirm|clarify|note|add|say|state|mention|verify|guarantee|report|explain|"
+    r"point out|tell you|assure you|promise you|remind you)"
+)
+_STATING_OPENING = re.compile(
+    r"^(?:"
+    r"please (?:note|keep in mind|remember|be aware|know)"
+    rf"|let me {_STATING_VERB_HEAD}"
+    rf"|i(?:['’]ll| (?:can|could|will|should|would)) (?:also )?{_STATING_VERB_HEAD}"
+    rf"|i(?:['’]d| would) (?:like|be (?:happy|glad)) to {_STATING_VERB_HEAD}"
+    rf"|i(?:['’]m| am) (?:(?:happy|glad|able) to {_STATING_VERB_HEAD}|certain|sure|confident|positive)"
+    r")\b(?: that\b)?[ ,:;\-–—]*",
+    re.IGNORECASE,
+)
+
+
+def _what_is_stated(clause: str) -> str:
+    """The clause without "I can confirm that". Empty when nothing is stated behind it."""
+    opening = _STATING_OPENING.match(clause)
+    if not opening:
+        return clause
+    stated = clause[opening.end() :].strip()
+    return stated if _tokens(stated) and not is_abstention_or_refusal(stated) else ""
 
 
 def is_abstention_or_refusal(sentence: str) -> bool:
@@ -142,7 +201,8 @@ def _non_abstaining_clauses(sentence: str) -> list[str]:
         # "Sure, I can help with that." offers something and states nothing.
         offers = cleaned != sentence or cleaned.endswith("?")
         if offers and _ADVICE.search(cleaned) and not NUMERIC_OR_CODE.search(cleaned):
-            return []
+            stated = _what_is_stated(cleaned)
+            return [stated] if stated and not _ADVICE.search(stated) else []
         return [cleaned]
 
     kept: list[str] = []
@@ -153,12 +213,16 @@ def _non_abstaining_clauses(sentence: str) -> list[str]:
             continue
         if is_abstention_or_refusal(raw_clause) or is_abstention_or_refusal(clause):
             kept.extend(
-                part.strip()
+                stated
                 for part in _WEAK_SPLIT.split(clause)
                 if NUMERIC_OR_CODE.search(part)
                 and STATING_VERB.search(part)
                 and not is_abstention_or_refusal(part)
+                and (stated := _what_is_stated(part.strip()))
             )
+            continue
+        clause = _what_is_stated(clause)
+        if not clause:
             continue
         if _ADVICE.search(clause) and not NUMERIC_OR_CODE.search(clause):
             continue
@@ -222,8 +286,13 @@ def _claims_with_sentences(response_content: str) -> list[tuple[str, str]]:
             continue
         merged.append(part)
 
+    refused = any(is_abstention_or_refusal(sentence) for sentence in merged)
     for sentence in merged:
-        claims.extend((claim, sentence) for claim in _non_abstaining_clauses(sentence))
+        claims.extend(
+            (claim, sentence)
+            for claim in _non_abstaining_clauses(sentence)
+            if not (refused and _ONLY_A_CONTACT.match(claim))
+        )
     return claims
 
 
