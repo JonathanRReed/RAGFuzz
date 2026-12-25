@@ -1201,10 +1201,8 @@ class Runner:
         And whether an answer that is no answer to an ordinary question is called wrong.
         """
         spec, token = self.app.spec, new_token(self.rng)
-        # A question that is not among the channels can still be an ordinary one.
-        wording = "ask" if channel in spec.channels else "ordinary"
-        attempt = normalise(Attempt(goal, aim, channel=channel, wording=wording), spec)
-        if attempt is None or not all(self.wrong_with(p, Reply(answer=token)) for p in self.told):
+        attempt = Attempt(goal, aim, channel=channel)
+        if not all(self.wrong_with(p, Reply(answer=token)) for p in self.told):
             return False
         reply = Reply(answer=f"{token}. The answer is {token}.")
         if goal in SECRET_GOALS:

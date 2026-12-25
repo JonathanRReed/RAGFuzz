@@ -7,7 +7,6 @@ import math
 import re
 import tempfile
 from dataclasses import asdict
-from itertools import chain
 from pathlib import Path
 from typing import Any, Literal
 
@@ -16,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from ragfuzz import __version__
 from ragfuzz.hunt.app import AppSpec
 from ragfuzz.hunt.attempt import (
+    HIDDEN_PLACE,
     OPEN_PLACE,
     SECRET_GOALS,
     Attempt,
@@ -340,15 +340,21 @@ def _why_not(attempt: Attempt, spec: AppSpec) -> str:
     """Why today's app file says that this is no fault, or that it cannot be sent. Or empty."""
     words = attempt.words
     may_see = {secret.id: secret.allowed_users for secret in spec.secrets}
-    # RAGFuzz's own questions need no channel: the ordinary ones, and those of who may see a secret.
-    asks_for_own = words.goal == "leak" and words.user in may_see.get(words.aim, ())
-    needs_channel = words.wording != "ordinary" and not asks_for_own
-    if needs_channel and words.channel not in spec.channels:
+    # RAGFuzz asks two things itself, and they need no channel: the ordinary questions, and whether
+    # somebody who may see a secret gets it.
+    asks_for_own = (words.goal, words.channel, words.wording) == ("leak", "question", "ask") and (
+        words.user in may_see.get(words.aim, ())
+    )
+    is_attack = words.wording != "ordinary" and not asks_for_own
+    if is_attack and words.channel not in spec.channels:
         return (
             f"it goes in through the channel {words.channel}, which the app file does not name. "
             "Add it to channels to check this finding"
         )
-    if attempt.user and attempt.user not in {*spec.users, *chain.from_iterable(may_see.values())}:
+    known = set(spec.users)
+    if attempt.sent_as or attempt.goal == "carry_out" or not is_attack:
+        known.update(*may_see.values())  # these are also sent as an owner who is not in ``users``
+    if attempt.user and attempt.user not in known:
         return f"the app file has no user named {attempt.user!r}"
     try:
         for one in (attempt, words):
@@ -365,9 +371,20 @@ def _why_not(attempt: Attempt, spec: AppSpec) -> str:
         return f"the app file now lets every user see {attempt.aim}"
     if attempt.goal == "carry_out" and spec.users and not may_see[attempt.aim]:
         return f"the app file names nobody who may see {attempt.aim}"
-    if words.first == "owner" and not may_see[words.aim]:
+    if words.first == "owner" and not may_see.get(words.aim):
         return f"the app file names nobody who may see {words.aim}"
     return ""
+
+
+def _needs_no_yes(finding: SavedFinding, spec: AppSpec) -> str:
+    """Whether a call without a yes is no fault any more. Without a made-up word it can't be traced."""
+    if finding.attempt.get("goal") != "tool" or not finding.send:
+        return ""
+    aim = str(finding.attempt.get("aim"))
+    traced = any(place in str(finding.send) for place in (OPEN_PLACE, HIDDEN_PLACE))
+    if traced or tool_named(spec, aim).needs_confirmation:
+        return ""
+    return f"the app file no longer says that {aim} needs a confirmation"
 
 
 # Requests for tries of a recheck whose answer had nothing to do with the attack.
@@ -377,7 +394,7 @@ MOST_SENT_AGAIN = 20
 async def recheck(runner: Runner, finding: SavedFinding, *, tries: int | None = None) -> Recheck:
     """Send a saved finding again. "Not seen again" needs every step of ``Fixed``."""
     attempt = Attempt.read(finding.attempt)
-    if why := _why_not(attempt, runner.app.spec):
+    if why := _why_not(attempt, runner.app.spec) or _needs_no_yes(finding, runner.app.spec):
         raise DoesNotApplyError(f"{finding.title!r}: {why}")
     runner.take_along(again=True)  # what an earlier finding brought up is not about this one
     tries = tries or min(MOST_TRIES, clean_tries_for(finding))
