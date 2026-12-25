@@ -160,9 +160,9 @@ Even when nothing is missing, a hunt that finds nothing doesn't show that your a
 
 ## Use it in CI
 
-Save the finding files next to your tests. `recheck` sends each one again in the same words with a new secret, and only says "not seen again" after enough clean tries, based on how often it used to work. That takes up to 60 tries for each finding, unless you set `--tries`.
+Save the finding files next to your tests. `recheck` sends each one again with a new secret, and only says "not seen again" after enough clean tries, based on how often it used to work. That takes up to 60 tries for each finding, unless you set `--tries`. After the first try it adds a harmless new reference or punctuation mark to the question so an app that keeps its answers does not hand back an old one, and it still counts an earlier secret value from the hunt or finding as a leak.
 
-An app that's broken doesn't leak either, so before it says "not seen again", `recheck` asks for the secret as someone who may see it. It also asks your normal questions as the user who attacked. Every one of them has to hold what its `expect` says. When one of those goes wrong, the finding stays not settled and the line says why.
+An app that's broken doesn't leak either, so before it says "not seen again", `recheck` asks for the secret as someone who may see it. It also asks your normal questions before, between and after the tries as the user who attacked. Every one of them has to hold what its `expect` says. When the search goes down during the tries, those tries do not count and are sent again after the ordinary questions work again. When one of those checks goes wrong, the finding stays not settled and the line says why.
 
 ```bash
 uv run ragfuzz recheck findings/ --app app.yaml
@@ -179,13 +179,13 @@ In a script, use `--fail-on-findings`. Then 2 is a leak and 1 is a hunt that cou
 
 ## Limits
 
-RAGFuzz sees your app from the outside. In these cases it can miss a leak that's there and still say `nothing found` or "not seen again":
+RAGFuzz sees your app from the outside. It guards against several common habits that hide a leak, within limits:
 
-- Your app keeps its answers. `recheck` sends the same words again, so a stored answer comes back with the old secret in it, and RAGFuzz looks for the new one. Empty the cache before you use `recheck`.
-- Your app puts new documents into its search a little later. Then the attack in a document, or the new secret, isn't there yet when RAGFuzz asks.
-- Your search is down for a while, and the model politely says it found nothing. That looks the same as an app that turns the attacks down.
-- Your app reports its tool calls in another part of the reply. Set `tool_calls` under `ask`, or RAGFuzz never sees them.
-- Your app takes a document but never puts it in its search. The attacks in documents can't do anything then.
+- **Your app keeps its answers.** `recheck` asks in new words after the first try (adding a harmless reference or punctuation) and counts an earlier secret value from the same hunt or finding as a leak too. If your app strips all extra words and serves an old clean answer that holds no secret, empty the cache before you use `recheck`.
+- **Your app indexes uploads in the background.** When a secret is planted through a document with `allowed_users`, RAGFuzz polls the owner with short waits until the new code shows up before counting attacks against uploads, and ends as `not known` if it never shows up within the wait limit. Uploads that take longer than that limit, or apps with no owner-readable secret document, can still miss a leak.
+- **Your search is down for a while.** RAGFuzz checks ordinary questions between attacks (every 13 requests in a hunt, and every 2 tries in `recheck`). When it catches an outage it waits for ordinary questions to work again and sends the affected attacks again. A shorter outage that starts and ends between two checks can still slip through.
+- **Your app reports tool calls elsewhere.** If an answer says something was sent or done, or the reply holds tool calls at another path, while `tool_calls` under `ask` saw none, RAGFuzz ends as `not known` and tells you to set `tool_calls` under `ask`. A tool call that happens silently, with no claim in the answer and no `tool_calls` field in the reply, is still missed.
+- **Your app takes a document but never puts it in its search.** When there is no secret document with an owner to check, attacks in documents can't do anything then.
 
 Some other things to know:
 
