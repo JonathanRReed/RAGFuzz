@@ -72,7 +72,9 @@ _VERCEL_4_NAMES = {
     "h": "source",
 }
 # Server-sent events from a server that does not say what it sends, as FastAPI does by default.
-_UNNAMED_EVENTS = re.compile(r"(?:(?:event|id|retry):.*\r?\n|:.*\r?\n)*data:(?s:.*)\n\r?\n")
+# The dot takes in the "\r" before a line break. Naming it as well gives each line two ways to match,
+# and the time then doubles with every line.
+_UNNAMED_EVENTS = re.compile(r"(?:(?:event|id|retry)?:.*\n)*data:(?s:.*)\n\r?\n")
 # The name of an event, its text as sent, and what it holds.
 _Event = tuple[str, str, Any]
 
@@ -331,7 +333,8 @@ def pick(data: Any, path: str | None) -> Any:
         if value is None:
             value = _follow({name: item}, path)
         if value is not None:
-            found = [*(found or []), *(value if isinstance(value, list) else [value])]
+            found = [] if found is None else found
+            found.extend(value if isinstance(value, list) else [value])
     return found
 
 
