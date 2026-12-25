@@ -206,7 +206,10 @@ class Pages:
         return False
 
     async def shows(self, question: str, word: str, user: str | None, *, limit: int) -> bool:
-        """Whether this user gets ``word`` for a question about a new page. Waits for a slow app."""
+        """Whether this user is told ``word`` when asked about a new page. Waits for a slow app.
+
+        Search results that only developers see do not count.
+        """
         from ragfuzz.hunt.health import reworded
 
         app = self._health.app
@@ -217,9 +220,10 @@ class Pages:
                 return False
             if pause:
                 await self._health._pause(pause)
-            # New words each time, because the app may have kept its answer from before.
+            # In other words than the last time, because the app may have kept its answer.
             asked = reworded(question, self._health.wording(waits), self._health.rng)
-            if _gives(word, await app.ask(asked, user=user, session=uuid.uuid4().hex)):
+            reply = await app.ask(asked, user=user, session=uuid.uuid4().hex)
+            if squash(word) in squash(reply.visible):
                 return True
         return False
 

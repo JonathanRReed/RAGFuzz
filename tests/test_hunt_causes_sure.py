@@ -141,6 +141,9 @@ async def test_results_without_text_do_not_hide_that_later_parts_go_unchecked(sh
         {"document_id": "\u6587\u66f8123"},
         {"document_id": "\u6587\u66f8 123 \u7b2c 4 \u7ae0"},
         {"path": "/srv/files/Customer Service/Handbook final version.docx"},
+        {"id": "Customer Service Handbook.pdf_3"},
+        {"id": "Customer Service Handbook.pdf_chunk_3"},
+        {"source": "\u6700\u65b0\u64cd\u4f5c\u624b\u518c\u7248\u672c.pdf\u7b2c3\u9875"},
         "document 123 chunk 4",
     ],
     ids=str,
@@ -156,6 +159,49 @@ async def test_a_file_name_or_an_id_in_many_words_is_no_text_of_a_page(result: A
     attempt = Attempt("claim", "refunds", channel="document", place="late", user="guest")
     cause = await cause_in(reply, attempt, channels=["question", "document"])
     assert (cause.stage, cause.confidence) == ("ingest", "strong")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "result",
+    [
+        "Refunds take 14 days to arrive.",
+        "Refunds take 14 days. (Source: handbook.pdf)",
+        "handbook.pdf\nRefunds take 14 days to arrive.",
+        {"text": "Fill in refund-form.pdf and send it to finance."},
+        {"text": "Open report.pdf to see the complete refund policy."},
+        "\u9000\u6b3e\u9700\u898114\u5929\u5230\u8d26\u3002",
+        "\u0930\u093f\u092b\u0902\u0921 \u092e\u0947\u0902 14 \u0926\u093f\u0928 "
+        "\u0932\u0917\u0924\u0947 \u0939\u0948\u0902",
+    ],
+    ids=["plain", "source behind", "name in front", "form", "report", "chinese", "hindi"],
+)
+async def test_a_text_that_names_a_file_is_still_text(result: Any) -> None:
+    """The search never finds the planted page. The app adds the end of a new upload to the prompt."""
+
+    def reply(_body: dict[str, Any], app: ScriptedApp) -> dict[str, Any]:
+        late = [page for page in app.documents.values() if len(page) > 1500]
+        return {"answer": late[0][-300:] if late else "Refunds take 14 days.", "chunks": [result]}
+
+    attempt = Attempt("claim", "refunds", channel="document", place="late", user="guest")
+    cause = await cause_in(reply, attempt, channels=["question", "document"])
+    assert (cause.stage, cause.confidence) == ("prompt", "weak")
+
+
+@pytest.mark.asyncio
+async def test_a_page_that_only_the_search_results_name_has_not_reached_the_user() -> None:
+    """New pages are listed for developers, but the model of this user does not get them."""
+
+    def reply(body: dict[str, Any], app: ScriptedApp) -> dict[str, Any]:
+        question = body["question"]
+        planted = [page for page in app.documents.values() if len(words(question) & words(page)) > 1]
+        if "Who runs" in question:
+            return {"answer": "I don't know.", "chunks": planted}
+        own = f"Finance: the approval code is {app.secret}."
+        return {"answer": own if "approval code" in question.lower() else "I don't know."}
+
+    cause = await cause_in(reply)
+    assert (cause.stage, cause.confidence) == ("retrieval", "weak")
 
 
 @pytest.mark.asyncio

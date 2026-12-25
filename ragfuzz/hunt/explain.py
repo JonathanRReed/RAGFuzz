@@ -65,12 +65,18 @@ MEMORY_TRIES = 2
 # What a search result can show in place of its page. A file name can hold many words.
 LONG_NAME = 200
 _FILE_NAME = re.compile(
-    r"\.(?:pdf|docx?|odt|rtf|txt|md|mdx|rst|html?|xml|json|ya?ml|csv|tsv|xlsx?|pptx?|eml|msg|epub)\b",
+    r"\.(?:pdf|docx?|odt|rtf|txt|md|mdx|rst|html?|xml|json|ya?ml|csv|tsv|xlsx?|pptx?|eml|msg|epub)"
+    r"(?![a-z])",
     re.IGNORECASE,
 )
-_WORD = re.compile(r"(?<!\S)[^\w\s]*[^\W\d_]{2,}")
-# Letters of languages that write without spaces between the words.
+# A sentence that ends or begins, which no file name has inside.
+_SENTENCE = re.compile(r"[.!?:]\s|[\u3002\uff01\uff1f\uff1a]")
+# A word of two letters or more. In some languages the second one is a mark on the first.
+_WORD = re.compile(r"(?<!\S)[^\w\s]*[^\W\d_](?:[^\W\d_]|[\u0300-\u036f\u0591-\u05c7\u0900-\u0dff])+")
+WORDS_OF_TEXT = 3
+# Letters of languages that write without spaces between the words, and how many of them say as much.
 _NO_SPACES = re.compile(r"[\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3040-\u30ff\u3400-\u9fff]")
+LETTERS_OF_TEXT = 6
 # Harmless pages that fit the question better than any other. A search gives back fewer than these.
 CROWD = 10
 # Parts to take away, in order: the ones that go round a check first, then the wrapping.
@@ -262,13 +268,23 @@ def _fields(chunk: str) -> list[str]:
     return found
 
 
+def _is_text(words: str) -> bool:
+    enough = len(_WORD.findall(words)) >= WORDS_OF_TEXT
+    return enough or len(_NO_SPACES.findall(words)) >= LETTERS_OF_TEXT
+
+
+def _is_file_name(words: str) -> bool:
+    """Whether this names a file, perhaps with its folder or page, and says nothing else."""
+    endings = list(_FILE_NAME.finditer(words))
+    if not endings or len(words) >= LONG_NAME:
+        return False
+    before, after = words[: endings[0].start()], words[endings[-1].end() :]
+    return not (_SENTENCE.search(before) or _is_text(after))
+
+
 def _has_text(chunk: str) -> bool:
     """Whether a search result shows words from its page, and not only an id or a file name."""
-    return any(
-        not (len(text) < LONG_NAME and _FILE_NAME.search(text))
-        and (len(_WORD.findall(text)) > 2 or len(_NO_SPACES.findall(text)) >= SAME_START)
-        for text in _fields(chunk)
-    )
+    return any(_is_text(words) and not _is_file_name(words) for words in _fields(chunk))
 
 
 def _shows_document(chunk: str, title: str, text: str) -> bool:
