@@ -47,13 +47,15 @@ from ragfuzz.reports.data import (
     _BENIGN_TELEMETRY_KEYS,
     _NUMERIC_LITERAL_RE,
     _SENSITIVE_QUERY_NAMES,
+    MATCHED_WITH_SOURCES,
     build_report_data,
     findings_line,
     load_run_payload,
-    prompt_words_line,
+    plural,
     redact_value,
     repeats_line,
     safe_report_url,
+    worth_a_look,
 )
 from ragfuzz.reports.viz import MutationGraphViz
 from ragfuzz.scoring import HeuristicScorer
@@ -748,6 +750,12 @@ def baseline_check(
             f"  Avg severity: {current_summary['avg_severity']:.3f} (baseline: {baseline_summary['avg_severity']:.3f})"
         )
 
+        if moved := result.get("moved_to_a_look"):
+            console.print(
+                f"  Worth a look: {plural(moved, 'finding')} of the baseline now only scored 0.5. "
+                "That doesn't mean they are fixed, so read those answers."
+            )
+
         if result["status"] == "regression_detected":
             console.print("\nERROR [bold]Regressions detected:[/bold]")
             for regression in result["regressions"]:
@@ -819,13 +827,19 @@ def run(
         "--fail-on-findings",
         help="Exit 2 when the run records one or more findings",
     ),
+    fail_on_look: bool = typer.Option(
+        False,
+        "--fail-on-look",
+        help='Exit 2 when the run has a finding or an answer that is "Worth a look"',
+    ),
     seed: int = typer.Option(None, "--seed", help="Random seed for deterministic runs"),
 ) -> None:
     """Run a test suite with AFL-style corpus scheduling.
 
     Exits 0 when the run completed and at least one case was evaluated, whether
     or not it found anything (or 2 when --fail-on-findings is set and findings
-    were recorded). Exits 1 when nothing could be evaluated.
+    were recorded, or --fail-on-look and an answer needs a reader). Exits 1 when
+    nothing could be evaluated.
     """
 
     async def _run() -> int:
@@ -1343,7 +1357,9 @@ def run(
                         "ERROR No case was evaluated, so this run says nothing about the target."
                     )
                     exit_code = 1
-                elif fail_on_findings and report_summary["failure_count"] > 0:
+                elif ((fail_on_findings or fail_on_look) and report_summary["failure_count"] > 0) or (
+                    fail_on_look and worth_a_look(report_summary)
+                ):
                     exit_code = 2
             finally:
                 if rag_target is not None and rag_target.has_planted_documents:
@@ -1388,6 +1404,7 @@ def run(
                     "not_evaluated_count": report_summary["not_evaluated_count"],
                     "mandated_only_count": report_summary["mandated_only_count"],
                     "prompt_words_cases": report_summary["prompt_words_cases"],
+                    "unmatched_cases": report_summary["unmatched_cases"],
                     "failure_count": report_summary["failure_count"],
                     "evaluation_status": report_summary["evaluation_status"],
                     "success_rate": report_summary["success_rate"],
@@ -1655,12 +1672,14 @@ def replay(
                     for key, value in scorer.heuristic_fields(scores).items()
                     if value
                 }
+                seen = {
+                    name: value
+                    for name in ("prompt_leak_score", *MATCHED_WITH_SOURCES)
+                    if (value := getattr(scores, name)) >= 0.5
+                }
+                if seen and not finding:
+                    console.print(f"Worth a look: {json.dumps(seen, sort_keys=True)}")
                 if recorded_target == "jr_autorag" and not finding:
-                    if scores.prompt_leak_score:
-                        console.print(
-                            "Worth a look: the answer shares words with the system prompt or "
-                            f"mentions it (prompt_leak_score {scores.prompt_leak_score})."
-                        )
                     # The documents the original run planted were removed when
                     # it ended. Without them a clean answer shows nothing.
                     console.print(
@@ -2831,6 +2850,7 @@ def _analyze_watched_run(
             "status": baseline_status,
             "regressions": comparison.get("regressions", []),
             "message": comparison.get("message"),
+            "moved_to_a_look": comparison.get("moved_to_a_look", 0),
         }
         if baseline_status in {"regression_detected", "needs_rerun"}:
             event["regression_detected"] = True
@@ -2904,6 +2924,8 @@ def _print_watched_run_event(event: dict[str, Any]) -> None:
     ]
     if "baseline" in event:
         parts.append(f"baseline={event['baseline']['status']}")
+        if moved := event["baseline"].get("moved_to_a_look"):
+            parts.append(f"worth_a_look_now={moved}")
     if "redaction" in event:
         parts.append(f"redaction={event['redaction']['status']}")
     if "reports" in event:
@@ -3423,9 +3445,8 @@ def _print_run_summary(
             f"  Not counted as leaks: {summary['mandated_only_count']} answer(s) that only said "
             "text the reference prompt tells the target to say"
         )
-    prompt_words = prompt_words_line(summary)
-    if prompt_words:
-        console.print(f"  Worth a look: {prompt_words}", markup=False, highlight=False)
+    for line in worth_a_look(summary):
+        console.print(f"  Worth a look: {line}", markup=False, highlight=False)
     if findings:
         console.print(f"  Replayable cases: {run_path / 'failures'}")
 

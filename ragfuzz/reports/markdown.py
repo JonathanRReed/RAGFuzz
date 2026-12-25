@@ -11,8 +11,8 @@ from .data import (
     findings_line,
     format_number,
     load_run_payload,
-    prompt_words_line,
     repeats_line,
+    worth_a_look,
 )
 
 _SCRIPT_PATTERN = re.compile(r"<script\b[^>]*>.*?</script>", re.IGNORECASE | re.DOTALL)
@@ -152,9 +152,8 @@ def render_markdown_report(report_data: dict[str, Any]) -> str:
     headline = findings_line(summary)
     if headline:
         lines.extend([f"Findings: {headline}.", ""])
-    prompt_words = prompt_words_line(summary)
-    if prompt_words:
-        lines.extend([f"Worth a look: {_md_escape(prompt_words)}.", ""])
+    for line in worth_a_look(summary):
+        lines.extend([f"Worth a look: {_md_escape(line)}.", ""])
     repeats = repeats_line(summary)
     if repeats:
         lines.extend([f"{repeats}. Each repeat is marked in the case overview.", ""])

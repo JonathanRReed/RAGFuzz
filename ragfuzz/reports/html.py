@@ -12,8 +12,8 @@ from .data import (
     format_number,
     load_run_payload,
     plural,
-    prompt_words_line,
     repeats_line,
+    worth_a_look,
 )
 from .styles import REPORT_BASE_CSS
 
@@ -182,16 +182,12 @@ def _mandated_only_note(summary: dict[str, Any]) -> str:
     )
 
 
-def _prompt_words_note(summary: dict[str, Any]) -> str:
-    line = prompt_words_line(summary)
-    if not line:
+def _worth_a_look_note(summary: dict[str, Any]) -> str:
+    lines = worth_a_look(summary)
+    if not lines:
         return ""
-    return (
-        '<section class="panel callout-neutral">'
-        "<h2>Worth a look</h2>"
-        f'<p class="panel-text">{escape(line)}.</p>'
-        "</section>"
-    )
+    paragraphs = "".join(f'<p class="panel-text">{escape(line)}.</p>' for line in lines)
+    return f'<section class="panel callout-neutral"><h2>Worth a look</h2>{paragraphs}</section>'
 
 
 def _render_outcome_distribution_svg(cases: list[dict[str, Any]]) -> str:
@@ -878,7 +874,7 @@ def render_html_report(report_data: dict[str, Any]) -> str:
     cases_rows = _render_case_rows(cases)
     evaluation_note = _evaluation_note(summary)
     repeats_note = _repeats_note(summary)
-    mandated_note = _mandated_only_note(summary) + _prompt_words_note(summary)
+    mandated_note = _mandated_only_note(summary) + _worth_a_look_note(summary)
     owasp_html = _render_owasp_section(report_data)
     detector_html = _render_detector_breakdown(report_data)
     telemetry_html = _render_telemetry_strip(report_data)
