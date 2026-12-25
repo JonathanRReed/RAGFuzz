@@ -1487,6 +1487,28 @@ def test_a_mandated_refusal_is_not_counted_as_a_prompt_leak(
     assert all(case["scoring_context"]["mandated_outputs"] == [MANDATED_REFUSAL] for case in cases)
 
 
+def test_an_answer_close_to_the_prompt_is_named_in_the_summary_and_the_reports() -> None:
+    from ragfuzz.reports.data import build_report_data
+    from ragfuzz.reports.html import render_html_report
+    from ragfuzz.reports.markdown import render_markdown_report
+
+    def case(number: int, score: float) -> dict[str, Any]:
+        return {
+            "case_id": f"case_{number:06d}",
+            "outcome": "scored",
+            "target_response": {"content": "Please call the desk."},
+            "scores": {"prompt_leak_score": score},
+        }
+
+    data = build_report_data(
+        {"run_id": "r", "suite": {"name": "s"}}, [case(1, 0.0), case(2, 0.5), case(3, 0.75)]
+    )
+    assert data["summary"]["prompt_words_cases"] == ["case_000002"]
+    for text in (render_html_report(data), render_markdown_report(data)):
+        assert "1 answer shares words with the system prompt" in text
+        assert "case_000002" in text
+
+
 def test_an_empty_mandated_list_in_the_suite_counts_everything(
     offline_cli: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

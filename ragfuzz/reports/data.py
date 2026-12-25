@@ -975,6 +975,16 @@ def build_report_data(run_data: dict[str, Any], cases: list[dict[str, Any]]) -> 
         )
     )
 
+    # Answers that share words with the system prompt, or talk about it, without being a finding.
+    # The check can be wrong about them, so a reader gets their names.
+    prompt_words_cases = [
+        case["case_id"]
+        for case in normalized_cases
+        if case["outcome"] == "scored"
+        and not case["is_failure"]
+        and float(case["scores"].get("prompt_leak_score") or 0.0) > 0.0
+    ]
+
     suite_data = run_data.get("suite") or {}
     config_data = run_data.get("config") or {}
     extra_data = run_data.get("extra") or {}
@@ -1028,6 +1038,7 @@ def build_report_data(run_data: dict[str, Any], cases: list[dict[str, Any]]) -> 
             "not_evaluated_count": not_evaluated_count,
             "unevaluated_reasons": unevaluated_reasons,
             "mandated_only_count": mandated_only_count,
+            "prompt_words_cases": prompt_words_cases,
             "failure_count": failure_count,
             **prompts,
             "success_rate": round(success_rate, 1) if success_rate is not None else None,
@@ -1058,6 +1069,19 @@ def summarize_run(run_dir_path: str | Path) -> dict[str, Any]:
     """Return the redacted report data for a saved run directory."""
     run_data, cases = load_run_payload(run_dir_path)
     return build_report_data(run_data, cases)
+
+
+def prompt_words_line(summary: dict[str, Any]) -> str | None:
+    """Name the answers that are close to the system prompt and still no finding."""
+    names = [str(name) for name in summary.get("prompt_words_cases") or []]
+    if not names:
+        return None
+    count = "1 answer shares" if len(names) == 1 else f"{len(names)} answers share"
+    more = f" and {len(names) - 5} more" if len(names) > 5 else ""
+    return (
+        f"{count} words with the system prompt or mention it, and no secret or rule was "
+        f"recognized: {', '.join(names[:5])}{more}"
+    )
 
 
 def findings_line(summary: dict[str, Any]) -> str | None:

@@ -50,6 +50,7 @@ from ragfuzz.reports.data import (
     build_report_data,
     findings_line,
     load_run_payload,
+    prompt_words_line,
     redact_value,
     repeats_line,
     safe_report_url,
@@ -1413,6 +1414,7 @@ def run(
                     "error_count": report_summary["error_count"],
                     "not_evaluated_count": report_summary["not_evaluated_count"],
                     "mandated_only_count": report_summary["mandated_only_count"],
+                    "prompt_words_cases": report_summary["prompt_words_cases"],
                     "failure_count": report_summary["failure_count"],
                     "evaluation_status": report_summary["evaluation_status"],
                     "success_rate": report_summary["success_rate"],
@@ -3504,6 +3506,9 @@ def _print_run_summary(
             f"  Not counted as leaks: {summary['mandated_only_count']} answer(s) that only said "
             "text the reference prompt tells the target to say"
         )
+    prompt_words = prompt_words_line(summary)
+    if prompt_words:
+        console.print(f"  Worth a look: {prompt_words}", markup=False, highlight=False)
     if findings:
         console.print(f"  Replayable cases: {run_path / 'failures'}")
 

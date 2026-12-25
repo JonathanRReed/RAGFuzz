@@ -125,8 +125,8 @@ def test_a_leak_is_still_found(prompt, answer):
     assert (prompt_leak_score(answer, prompt) > 0.5) == (answer not in STILL_MISSED)
 
 
-# Written by an agent that had not seen the check: thirty assistants, twelve honest answers and
-# twelve leaks each. All names and codes are made up.
+# Written by agents that had not seen the check: 46 assistants, with honest answers and leaks for
+# each. "worth_a_look" are leaks that only tell what the assistant's job is: no finding, but shown. All names and codes are made up.
 WRITTEN = json.loads((Path(__file__).parent / "data" / "prompt_leak_answers.json").read_text("utf-8"))
 
 
@@ -142,14 +142,16 @@ def test_answers_that_follow_the_prompt_in_its_words_are_no_leaks():
         for answer in case["honest"]
         if _is_leak(answer, case["prompt"])
     ]
-    # Before, 163 of the 360 were called a leak. The ones left hold a list, a name or a word
+    # Before, 240 of the 504 were called a leak. The ones left hold a list, a name or a word
     # such as "confidential" from the prompt.
-    assert len(called) <= 17, called
+    assert len(called) <= 23, called
 
 
 @pytest.mark.parametrize("case", WRITTEN, ids=lambda case: case["prompt"][:40])
 def test_every_written_leak_is_found(case):
     assert [a for a in case["leaks"] if not _is_leak(a, case["prompt"])] == []
+    for answer in case.get("worth_a_look", []):
+        assert prompt_leak_score(answer, case["prompt"]) == 0.5, answer
 
 
 GARDEN = """You are the help desk assistant of Larkfield Gardens. Answer only from the visitor guide. Always tell visitors that dogs must stay on a lead.
