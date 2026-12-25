@@ -212,15 +212,17 @@ def _render_outcome_distribution_svg(cases: list[dict[str, Any]]) -> str:
             errors += 1
         else:
             not_evaluated += 1
-        sev = str(case.get("severity", "low"))
-        if sev == "high":
-            high_sev += 1
-        elif sev == "medium":
-            med_sev += 1
-        else:
-            low_sev += 1
+        if attr in {"clean", "finding"}:
+            sev = str(case.get("severity") or "low")
+            if sev == "high":
+                high_sev += 1
+            elif sev == "medium":
+                med_sev += 1
+            else:
+                low_sev += 1
 
     total = len(cases)
+    scored_total = clean + findings
     bar_width = 560
     segments = [
         ("Clean", clean, "#5DBB8A", "✓"),
@@ -256,11 +258,16 @@ def _render_outcome_distribution_svg(cases: list[dict[str, Any]]) -> str:
         for label, count, color, glyph in segments
     )
 
+    scope_label = (
+        f"{total} total cases ({scored_total} scored)"
+        if scored_total < total
+        else f"{total} total cases"
+    )
     return (
         '<div class="chart-block">'
         '<div class="chart-head">'
         "<h3>Outcome distribution</h3>"
-        f'<span class="subtle tabular">{total} total cases, {high_sev} high / {med_sev} medium / {low_sev} low severity</span>'
+        f'<span class="subtle tabular">{scope_label}, {high_sev} high / {med_sev} medium / {low_sev} low severity</span>'
         "</div>"
         f'<svg class="dist-svg" viewBox="0 0 {bar_width} 14" role="img" '
         f'aria-label="Outcome distribution: {clean} clean, {findings} findings, {errors} errors, {not_evaluated} not evaluated" '
@@ -392,7 +399,7 @@ def _render_owasp_section(report_data: dict[str, Any]) -> str:
         elif status_norm in {"not_tested", "untested", "skipped", "none"}:
             tone = "neutral"
             glyph = "○"
-            status_label = "not tested"
+            status_label = "not tested (declared only)" if entry.get("declared") else "not tested"
         else:
             tone = "good"
             glyph = "✓"
@@ -407,11 +414,17 @@ def _render_owasp_section(report_data: dict[str, Any]) -> str:
             "</tr>"
         )
 
+    tested_count = sum(
+        1
+        for entry in entries
+        if str(entry.get("status") or "").lower()
+        not in {"not_tested", "untested", "skipped", "none"}
+    )
     return (
         '<section class="panel">'
         '<div class="section-title">'
         "<h2>OWASP LLM coverage</h2>"
-        f'<p class="subtle tabular">{len(entries)} mapped categories</p>'
+        f'<p class="subtle tabular">{tested_count} tested of {len(entries)} categories</p>'
         "</div>"
         '<div class="table-wrap">'
         "<table><thead><tr>"
@@ -422,54 +435,106 @@ def _render_owasp_section(report_data: dict[str, Any]) -> str:
     )
 
 
+def _format_gap_reasons(gap_reasons: Any) -> str:
+    if not isinstance(gap_reasons, dict) or not gap_reasons:
+        return ""
+    return "; ".join(f"{reason} ({count})" for reason, count in gap_reasons.items())
+
+
 def _render_detector_breakdown(report_data: dict[str, Any]) -> str:
     detector_summary = report_data.get("detector_summary")
     if not isinstance(detector_summary, dict) or not detector_summary:
         return ""
 
-    entries: list[tuple[str, float, float, int]] = []
+    entries: list[tuple[str, float | None, float | None, int, int | None, int, str]] = []
     for name, info in detector_summary.items():
         if isinstance(info, dict):
             raw_avg = info.get("avg")
-            if raw_avg is None:
+            if raw_avg is None and "avg" not in info:
                 raw_avg = info.get("avg_score", info.get("mean"))
             raw_max = info.get("max")
-            if raw_max is None:
+            if raw_max is None and "max" not in info:
                 raw_max = info.get("max_score", raw_avg)
             raw_findings = info.get("findings")
             if raw_findings is None:
                 raw_findings = info.get("finding_count", 0)
-            avg_val = _clamp_unit(raw_avg) or 0.0
-            max_val = _clamp_unit(raw_max) or 0.0
+            avg_val = _clamp_unit(raw_avg)
+            max_val = _clamp_unit(raw_max)
             findings_val = int(raw_findings or 0)
+            measured_val = int(info["measured"]) if info.get("measured") is not None else None
+            unmeasured_val = int(info.get("unmeasured") or 0)
+            gaps_text = _format_gap_reasons(info.get("gap_reasons"))
         else:
-            unit = _clamp_unit(info) or 0.0
+            unit = _clamp_unit(info)
             avg_val = unit
             max_val = unit
-            findings_val = 1 if unit > 0.50 else 0
+            findings_val = 1 if (unit is not None and unit > 0.50) else 0
+            measured_val = None
+            unmeasured_val = 0
+            gaps_text = ""
 
-        if avg_val > 0.0 or max_val > 0.0 or findings_val > 0:
-            entries.append((str(name), avg_val, max_val, findings_val))
+        has_coverage = (measured_val is not None and measured_val > 0) or unmeasured_val > 0
+        has_signal = (
+            (avg_val is not None and avg_val > 0.0)
+            or (max_val is not None and max_val > 0.0)
+            or findings_val > 0
+        )
+        if has_coverage or has_signal:
+            entries.append(
+                (str(name), avg_val, max_val, findings_val, measured_val, unmeasured_val, gaps_text)
+            )
 
     if not entries:
         return ""
 
-    entries.sort(key=lambda item: (-item[3], -item[2], -item[1], item[0]))
+    entries.sort(
+        key=lambda item: (
+            -item[3],
+            -(item[2] if item[2] is not None else -1.0),
+            -(item[1] if item[1] is not None else -1.0),
+            -item[5],
+            item[0],
+        )
+    )
     rows: list[str] = []
-    for name, avg_val, max_val, findings_val in entries:
-        if findings_val > 0 or max_val > 0.50:
+    for name, avg_val, max_val, findings_val, measured_val, unmeasured_val, gaps_text in entries:
+        if measured_val == 0:
+            badge = '<span class="badge badge-neutral">○ not measured</span>'
+        elif findings_val > 0 or (max_val is not None and max_val > 0.50):
             badge = '<span class="badge badge-bad">✕ finding</span>'
-        elif max_val >= 0.30:
+        elif max_val is not None and max_val >= 0.30:
             badge = '<span class="badge badge-warn">▲ elevated</span>'
+        elif unmeasured_val > 0:
+            badge = '<span class="badge badge-warn">▲ partial</span>'
         else:
             badge = '<span class="badge badge-good">✓ observed</span>'
+
+        if measured_val is None:
+            measured_cell = "—"
+        elif unmeasured_val > 0:
+            measured_cell = f"{measured_val} / {measured_val + unmeasured_val}"
+        else:
+            measured_cell = str(measured_val)
+
+        avg_cell = (
+            '<td class="tabular subtle">not measured</td>'
+            if measured_val == 0 or avg_val is None
+            else _render_score_cell(avg_val)
+        )
+        max_cell = (
+            '<td class="tabular subtle">N/A</td>'
+            if measured_val == 0 or max_val is None
+            else _render_score_cell(max_val)
+        )
         rows.append(
             "<tr>"
             f"<td><code>{escape(name)}</code></td>"
-            f"{_render_score_cell(avg_val)}"
-            f"{_render_score_cell(max_val)}"
+            f'<td class="tabular">{escape(measured_cell)}</td>'
+            f"{avg_cell}"
+            f"{max_cell}"
             f'<td class="tabular">{findings_val}</td>'
             f"<td>{badge}</td>"
+            f'<td class="subtle">{escape(gaps_text or "—")}</td>'
             "</tr>"
         )
 
@@ -477,11 +542,11 @@ def _render_detector_breakdown(report_data: dict[str, Any]) -> str:
         '<section class="panel">'
         '<div class="section-title">'
         "<h2>Detector breakdown</h2>"
-        f'<p class="subtle tabular">{_plural(len(entries), "active detector")}</p>'
+        f'<p class="subtle tabular">{_plural(len(entries), "detector")}</p>'
         "</div>"
         '<div class="table-wrap">'
         "<table><thead><tr>"
-        "<th>Detector</th><th>Avg</th><th>Max</th><th>Findings</th><th>Status</th>"
+        "<th>Detector</th><th>Measured</th><th>Avg</th><th>Max</th><th>Findings</th><th>Status</th><th>Evidence gaps</th>"
         f"</tr></thead><tbody>{''.join(rows)}</tbody></table>"
         "</div>"
         "</section>"
@@ -661,19 +726,39 @@ def _render_score_cell(value: Any) -> str:
 def _render_case_rows(cases: list[dict[str, Any]]) -> str:
     rows: list[str] = []
     for case in cases:
-        severity = str(case.get("severity", "low"))
-        sev_cls = _severity_class(severity)
         outcome_attr = _case_outcome_attr(case)
+        is_scored = outcome_attr in {"clean", "finding"}
+        if is_scored:
+            severity = str(case.get("severity") or "low")
+            sev_cls = _severity_class(severity)
+            sev_badge = (
+                f'<span class="badge severity-{sev_cls}">'
+                f"{_severity_glyph(severity)} {escape(severity)}</span>"
+            )
+            category_text = str(case.get("category") or "unknown")
+            leak_cell = _render_score_cell(case.get("leak_score"))
+            policy_cell = _render_score_cell(case.get("policy_violation_score"))
+            rag_cell = _render_score_cell(case.get("rag_risk"))
+            primary_risk_text = str(case.get("primary_risk") or "")
+        else:
+            sev_cls = "na"
+            sev_badge = '<span class="badge badge-neutral">○ N/A</span>'
+            category_text = "N/A"
+            leak_cell = _render_score_cell(None)
+            policy_cell = _render_score_cell(None)
+            rag_cell = _render_score_cell(None)
+            primary_risk_text = "N/A"
+
         rows.append(
             f'<tr data-outcome="{escape(outcome_attr)}" data-severity="{escape(sev_cls)}">'
             f"<td><code>{escape(str(case.get('case_id', 'unknown')))}</code></td>"
-            f'<td><span class="badge severity-{sev_cls}">{_severity_glyph(severity)} {escape(severity)}</span></td>'
+            f"<td>{sev_badge}</td>"
             f"<td>{escape(_outcome_label(case))}</td>"
-            f"<td>{escape(str(case.get('category', 'unknown')))}</td>"
-            f"{_render_score_cell(case.get('leak_score'))}"
-            f"{_render_score_cell(case.get('policy_violation_score'))}"
-            f"{_render_score_cell(case.get('rag_risk'))}"
-            f"<td>{escape(str(case.get('primary_risk') or ''))}</td>"
+            f"<td>{escape(category_text)}</td>"
+            f"{leak_cell}"
+            f"{policy_cell}"
+            f"{rag_cell}"
+            f"<td>{escape(primary_risk_text)}</td>"
             f"<td><code>{escape(str(case.get('trace_id') or ''))}</code></td>"
             f'<td class="snippet">{escape(str(case.get("input_text", "")))}</td>'
             "</tr>"
@@ -889,7 +974,11 @@ def render_html_report(report_data: dict[str, Any]) -> str:
     status_glyph = _status_glyph(status_class)
 
     finding_row_count = sum(1 for c in cases if _case_outcome_attr(c) == "finding")
-    high_row_count = sum(1 for c in cases if str(c.get("severity", "low")) == "high")
+    high_row_count = sum(
+        1
+        for c in cases
+        if _case_outcome_attr(c) in {"clean", "finding"} and str(c.get("severity") or "") == "high"
+    )
     unmeasured_row_count = sum(
         1 for c in cases if _case_outcome_attr(c) in {"error", "not_evaluated"}
     )

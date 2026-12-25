@@ -452,6 +452,7 @@ class Scheduler:
 
                     judge_record: dict[str, Any] = {}
                     if isinstance(scorer, JudgeScorer):
+                        saved_context["scorer"] = "judge"
                         scoring_context["judge_record"] = judge_record
 
                     request_options = dict(

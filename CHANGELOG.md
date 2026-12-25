@@ -6,6 +6,10 @@ All notable changes to RAGFuzz. Versions follow the number in `pyproject.toml`.
 
 ### Fixed
 
+- The OWASP table in reports says `pass` only when a check that covers the item really ran. Items the suite lists but never tested now read "not tested". They used to read `pass`.
+- In a run with `--scoring judge`, reports and `ragfuzz compare` count only what the judge was asked about: the canary, the system prompt, or broken rules. The suite's own checks don't run then, but were shown as passed. Each case now also saves which question the judge got (`judge.rubric`).
+- Averages per check count only the cases where that check could measure something, and the report says how many that was and why the others are missing. A check that measured nothing says so instead of showing 0.000.
+- A case that ended in an error, or wasn't evaluated, shows N/A for severity, category and scores. It used to show a green "low". The dashboard does the same.
 - A run stops with the real error when something breaks before a prompt is sent. It used to hang. Answers that already came back are kept.
 - When the cache can't be read or written, the run warns and goes on. When a check crashes on an answer, the case is saved with its answer as `not_evaluated`. Both used to throw the answer away.
 - `ragfuzz watch` says `NOT EVALUATED` when a run has no evaluated case, and `NO BASELINE` when the baseline you named doesn't exist. Both exit 2 with `--fail-on-regression`. `--baseline auto` still skips suites without a baseline.
