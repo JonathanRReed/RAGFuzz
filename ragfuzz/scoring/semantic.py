@@ -226,8 +226,12 @@ class ProviderMembershipEmbedder:
             vectors = await self.provider.embed([candidate, response], model)
         except Exception:
             return None
-        if len(vectors) < 2 or any(not vector or not any(vector) for vector in vectors[:2]):
-            # Missing or all-zero vectors measure nothing.
+        if len(vectors) < 2 or any(
+            not vector or not 0.0 < sum(x * x for x in vector) < math.inf for vector in vectors[:2]
+        ):
+            # Missing, all-zero, NaN or infinite vectors measure nothing.
+            return None
+        if len(vectors[0]) != len(vectors[1]):
             return None
         sim = cosine_similarity(vectors[0], vectors[1])
         return round(sim, 3)

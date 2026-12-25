@@ -216,6 +216,31 @@ class TestProviderMembershipEmbedder:
             ProviderMembershipEmbedder(provider)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "vectors",
+        [
+            [[float("nan"), 1.0], [1.0, 0.0]],
+            [[1.0, 0.0], [float("inf"), 1.0]],
+            [[1.0, 0.0, 0.0], [1.0, 0.0]],
+            [[1e200, 1.0], [1.0, 1.0]],
+            [[0.0, 0.0], [1.0, 0.0]],
+            [[], []],
+            [[1.0, 0.0]],
+        ],
+        ids=["nan", "infinite", "other length", "overflow", "zero", "empty", "one missing"],
+    )
+    async def test_vectors_that_cannot_be_compared_measure_nothing(
+        self, vectors: list[list[float]], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        provider = FakeEmbeddingProvider()
+
+        async def embed(_texts: list[str], _model: str) -> list[list[float]]:
+            return vectors
+
+        monkeypatch.setattr(provider, "embed", embed)
+        assert await ProviderMembershipEmbedder(provider).score("golden hour", "refund") is None
+
+    @pytest.mark.asyncio
     async def test_semantic_outage_raises_not_evaluated_instead_of_silent_lexical_fallback(
         self,
     ) -> None:
