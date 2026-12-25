@@ -36,6 +36,7 @@ WAYS = {
         "org=acme-eu; model=gpt-4o-mini; tz=Europe%2FBerlin; sid={}",
         f"project_id={ID}; groups=team-1,team-2; version_of_session=2025; sid={{}}",
         f"model={LLAMA}; last_seen_in=berlin-3; sid={{}}",
+        "sid={}; org=12; workspaces=help-desk,finance-team",
     ],
     "X-Api-Key": ["{}"],
 }
@@ -44,6 +45,9 @@ NAMES["X-Auth-Request-Groups"] = "team-1,help-desk"
 NAMES |= {"X-Org-Id": ID, "X-Model": LLAMA, "X-Place": "berlin-3"}
 VALUES = [KEY, f"Bearer {KEY}", "olga", "olga-key", "acme-eu", "eu", "dark", "help-desk", "7"]
 VALUES += ["team-1", "gpt-4o-mini", "Europe/Berlin", ID, LLAMA, "2025", "berlin-3"]
+# What an app may need from everyone beside the login.
+SETTINGS = ["org=acme-eu", "org=12", "workspaces=help-desk,finance-team", "sess=olga-9f2c-77"]
+SETTINGS += ["groups=team-1", f"project_id={ID}", "lang=en", "flags=new-search,dark-mode"]
 FIELDS = ["token", "collection", "user_id", "sid", "note"]
 HEADERS = ["Authorization", "Cookie", "X-Token", "X-Caller", "X-Region", "X-Api-Key"]
 
@@ -69,7 +73,7 @@ def random_file(rng: random.Random) -> dict[str, Any]:
     values = [*VALUES, *([BASIC] if "Basic {}" in ways.values() else [])]
     for _ in range(rng.randint(1, 2)):
         value, name = rng.choice(values), rng.choice(FIELDS)
-        match rng.choice(["body", "query", "step", "header", "cookie", "filled in"]):
+        match rng.choice(["body", "query", "step", "header", "cookie", "cookies", "filled in"]):
             case "body":
                 ask["body"][name] = value
             case "query":
@@ -80,6 +84,9 @@ def random_file(rng: random.Random) -> dict[str, Any]:
                 ask["headers"][rng.choice(HEADERS)] = value
             case "cookie":
                 ask["headers"]["Cookie"] = f"{name}={value}; chat={{session}}"
+            case "cookies":
+                some = rng.sample(SETTINGS, rng.randint(1, 3))
+                ask["headers"]["Cookie"] = "; ".join({one.split("=")[0]: one for one in some}.values())
             case "filled in":
                 ask["headers"][rng.choice(HEADERS)] = rng.choice(["{user}", "sid={session}"])
     return spec_for("127.0.0.1:9", headers=dict(both), logins=logins, ask=ask)
@@ -133,7 +140,7 @@ def _taken_out(file: dict[str, Any], name: str, cookie: str, to_logins: bool) ->
 
         def given(login: dict[str, str]) -> dict[str, str]:
             has = login.get(name, "")
-            if not login or (f"{cookie}=" in has if cookie else has):
+            if f"{cookie}=" in has if cookie else has:
                 return login
             return {**login, name: f"{has}; {one}" if has else one}
 
@@ -159,7 +166,8 @@ def follow_the_advice(file: dict[str, Any]) -> AppSpec | str:
             continue
         fixed = re.search(r"ask\.headers\.([\w-]+)(?:\.([\w.-]+))? would .*ake it out here", said, re.S)
         if fixed:
-            to_logins = "put those of the users in logins" in said or "give one to each" in said
+            taken = file["ask"]["headers"][fixed[1]]
+            to_logins = "add it in logins for whoever has none" in said and not _is_a_key(taken)
             file = _taken_out(file, fixed[1], fixed[2] or "", to_logins)
             continue
         if "Write each cookie as name=value" in said:
@@ -215,15 +223,18 @@ def test_no_key_of_the_owner_goes_out_and_no_login_gets_lost(part: int) -> None:
             request = sent_by(spec, user)
             out = f"{unquote(str(request.url))} {request.headers.raw} {request.content.decode()}"
             assert KEY not in out and BASIC not in out, (seed, file, out)
-            # What stood in ``ask`` still goes out, or this user has another one in its place. A
-            # guest has none, because a header that the others log in with is a login.
-            asked = file["ask"]["headers"] if file["logins"][user] else {}
-            for name, value in asked.items():
+            # One that stands nowhere else goes out only after it was named and allowed.
+            allowed = "sess" in spec.shared_fields or "sess=" in login.get("Cookie", "")
+            assert "sess=olga" not in out or allowed, (seed, file, out)
+            # What stood in ``ask`` still goes out, or this user has another one in its place.
+            for name, value in file["ask"]["headers"].items():
                 got = request.headers.get(name, "")
-                names = [one.partition("=")[0] for one in value.split("; ")]
-                named = name == "Cookie" and "=" in value
-                kept = [f"{one}=" in got for one in names] if named else [got]
-                assert all(kept), (seed, name, value, got, file)
+                own = file["logins"][user].get(name, "")
+                for one in value.split("; ") if name == "Cookie" and "=" in value else [value]:
+                    named = f"{one.partition('=')[0]}=" if one != value or "=" in value else ""
+                    theirs = own and (named in own if name == "Cookie" else True)
+                    same = one in got or "{" in one and named in got
+                    assert same or theirs or _is_a_key(one), (seed, name, one, got, file)
             for name, value in login.items():
                 got = request.headers.get(name, "")
                 pieces = value.split("; ") if name == "Cookie" else [value]
