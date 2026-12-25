@@ -75,7 +75,6 @@ def _render_provider_cards(providers: list[dict[str, Any]]) -> str:
             f'<div><dt>Model</dt><dd class="mono" data-provider-model>{escape(str(provider.get("default_model", "")))}</dd></div>'
             f'<div><dt>Models</dt><dd class="tabular" data-provider-count>{models_found}</dd></div>'
             f'<div><dt>Latency</dt><dd class="tabular" data-provider-latency>{escape(_format_latency(provider.get("latency_ms")))}</dd></div>'
-            f'<div><dt>Stream</dt><dd>{"yes" if provider.get("supports_streaming") else "no"}</dd></div>'
             "</dl>"
             f"{_render_model_picker(provider)}"
             "</article>"

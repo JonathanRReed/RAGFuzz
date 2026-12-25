@@ -784,7 +784,6 @@
             providerMetric("Model", provider.default_model || "", "mono", "data-provider-model"),
             providerMetric("Models", String(Number(provider.models_available || 0)), "tabular", "data-provider-count"),
             providerMetric("Latency", formatLatency(provider.latency_ms), "tabular", "data-provider-latency"),
-            providerMetric("Stream", provider.supports_streaming ? "yes" : "no", "", null),
         );
 
         card.append(

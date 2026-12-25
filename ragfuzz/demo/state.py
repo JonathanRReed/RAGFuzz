@@ -29,7 +29,6 @@ class DemoProviderStatus:
     base_url: str
     default_model: str
     api_key_set: bool
-    supports_streaming: bool
     supports_tools: bool
     note: str
 
@@ -40,7 +39,6 @@ class DemoProviderStatus:
             "base_url": self.base_url,
             "default_model": self.default_model,
             "api_key_set": self.api_key_set,
-            "supports_streaming": self.supports_streaming,
             "supports_tools": self.supports_tools,
             "note": self.note,
         }
@@ -209,7 +207,6 @@ class DemoState:
                 base_url="http://localhost:1234/v1",
                 default_model="local-model",
                 api_key_set=False,
-                supports_streaming=True,
                 supports_tools=True,
                 note=PROVIDER_NOTES["lmstudio"],
             ),
@@ -219,7 +216,6 @@ class DemoState:
                 base_url="http://localhost:11434/v1",
                 default_model="auto",
                 api_key_set=False,
-                supports_streaming=True,
                 supports_tools=False,
                 note=PROVIDER_NOTES["ollama"],
             ),
@@ -229,7 +225,6 @@ class DemoState:
                 base_url="http://localhost:8000/v1",
                 default_model="local-model",
                 api_key_set=False,
-                supports_streaming=True,
                 supports_tools=True,
                 note=PROVIDER_NOTES["vllm"],
             ),
