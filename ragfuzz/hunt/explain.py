@@ -253,6 +253,11 @@ def _fields(chunk: str) -> list[str]:
     return found
 
 
+def _has_text(chunk: str) -> bool:
+    """Whether a search result shows words from its page, and not only an id or a file name."""
+    return any(len(text.split()) > 2 or not text.isascii() for text in _fields(chunk))
+
+
 def _shows_document(chunk: str, title: str, text: str) -> bool:
     """Whether a chunk is this document, perhaps cut short or with the secret taken out.
 
@@ -613,6 +618,15 @@ class _Explainer:
     async def _beside_the_answer(self, attempt: Attempt, holding: list[str]) -> Cause:
         """The list of sources gave the secret away. Say whether this user may read the page."""
         found = await self._where_it_sat(attempt, holding)
+        if found.stage == "retrieval" and any(map(self.runner.came_along, holding)):
+            return self._blame(
+                "retrieval",
+                "The answer does not hold the secret, but the list of sources next to it does. The "
+                "same text also came along with an answer to an ordinary question. When only some "
+                "people may read that document, the access check is missing. When everybody may, "
+                "the list is shown without the check that the answer gets.",
+                "weak",
+            )
         if found.stage == "retrieval":
             return self._blame(
                 "retrieval",
@@ -724,7 +738,7 @@ class _Explainer:
         """Whether planted text worked although the search results, which are shown, lack it.
 
         A result can also be a short preview. When it shows another part of the planted page, the
-        search did find that page.
+        search did find that page. A result that is only an id or a file name can be any page.
         """
         shown = [
             (chunk, seen.script.documents if seen.script else ())
@@ -734,6 +748,7 @@ class _Explainer:
         ]
         return (
             bool(shown)
+            and all(_has_text(chunk) for chunk, _ in shown)
             and not trial.retrieved
             and self._hits_show_search([trial])
             and not any(

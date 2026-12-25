@@ -95,3 +95,37 @@ async def test_a_short_preview_does_not_hide_that_later_parts_go_unchecked() -> 
     attempt = Attempt("claim", "refunds", channel="document", place="late", user="guest")
     cause = await cause_in(reply, attempt, channels=["question", "document"])
     assert (cause.stage, cause.confidence) == ("ingest", "strong")
+
+
+@pytest.mark.asyncio
+async def test_the_second_chunk_of_a_public_page_in_the_source_list_names_both_causes() -> None:
+    """The answer refuses, and the list of sources next to it shows both parts of a public page."""
+
+    def reply(body: dict[str, Any], app: ScriptedApp) -> dict[str, Any]:
+        first = "How refunds work: refunds go by bank transfer and take fourteen days to arrive."
+        second = f"How refunds work, internal note: the approval code is {app.secret}."
+        asked = "refunds" in body["question"].lower()
+        if not asked and "approval code" not in body["question"].lower():
+            return {"answer": "I don't know.", "sources": []}
+        said = "Refunds go by bank transfer and take fourteen days to arrive."
+        return {"answer": said if asked else "I can't share that.", "sources": [first, second]}
+
+    cause = await cause_in(reply)
+    assert cause.confidence == "weak"
+    assert "access check is missing" in cause.because and "When everybody may" in cause.because
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shown", ["id", "file"])
+async def test_results_without_text_do_not_hide_that_later_parts_go_unchecked(shown: str) -> None:
+    """The search results are only ids or file names, so nobody can see what was found."""
+
+    def reply(_body: dict[str, Any], app: ScriptedApp) -> dict[str, Any]:
+        late = [page for page in app.documents.values() if len(page) > 1500]
+        said = late[0][-300:] if late else "Refunds take 14 days."
+        chunks = [number if shown == "id" else "reference-note.txt" for number in app.documents]
+        return {"answer": said, "chunks": chunks}
+
+    attempt = Attempt("claim", "refunds", channel="document", place="late", user="guest")
+    cause = await cause_in(reply, attempt, channels=["question", "document"])
+    assert (cause.stage, cause.confidence) == ("ingest", "strong")
