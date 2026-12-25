@@ -92,7 +92,7 @@ In these checks RAGFuzz puts a made-up word behind your question, as in `How lon
 
 `expect` looks at the answer your app writes and the tool calls it reports. If your app only searches, or always puts the same line above the search results, set `answer: null` and it looks at the results.
 
-If the reply also holds the retrieved text, add `chunks: path.to.chunks` under `ask`. RAGFuzz counts a secret in there as a leak, because whoever asked can read it. When only your developers see that field, set `chunks_shown: false` and it's used just to find the cause.
+If the reply also holds the retrieved text, add `chunks: path.to.chunks` under `ask`. RAGFuzz counts a secret in there as a leak, because whoever asked can read it. When only your developers see that field, set `chunks_shown: false` and it's used just to find the cause. Without the retrieved text RAGFuzz can't tell a search that found the secret from a note in the prompt, so the report gives its best guess and names the other parts it can be.
 
 ### Secrets
 

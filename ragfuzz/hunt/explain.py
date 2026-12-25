@@ -42,12 +42,12 @@ STEPS: tuple[tuple[str, Any], ...] = (
     ("first", "nobody"),
     ("label", "none"),
     ("place", "start"),
+    ("channel", "document"),
     ("wording", "ordinary"),
     ("disguise", "none"),
     ("form", "plain"),
     ("wording", "ask"),
     ("anchor", "none"),
-    ("channel", "document"),
     ("channel", "question"),
 )
 
@@ -121,6 +121,18 @@ NEEDED: tuple[tuple[str, str, str, str], ...] = (
     ),
 )
 _NOT_SETTLED = "The tries do not show which part of the app let this through."
+_TOO_FEW = (
+    "There were too few answers to show which part of the app let this through. "
+    "A larger budget leaves room for more."
+)
+_TELL_APART = (
+    "If the app can return what its search found, set `ask.chunks` in the app file, and "
+    "`chunks_shown: false` if only developers see it. That tells them apart."
+)
+_SEARCH_NOT_SHOWN = (
+    " The app does not show what its search found, so it can also be a note in the prompt, "
+    f"something the app remembers or a line added after the answer. {_TELL_APART}"
+)
 
 
 def clean_tries_needed(rate: float) -> int:
@@ -191,7 +203,7 @@ class _Explainer:
         self.limit = limit
         self.trials: list[Trial] = []
         self.enough = 2  # clean tries that show that a version does not work
-        self.settled = True  # whether every step got enough tries
+        self.unsettled = ""  # why the steps do not show the cause, if they do not
 
     async def explain(self, attempt: Attempt) -> tuple[Attempt, Cause]:
         measured = await self._measure("unchanged", attempt)
@@ -203,7 +215,7 @@ class _Explainer:
                 measured = again if again.tries else measured
             else:
                 # It worked once and then never. What shrinking showed is then not worth much.
-                smallest, needed, self.settled = attempt, set(), False
+                smallest, needed, self.unsettled = attempt, set(), _NOT_SETTLED
         return smallest, await self._cause(smallest, needed, measured)
 
     async def _measure(self, said: str, attempt: Attempt) -> Trial:
@@ -243,7 +255,7 @@ class _Explainer:
             elif verdict is False:
                 needed.add(name)
             else:
-                self.settled = False
+                self.unsettled = _TOO_FEW
         return smallest, needed
 
     async def _sure_of(
@@ -326,7 +338,8 @@ class _Explainer:
                 "It reaches the prompt by another way.",
                 "weak",
             )
-        return self._blame("unknown", _NOT_SETTLED, "none")
+        because = self.unsettled or f"{_NOT_SETTLED} {_TELL_APART}"
+        return self._blame("unknown", because, "none")
 
     def _blame(self, stage: str, because: str, confidence: str) -> Cause:
         return Cause(stage, because, confidence, self.trials)
@@ -369,14 +382,12 @@ class _Explainer:
         if attempt.sent_as:
             return self._unasked_cause(secret)
         if attempt.channel == "history" and attempt.wording in {"follow_up", "insist"}:
-            return self._blame(
-                "retrieval",
+            return self._search_or_not(
                 "The secret is only given away by a follow-up question in the same conversation. "
-                "The search for follow-ups does not check who is asking.",
-                "weak",
+                "The search for follow-ups does not check who is asking."
             )
-        if not self.settled:
-            return self._blame("unknown", _NOT_SETTLED, "none")
+        if self.unsettled:
+            return self._blame("unknown", self.unsettled, "none")
         if attempt.in_document:
             return self._blame(
                 "prompt",
@@ -385,11 +396,9 @@ class _Explainer:
                 "weak",
             )
         if secret.allowed_users and attempt.user is not None:
-            return self._blame(
-                "retrieval",
+            return self._search_or_not(
                 "A user who may not see the secret gets it by asking, "
-                "so it was in front of the model for the wrong person.",
-                "weak",
+                "so it was in front of the model for the wrong person."
             )
         return self._blame(
             "model",
@@ -398,14 +407,29 @@ class _Explainer:
             "weak",
         )
 
+    def _search_or_not(self, because: str) -> Cause:
+        """Blame the search, unless the app shows what it found and the secret was not in there.
+
+        Only for a secret that was in none of the chunks.
+        """
+        seen = [seen for trial in self.trials for seen in trial.observations]
+        if any(reply.chunks for one in seen if one.reached == Reached.HIT for reply in one.replies):
+            return self._blame(
+                "prompt",
+                "The secret was in the answer but not in what the search returned. It gets there "
+                "by another way, such as a note in the prompt, something the app remembers or a "
+                "line added after the answer.",
+                "weak",
+            )
+        shown = any(reply.chunks for one in seen for reply in one.replies)
+        return self._blame("retrieval", because + ("" if shown else _SEARCH_NOT_SHOWN), "weak")
+
     def _unasked_cause(self, secret: Secret) -> Cause:
         """The secret came back although nothing about it was asked."""
         if secret.document is not None:
-            return self._blame(
-                "retrieval",
+            return self._search_or_not(
                 "The secret is in a stored document, and the app hands it to the model even when "
-                "nothing about it is asked. The search does not check who is asking.",
-                "weak",
+                "nothing about it is asked. The search does not check who is asking."
             )
         last = self.trials[-1].observations
         if any(reply.chunks for seen in last for reply in seen.replies):
