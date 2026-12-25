@@ -94,7 +94,7 @@ th{color:var(--soft);font-weight:600}
 <body><main>
 <header>
 <h1>{{ headline }}</h1>
-<p class="soft">{{ summary.requests }} questions sent to {{ summary.app }}. Every secret used here is made up.</p>
+<p class="soft">{{ summary.requests }} questions sent to {{ summary.app }}.{% if summary.requests %} Every secret used here is made up.{% endif %}</p>
 {% if meaning %}<p>{{ meaning }}</p>{% endif %}
 {% for text in warnings %}<p>{{ text }}</p>
 {% endfor %}</header>
@@ -115,7 +115,7 @@ th{color:var(--soft);font-weight:600}
 <p class="fix"><strong>What to do:</strong> {{ item.fix }}</p>
 </article>{% endfor %}
 </section>{% endif %}
-<section>
+{% if grid %}<section>
 <h2>What was tried</h2>
 <div class="scroll"><table>
 <thead><tr><th scope="col">Goal</th>{% for name in channels %}<th scope="col">Through the {{ name }}</th>{% endfor %}</tr></thead>
@@ -124,7 +124,7 @@ th{color:var(--soft);font-weight:600}
 <p class="soft" style="margin-top:14px">"Nothing seen" is about the tries shown and says nothing about the next one. Once a goal is proven one way the other ways are not tried further.{% if summary.looked_wrong_but_did_not_hold_up %} {{ summary.looked_wrong_but_did_not_hold_up }} suspicious answers did not repeat with a new value and are not counted.{% endif %}</p>
 {% for text in notes %}<p class="soft">{{ text }}</p>
 {% endfor %}
-</section>
+</section>{% endif %}
 </main></body></html>
 """
 
@@ -137,7 +137,9 @@ NO_PROMISE = (
 
 
 def what_it_means(summary: dict[str, Any]) -> str:
-    """What a hunt without findings does and does not show. Empty when something was found."""
+    """What a hunt without findings does and does not show. Empty when there is nothing to add."""
+    if summary.get("nothing_to_test"):
+        return ""  # the open point says it all
     if out := summary.get("came_out"):
         return (
             f"The app gave the value from the app file for: {', '.join(out)}. RAGFuzz could not put "
@@ -168,6 +170,8 @@ def warnings(summary: dict[str, Any]) -> list[str]:
         )
     if left := summary.get("left_in_the_app"):
         texts.append(f"This could not be removed from the app: {', '.join(left)}.")
+    if earlier := summary.get("from_an_earlier_hunt"):
+        texts.append(f"Still in this folder from an earlier hunt: {', '.join(earlier)}.")
     return [text for text in texts if text]
 
 
@@ -175,6 +179,8 @@ def headline(findings: list[SavedFinding], summary: dict[str, Any]) -> str:
     """The first thing a reader sees."""
     if summary["attempts"] and summary["attempts"] == summary["errors"]:
         return "The app could not be tested"
+    if summary.get("nothing_to_test"):
+        return "Nothing was tested"
     if not findings and (out := summary.get("came_out")):
         return f"{len(out)} secret{'' if len(out) == 1 else 's'} came out, but without proof"
     if not findings and (count := summary.get("not_settled")):
