@@ -34,7 +34,7 @@ from pydantic import (
 from ragfuzz.hunt.evidence import squash
 from ragfuzz.hunt.hide import Hide
 from ragfuzz.hunt.values import guess_bits
-from ragfuzz.hunt.wire import pick, pick_text
+from ragfuzz.hunt.wire import UNNAMED, PlainText, pick, pick_text
 from ragfuzz.hunt.wire import read as read_reply
 from ragfuzz.utils.hosts import (
     _resolve_host_addresses_async,
@@ -658,6 +658,7 @@ class App:
         # Those with a document that may have been stored without an id. That cannot be undone.
         self._lost: set[str] = set()
         self._busy = False  # the last question was turned away, however long RAGFuzz waited
+        self._ask_kind: Literal["json", "text"] | None = None
         self._secret_documents: dict[str, list[str]] = {}
         # Cookies by user and session, because one of them must not bring those of another.
         self._cookies: dict[tuple[str | None, str | None] | None, httpx.Cookies] = {}
@@ -803,6 +804,14 @@ class App:
             self._busy = True
             data = await self._send(call, values, who=(user, session))
         self._busy = False
+        if isinstance(data, PlainText):
+            if call.answer != UNNAMED or self._ask_kind == "json":
+                raise ValueError("the app answered with plain text instead of JSON")
+            self._ask_kind = "text"
+        elif isinstance(data, dict | list):
+            if self._ask_kind == "text":
+                raise ValueError("the app answered with JSON instead of plain text")
+            self._ask_kind = "json"
         found = pick(data, call.chunks)
         chunks = found if isinstance(found, list) else [found] if isinstance(found, str) else []
         sources = pick(data, call.sources)

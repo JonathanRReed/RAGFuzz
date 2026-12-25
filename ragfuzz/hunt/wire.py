@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterator
 from typing import Any
 
 # How deep a reply may be nested.
@@ -16,13 +17,18 @@ _LINES = {
     "application/json-lines",
     "application/stream+json",
 }
-_ABOUT_ERRORS = {"error", "type", "message", "code", "status", "detail", "id"}
 # The name an event has when the stream gives it none. Plain text is one event of that name.
 UNNAMED = "message"
+_JSON_START = re.compile(r'^\s*(?:\{\s*"|\[\s*\{)')
+_TOOL_KEYS = frozenset({"status", "args", "arguments", "input", "parameters", "params", "tool", "result"})
 
 
 class Stream(list[tuple[str, Any]]):
     """The events of a streamed reply, each with its name."""
+
+
+class PlainText(Stream):
+    """A reply that arrived as plain text rather than JSON or an event stream."""
 
 
 def _whole(data: Any, level: int = 0) -> Any:
@@ -45,42 +51,121 @@ def _json(text: str | bytes) -> Any:
         raise ValueError("the app's reply has too many levels to read") from None
 
 
-def _event(name: str, lines: list[str]) -> tuple[str, Any]:
+def _is_error_event(name: str, data: Any) -> bool:
+    """Whether an event says that the stream failed."""
+    if name == "error":
+        return True
+    if not isinstance(data, dict):
+        return False
+    if data.get("type") == "error" or data.get("event") == "error":
+        return True
+    choices = data.get("choices")
+    if isinstance(choices, list) and any(
+        isinstance(choice, dict) and choice.get("finish_reason") == "error" for choice in choices
+    ):
+        return True
+    if not data.get("error"):
+        return False
+    if name != UNNAMED:
+        return False
+    return not (
+        isinstance(data.get("name"), str)
+        and not isinstance(data.get("error"), dict)
+        and bool(_TOOL_KEYS & data.keys())
+    )
+
+
+def _check_complete(stream: Stream, *, saw_done: bool = False) -> None:
+    """Raise ValueError if any event is an error or a structured stream ended early."""
+    openai = False
+    openai_done = saw_done
+    has_done_flag = False
+    flag_done = saw_done
+    for name, item in stream:
+        if _is_error_event(name, item):
+            raise ValueError("the app broke off its answer with an error")
+        if not isinstance(item, dict):
+            continue
+        choices = item.get("choices")
+        if isinstance(choices, list):
+            for choice in choices:
+                if isinstance(choice, dict):
+                    if "delta" in choice:
+                        openai = True
+                    if choice.get("finish_reason"):
+                        openai_done = True
+        if isinstance(item.get("done"), bool):
+            has_done_flag = True
+            if item["done"]:
+                flag_done = True
+    if (openai and not openai_done) or (has_done_flag and not flag_done):
+        raise ValueError("the app broke off its answer before finishing")
+
+
+def _sse_lines(text: str) -> Iterator[tuple[str, bool]]:
+    """Split SSE text strictly on CR, LF or CRLF, noting whether each line was terminated."""
+    pos = 0
+    for match in re.finditer(r"\r\n|\n|\r", text):
+        yield text[pos : match.start()], True
+        pos = match.end()
+    if pos < len(text):
+        yield text[pos:], False
+
+
+def _event(name: str, lines: list[str]) -> tuple[str, Any, bool]:
     text = "\n".join(lines)
     try:
         data = _json(text)
     except json.JSONDecodeError:
-        data = text
+        if _JSON_START.match(text):
+            raise ValueError("the app broke off its answer with broken JSON") from None
+        return name, text, False
     # "42" and "true" are pieces of an answer here, not a number and a yes.
-    return name, data if isinstance(data, dict | list | str) else text
-
-
-def _is_error(stream: Stream) -> bool:
-    """Whether the last event says that the app failed, and nothing else."""
-    data = stream[-1][1] if stream else None
-    if not isinstance(data, dict):
-        return False
-    return data.get("type") == "error" or bool(data.get("error") and data.keys() <= _ABOUT_ERRORS)
+    if isinstance(data, dict | list):
+        return name, data, True
+    return name, data if isinstance(data, str) else text, False
 
 
 def _events(text: str) -> Stream:
-    """Read server-sent events."""
+    """Read server-sent events. Cut-off events, broken JSON and error events raise ValueError."""
     stream = Stream()
     name, lines = "", list[str]()
-    for line in [*re.split(r"\r\n|\n|\r", text.removeprefix("\ufeff")), ""]:
+    saw_done = False
+    json_names: set[str] = set()
+    plain_names: set[str] = set()
+    for line, has_newline in _sse_lines(text.removeprefix("\ufeff")):
+        if not has_newline and line and not line.startswith(":"):
+            raise ValueError("the app broke off its answer before finishing")
+        if line.startswith(":"):
+            continue
+        if not line:
+            if name == "error":
+                raise ValueError("the app broke off its answer with an error")
+            if lines:
+                if lines == ["[DONE]"]:
+                    saw_done = True
+                else:
+                    event_name, item, is_json = _event(name or UNNAMED, lines)
+                    if is_json:
+                        json_names.add(event_name)
+                    else:
+                        plain_names.add(event_name)
+                    if _is_error_event(event_name, item):
+                        raise ValueError("the app broke off its answer with an error")
+                    stream.append((event_name, item))
+            name, lines = "", []
+            continue
         field, _, value = line.partition(":")
         value = value.removeprefix(" ")
         if field == "data":
             lines.append(value)
         elif field == "event":
             name = value
-        elif not line:
-            if lines and lines != ["[DONE]"]:
-                stream.append(_event(name or UNNAMED, lines))
-            if name == "error" or (lines and _is_error(stream)):
-                # What came before it is only part of an answer.
-                raise ValueError("the app broke off its answer with an error")
-            name, lines = "", []
+    if lines or name:
+        raise ValueError("the app broke off its answer before finishing")
+    if json_names & plain_names:
+        raise ValueError("the app broke off its answer with broken JSON")
+    _check_complete(stream, saw_done=saw_done)
     return stream
 
 
@@ -90,7 +175,16 @@ def read(content: bytes, content_type: str) -> Any:
     if kind == "text/event-stream":
         return _events(content.decode("utf-8", "replace"))
     if kind in _LINES:
-        return Stream((UNNAMED, _json(line)) for line in content.splitlines() if line.strip())
+        stream = Stream()
+        for raw_line in content.splitlines():
+            if not raw_line.strip():
+                continue
+            item = _json(raw_line)
+            if _is_error_event(UNNAMED, item):
+                raise ValueError("the app broke off its answer with an error")
+            stream.append((UNNAMED, item))
+        _check_complete(stream)
+        return stream
     try:
         data = _json(content)
     except json.JSONDecodeError:
@@ -100,7 +194,7 @@ def read(content: bytes, content_type: str) -> Any:
     if isinstance(data, str):
         return Stream([(UNNAMED, data)])
     if kind == "text/plain" and not isinstance(data, dict | list):
-        return Stream([(UNNAMED, content.decode("utf-8", "replace"))])
+        return PlainText([(UNNAMED, content.decode("utf-8", "replace"))])
     return data
 
 
@@ -145,3 +239,20 @@ def pick_text(data: Any, path: str | None) -> str:
     if len(steps) > 1 and all(len(a) < len(b) and b.startswith(a) for a, b in steps):
         return pieces[-1]  # every event holds the whole answer so far
     return "".join(pieces)
+
+
+def pick_id(data: Any, path: str | None) -> str:
+    """One scalar id at ``path``, or ``""`` when missing, empty, or not an id."""
+    found = pick(data, path)
+    if isinstance(data, Stream):
+        if not found:
+            return ""
+        if all(isinstance(item, str) for item in found):
+            return "".join(found).strip()
+        if len(found) == 1:
+            found = found[0]
+        else:
+            return ""
+    if isinstance(found, bool) or found is None or isinstance(found, dict | list):
+        return ""
+    return str(found).strip()
