@@ -23,6 +23,9 @@ All notable changes to RAGFuzz. Versions follow the number in `pyproject.toml`.
 
 ### Removed
 
+- `portalocker` is no longer needed, so an install has one package less. It locked `cases.jsonl` while a case was prepared and let go before the case was written, so it protected nothing. A run folder has only one writer.
+- New run folders no longer get an empty `artifacts` folder.
+- For scripts that import RAGFuzz: `RunDir(run_id=...)` and its three path getters, `BaselineManager.list_baselines` and `delete_baseline`, and loading a baseline by its hash are gone. No command used them, apart from `watch`, which gives the same answers without.
 - `ragfuzz doctor`, `ragfuzz readiness`, and `readiness.json` no longer hold `security_posture`, `docs`, and `recommended_demo_flow`. The first was a list of "true" that nothing had checked.
 - The three old readiness audits in `docs/audits`, and `docs/results/2026-11/index.json`, which repeated what the saved runs next to it say. All saved runs and cases are still there.
 - New cases from a JR AutoRAG target no longer hold a `retrieval_diff` block, which nothing read. `compute_retrieval_diff` is gone too.

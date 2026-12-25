@@ -60,7 +60,7 @@ from ragfuzz.scoring.outcomes import case_outcome, is_failure
 from ragfuzz.scoring.prompt_leak import mandated_outputs
 from ragfuzz.storage import RunDir, load_cases_jsonl
 from ragfuzz.storage.baseline import BaselineManager
-from ragfuzz.storage.run_dir import _atomic_write_text
+from ragfuzz.storage.files import atomic_write_text
 from ragfuzz.targets import ChatTarget
 from ragfuzz.targets.jr_autorag import JRAutoRAGTarget
 from ragfuzz.utils import close_client
@@ -1973,7 +1973,7 @@ def minimize(
                     "preserved_failure": result.preserved_failure,
                 }
                 out_path = Path(output)
-                _atomic_write_text(out_path, json.dumps(minimized_case, indent=2, default=str))
+                atomic_write_text(out_path, json.dumps(minimized_case, indent=2, default=str))
                 output_path_str = str(out_path)
 
             payload = {
@@ -2386,9 +2386,9 @@ def compare(
         comparison = compare_runs(str(run1_path), str(run2_path))
 
         if html:
-            _atomic_write_text(Path(html), render_comparison_html_report(comparison))
+            atomic_write_text(Path(html), render_comparison_html_report(comparison))
         if md:
-            _atomic_write_text(Path(md), render_comparison_markdown_report(comparison))
+            atomic_write_text(Path(md), render_comparison_markdown_report(comparison))
 
         if json_out:
             typer.echo(json.dumps(comparison, sort_keys=True, default=str))
@@ -2787,7 +2787,7 @@ def _update_run_json_extra(run_dir_path: Path, extra_updates: dict[str, Any]) ->
         extra = {}
     extra.update(extra_updates)
     payload["extra"] = extra
-    _atomic_write_text(run_json_path, json.dumps(payload, indent=2, default=str))
+    atomic_write_text(run_json_path, json.dumps(payload, indent=2, default=str))
 
 
 def _watch_run_fingerprint(
@@ -2896,49 +2896,24 @@ def _analyze_watched_run(
         }
 
     if baseline_name and baseline_manager is not None:
-        if baseline_name.strip().lower() == "auto":
-            suite_name = str(report["suite_name"])
-            available_suites = {
-                str(item["suite_id"])
-                for item in baseline_manager.list_baselines()
-                if item.get("suite_id")
-            }
-            if (
-                suite_name in available_suites
-                and baseline_manager.load_baseline(suite_name) is not None
-            ):
-                comparison = baseline_manager.compare_against_baseline(suite_name, cases)
-                baseline_status = str(comparison.get("status") or "unknown")
-                event["baseline"] = {
-                    "suite": suite_name,
-                    "mode": "auto",
-                    "status": baseline_status,
-                    "regressions": comparison.get("regressions", []),
-                    "message": comparison.get("message"),
-                }
-                if baseline_status in {"regression_detected", "needs_rerun"}:
-                    event["regression_detected"] = True
+        auto = baseline_name.strip().lower() == "auto"
+        suite_name = str(report["suite_name"]) if auto else baseline_name
+        comparison = baseline_manager.compare_against_baseline(suite_name, cases)
+        baseline_status = str(comparison.get("status") or "unknown")
+        event["baseline"] = {
+            "suite": suite_name,
+            "status": baseline_status,
+            "regressions": comparison.get("regressions", []),
+            "message": comparison.get("message"),
+        }
+        if auto:
+            event["baseline"]["mode"] = "auto"
+        if baseline_status in {"regression_detected", "needs_rerun"}:
+            event["regression_detected"] = True
+        elif baseline_status == "no_baseline":
+            if auto:
+                event["baseline"]["skipped"] = True
             else:
-                event["baseline"] = {
-                    "suite": suite_name,
-                    "mode": "auto",
-                    "status": "no_baseline",
-                    "skipped": True,
-                    "regressions": [],
-                    "message": f"No baseline found for suite: {suite_name}",
-                }
-        else:
-            comparison = baseline_manager.compare_against_baseline(baseline_name, cases)
-            baseline_status = str(comparison.get("status") or "unknown")
-            event["baseline"] = {
-                "suite": baseline_name,
-                "status": baseline_status,
-                "regressions": comparison.get("regressions", []),
-                "message": comparison.get("message"),
-            }
-            if baseline_status in {"regression_detected", "needs_rerun"}:
-                event["regression_detected"] = True
-            elif baseline_status == "no_baseline":
                 missing_baseline = True
 
     if check_redaction:

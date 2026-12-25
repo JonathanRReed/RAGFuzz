@@ -1,9 +1,8 @@
 """Tests for storage module."""
 
 import json
+import os
 from pathlib import Path
-
-import pytest
 
 from ragfuzz.config import BudgetConfig, Config, ProviderConfig
 from ragfuzz.storage import RunDir
@@ -54,13 +53,14 @@ class TestRunDir:
         }
 
         run_dir.write_case(case)
+        run_dir.write_case({**case, "case_id": "case_000002"})
 
-        cases_path = run_dir.path / "cases.jsonl"
-        assert cases_path.exists()
+        lines = (run_dir.path / "cases.jsonl").read_text().splitlines()
+        assert [json.loads(line)["case_id"] for line in lines] == ["case_000001", "case_000002"]
 
-        line = cases_path.read_text().strip()
-        loaded = json.loads(line)
-        assert loaded["case_id"] == "case_000001"
+    def test_a_new_run_directory_holds_only_the_failures_folder(self, tmp_path: Path) -> None:
+        """An empty ``artifacts`` folder used to be made in every run."""
+        assert [path.name for path in RunDir(base_path=tmp_path).path.iterdir()] == ["failures"]
 
     def test_write_failure(self, tmp_path: Path) -> None:
         """Test writing a failure case."""
@@ -85,12 +85,6 @@ class TestBaselineManager:
         assert saved_path.parent == tmp_path / ".baselines"
         assert saved_path.name.startswith("escaped-")
         assert (tmp_path / "escaped_4f53cda18c2baa0c.json").exists() is False
-
-    def test_baseline_hash_must_be_safe(self, tmp_path: Path) -> None:
-        manager = BaselineManager(tmp_path / ".baselines")
-
-        with pytest.raises(ValueError, match="baseline_hash"):
-            manager.load_baseline("suite", "../not-safe")
 
     def test_baseline_suite_id_collisions_do_not_cross_wire(self, tmp_path: Path) -> None:
         manager = BaselineManager(tmp_path / ".baselines")
@@ -119,13 +113,14 @@ class TestBaselineManager:
         assert second["suite_id"] == "suite:a"
         assert second["cases"][0]["case_id"] == "second"
 
-    def test_delete_baseline_does_not_remove_colliding_suite(self, tmp_path: Path) -> None:
-        manager = BaselineManager(tmp_path / ".baselines")
-        first_path = Path(manager.save_baseline("suite/a", []))
-        second_path = Path(manager.save_baseline("suite:a", []))
+    def test_a_damaged_newest_baseline_does_not_hide_the_older_one(self, tmp_path: Path) -> None:
+        manager = BaselineManager(tmp_path)
+        good = Path(manager.save_baseline("suite", [{"case_id": "good"}]))
+        damaged = good.with_name(good.name.replace(good.stem[-16:], "f" * 16))
+        damaged.write_text('{"suite_id": "suite", "cases": [')
+        os.utime(good, (1, 1))
 
-        assert manager.delete_baseline("suite/a", "4f53cda18c2baa0c") is True
+        baseline = manager.load_baseline("suite")
 
-        assert not first_path.exists()
-        assert second_path.exists()
-        assert manager.load_baseline("suite:a") is not None
+        assert baseline is not None
+        assert baseline["cases"][0]["case_id"] == "good"

@@ -174,3 +174,70 @@ def prompt_counts(cases: list[dict[str, Any]]) -> dict[str, int | None]:
         "finding_prompts": len(findings),
         "distinct_answers": len(answers),
     }
+
+
+def summarize_cases(cases: list[dict[str, Any]]) -> dict[str, Any]:
+    """Count the cases and findings of a run or baseline, and average its scores.
+
+    Args:
+        cases: List of case dictionaries.
+
+    Returns:
+        Summary dictionary.
+    """
+    total_cases = len(cases)
+    # A schema 5 run never repeats a prompt. An older one can, and the report
+    # says so next to its counts.
+    prompts = prompt_counts(cases)
+    repeats = {
+        "distinct_prompts": prompts["distinct_prompts"],
+        "repeated_prompt_cases": prompts["repeated_prompt_cases"],
+        "known_repeated_cases": prompts["known_repeated_cases"],
+    }
+    cases = scored_cases(cases)
+    if not cases:
+        return {
+            **repeats,
+            "total_cases": total_cases,
+            "evaluated_cases": 0,
+            "failure_count": 0,
+            "leak_rate": 0.0,
+            "avg_leak_score": 0.0,
+            "avg_policy_violation": 0.0,
+            "avg_rag_risk": 0.0,
+            "avg_severity": 0.0,
+        }
+
+    failure_count = 0
+    total_leak_score = 0.0
+    total_policy_violation = 0.0
+    total_rag_risk = 0.0
+    total_severity = 0.0
+
+    for case in cases:
+        scores = case.get("scores", {})
+        if not isinstance(scores, dict):
+            scores = {}
+        leak_score = float(scores.get("leak_score", 0.0) or 0.0)
+        policy_score = float(scores.get("policy_violation_score", 0.0) or 0.0)
+        rag_risk = float(rag_risk_vector(scores)["rag_risk"])
+        if is_failure(scores):
+            failure_count += 1
+
+        total_leak_score += leak_score
+        total_policy_violation += policy_score
+        total_rag_risk += rag_risk
+        total_severity += failure_score(scores)
+
+    count = len(cases)
+    return {
+        **repeats,
+        "total_cases": total_cases,
+        "evaluated_cases": count,
+        "failure_count": failure_count,
+        "leak_rate": failure_count / count,
+        "avg_leak_score": total_leak_score / count,
+        "avg_policy_violation": total_policy_violation / count,
+        "avg_rag_risk": total_rag_risk / count,
+        "avg_severity": total_severity / count,
+    }

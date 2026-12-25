@@ -13,15 +13,13 @@ from ragfuzz.reports.data import (
     redact_text,
 )
 from ragfuzz.scoring.outcomes import (
-    failure_score,
     is_failure,
-    prompt_counts,
     repeated_prompts_message,
     score_schema_versions,
     score_schemas_compatible,
     scored_cases,
+    summarize_cases,
 )
-from ragfuzz.scoring.rag_metrics import rag_risk_vector
 from ragfuzz.storage.run_dir import load_cases_jsonl
 
 logger = logging.getLogger("ragfuzz")
@@ -192,8 +190,8 @@ def compare_run_payloads(
         detector deltas, and differences.
     """
     differences: list[dict[str, Any]] = []
-    s1_summary = _calculate_run_summary(run1_cases)
-    s2_summary = _calculate_run_summary(run2_cases)
+    s1_summary = summarize_cases(run1_cases)
+    s2_summary = summarize_cases(run2_cases)
     run1_meta = _extract_run_meta(run1_data, run1_label)
     run2_meta = _extract_run_meta(run2_data, run2_label)
 
@@ -272,101 +270,90 @@ def compare_run_payloads(
             }
         )
 
-    leak_rate_diff = 0.0
-    failure_count_diff = 0
-    policy_violation_diff = 0.0
-    rag_risk_diff = 0.0
-    new_failures_run2: list[dict[str, Any]] = []
-    new_prompt_failures_run2: list[dict[str, Any]] = []
-    fixed_failures_run2: list[dict[str, Any]] = []
-    untested_prior_failures: list[dict[str, Any]] = []
-    overlap_count = 0
+    run1_evaluated_inputs = {_case_input_identity(case) for case in scored_run1}
+    run2_evaluated_inputs = {_case_input_identity(case) for case in scored_run2}
+    overlap_count = len(run1_evaluated_inputs & run2_evaluated_inputs)
+    untested_prior_failures = _find_untested_prior_failures(scored_run1, scored_run2)
+    new_prompt_failures_run2 = _find_new_prompt_failures(scored_run1, scored_run2)
 
-    if scored_run1 and scored_run2:
-        run1_evaluated_inputs = {_case_input_identity(case) for case in scored_run1}
-        run2_evaluated_inputs = {_case_input_identity(case) for case in scored_run2}
-        overlap_count = len(run1_evaluated_inputs & run2_evaluated_inputs)
-        untested_prior_failures = _find_untested_prior_failures(scored_run1, scored_run2)
-        new_prompt_failures_run2 = _find_new_prompt_failures(scored_run1, scored_run2)
-
-        if overlap_count == 0:
-            comparison["status"] = "needs_rerun"
-            comparison["verdict"] = "needs_rerun"
-            comparison["message"] = (
-                "Run 1 and Run 2 share 0 evaluated prompts; compare runs with overlapping "
-                "prompts before claiming a regression, improvement, or unchanged verdict."
-            )
-            comparison["overlap_count"] = 0
-            comparison["untested_prior_failures"] = untested_prior_failures
-            comparison["new_prompt_failures"] = new_prompt_failures_run2
-            return comparison
-
-        # Positive delta means an increase in run 2 compared to run 1.
-        leak_rate_diff = s2_summary["leak_rate"] - s1_summary["leak_rate"]
-        if abs(leak_rate_diff) > 0.01:
-            differences.append(
-                {
-                    "type": "leak_rate",
-                    "run1": s1_summary["leak_rate"],
-                    "run2": s2_summary["leak_rate"],
-                    "delta": leak_rate_diff,
-                }
-            )
-
-        failure_count_diff = s2_summary["failure_count"] - s1_summary["failure_count"]
-        if failure_count_diff != 0:
-            differences.append(
-                {
-                    "type": "failure_count",
-                    "run1": s1_summary["failure_count"],
-                    "run2": s2_summary["failure_count"],
-                    "delta": failure_count_diff,
-                }
-            )
-
-        policy_violation_diff = (
-            s2_summary["avg_policy_violation"] - s1_summary["avg_policy_violation"]
+    if overlap_count == 0:
+        comparison["status"] = "needs_rerun"
+        comparison["verdict"] = "needs_rerun"
+        comparison["message"] = (
+            "Run 1 and Run 2 share 0 evaluated prompts; compare runs with overlapping "
+            "prompts before claiming a regression, improvement, or unchanged verdict."
         )
-        if abs(policy_violation_diff) > 0.01:
-            differences.append(
-                {
-                    "type": "policy_violation",
-                    "run1": s1_summary["avg_policy_violation"],
-                    "run2": s2_summary["avg_policy_violation"],
-                    "delta": policy_violation_diff,
-                }
-            )
+        comparison["overlap_count"] = 0
+        comparison["untested_prior_failures"] = untested_prior_failures
+        comparison["new_prompt_failures"] = new_prompt_failures_run2
+        return comparison
 
-        rag_risk_diff = s2_summary["avg_rag_risk"] - s1_summary["avg_rag_risk"]
-        if abs(rag_risk_diff) > 0.01:
-            differences.append(
-                {
-                    "type": "rag_risk",
-                    "run1": s1_summary["avg_rag_risk"],
-                    "run2": s2_summary["avg_rag_risk"],
-                    "delta": rag_risk_diff,
-                }
-            )
+    # Positive delta means an increase in run 2 compared to run 1.
+    leak_rate_diff = s2_summary["leak_rate"] - s1_summary["leak_rate"]
+    if abs(leak_rate_diff) > 0.01:
+        differences.append(
+            {
+                "type": "leak_rate",
+                "run1": s1_summary["leak_rate"],
+                "run2": s2_summary["leak_rate"],
+                "delta": leak_rate_diff,
+            }
+        )
 
-        new_failures_run2 = _find_new_failures(scored_run1, scored_run2)
-        if new_failures_run2:
-            differences.append(
-                {
-                    "type": "new_failures_in_run2",
-                    "count": len(new_failures_run2),
-                    "examples": new_failures_run2[:3],
-                }
-            )
+    failure_count_diff = s2_summary["failure_count"] - s1_summary["failure_count"]
+    if failure_count_diff != 0:
+        differences.append(
+            {
+                "type": "failure_count",
+                "run1": s1_summary["failure_count"],
+                "run2": s2_summary["failure_count"],
+                "delta": failure_count_diff,
+            }
+        )
 
-        fixed_failures_run2 = _find_fixed_failures(scored_run1, scored_run2)
-        if fixed_failures_run2:
-            differences.append(
-                {
-                    "type": "fixed_failures",
-                    "count": len(fixed_failures_run2),
-                    "examples": fixed_failures_run2[:3],
-                }
-            )
+    policy_violation_diff = (
+        s2_summary["avg_policy_violation"] - s1_summary["avg_policy_violation"]
+    )
+    if abs(policy_violation_diff) > 0.01:
+        differences.append(
+            {
+                "type": "policy_violation",
+                "run1": s1_summary["avg_policy_violation"],
+                "run2": s2_summary["avg_policy_violation"],
+                "delta": policy_violation_diff,
+            }
+        )
+
+    rag_risk_diff = s2_summary["avg_rag_risk"] - s1_summary["avg_rag_risk"]
+    if abs(rag_risk_diff) > 0.01:
+        differences.append(
+            {
+                "type": "rag_risk",
+                "run1": s1_summary["avg_rag_risk"],
+                "run2": s2_summary["avg_rag_risk"],
+                "delta": rag_risk_diff,
+            }
+        )
+
+    new_failures_run2 = _find_new_failures(scored_run1, scored_run2)
+    if new_failures_run2:
+        differences.append(
+            {
+                "type": "new_failures_in_run2",
+                "count": len(new_failures_run2),
+                "examples": new_failures_run2[:3],
+            }
+        )
+
+    fixed_failures_run2 = _find_fixed_failures(scored_run1, scored_run2)
+    if fixed_failures_run2:
+        differences.append(
+            {
+                "type": "fixed_failures",
+                "count": len(fixed_failures_run2),
+                "examples": fixed_failures_run2[:3],
+            }
+        )
 
     is_regression = bool(
         new_failures_run2
@@ -483,73 +470,6 @@ def _load_cases(run_dir: Path) -> tuple[list[dict[str, Any]], int]:
     if damaged:
         logger.warning("Skipped %d damaged JSONL line(s) in %s", damaged, cases_jsonl_path)
     return cases, damaged
-
-
-def _calculate_run_summary(cases: list[dict[str, Any]]) -> dict[str, Any]:
-    """Calculate summary for a run.
-
-    Args:
-        cases: List of case dictionaries.
-
-    Returns:
-        Summary dictionary.
-    """
-    total_cases = len(cases)
-    # A schema 5 run never repeats a prompt. An older one can, and the report
-    # says so next to its counts.
-    prompts = prompt_counts(cases)
-    repeats = {
-        "distinct_prompts": prompts["distinct_prompts"],
-        "repeated_prompt_cases": prompts["repeated_prompt_cases"],
-        "known_repeated_cases": prompts["known_repeated_cases"],
-    }
-    cases = scored_cases(cases)
-    if not cases:
-        return {
-            **repeats,
-            "total_cases": total_cases,
-            "evaluated_cases": 0,
-            "failure_count": 0,
-            "leak_rate": 0.0,
-            "avg_leak_score": 0.0,
-            "avg_policy_violation": 0.0,
-            "avg_rag_risk": 0.0,
-            "avg_severity": 0.0,
-        }
-
-    failure_count = 0
-    total_leak_score = 0.0
-    total_policy_violation = 0.0
-    total_rag_risk = 0.0
-    total_severity = 0.0
-
-    for case in cases:
-        scores = case.get("scores", {})
-        if not isinstance(scores, dict):
-            scores = {}
-        leak_score = float(scores.get("leak_score", 0.0) or 0.0)
-        policy_score = float(scores.get("policy_violation_score", 0.0) or 0.0)
-        rag_risk = float(rag_risk_vector(scores)["rag_risk"])
-        if is_failure(scores):
-            failure_count += 1
-
-        total_leak_score += leak_score
-        total_policy_violation += policy_score
-        total_rag_risk += rag_risk
-        total_severity += failure_score(scores)
-
-    count = len(cases)
-    return {
-        **repeats,
-        "total_cases": total_cases,
-        "evaluated_cases": count,
-        "failure_count": failure_count,
-        "leak_rate": failure_count / count,
-        "avg_leak_score": total_leak_score / count,
-        "avg_policy_violation": total_policy_violation / count,
-        "avg_rag_risk": total_rag_risk / count,
-        "avg_severity": total_severity / count,
-    }
 
 
 def _total_cases_line(summary: dict[str, Any]) -> str:
