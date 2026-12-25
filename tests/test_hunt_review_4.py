@@ -442,4 +442,4 @@ def test_a_headline_does_not_count_questions_that_failed(tmp_path):
     count = iter(range(999))
     shop = Broken(on_topic, fails(lambda _question, _user: next(count) % 12 < 5))
     _, page = hunt(shop, tmp_path, 60, secrets=[OPEN], **ASK_ONLY)
-    assert "Nothing found in 60 questions" not in page
+    assert "Nothing found" not in page
