@@ -349,51 +349,13 @@ def providers_doctor(
 
 
 @app.command()
-def readiness(
+def doctor(
     config_path: str = typer.Option("ragfuzz.toml", "--config", help="Config file to inspect"),
-    evidence_dir: str = typer.Option(
+    evidence_dir: str | None = typer.Option(
         None,
         "--evidence-dir",
         help="Optional directory for readiness.json evidence output",
     ),
-    skip_provider_checks: bool = typer.Option(
-        False,
-        "--skip-provider-checks",
-        help="Skip live provider probing for offline CI or documentation checks",
-    ),
-    json_out: bool = typer.Option(False, "--json", help="Print readiness evidence as JSON"),
-) -> None:
-    """Check that RAGFuzz is ready to use and write a report."""
-
-    async def _readiness() -> None:
-        try:
-            report = await _build_readiness_report(
-                config_path=Path(config_path),
-                skip_provider_checks=skip_provider_checks,
-            )
-            if evidence_dir:
-                evidence_path = Path(evidence_dir)
-                evidence_path.mkdir(parents=True, exist_ok=True)
-                output_path = evidence_path / "readiness.json"
-                report["evidence_path"] = str(output_path)
-                output_path.write_text(json.dumps(report, indent=2, sort_keys=True))
-
-            if json_out:
-                typer.echo(json.dumps(report, sort_keys=True))
-            else:
-                _print_readiness_report(report)
-        except Exception as e:
-            console.print(f"ERROR [red]{e}[/red]")
-            raise typer.Exit(1) from e
-        finally:
-            await close_client()
-
-    asyncio.run(_readiness())
-
-
-@app.command()
-def doctor(
-    config_path: str = typer.Option("ragfuzz.toml", "--config", help="Config file to inspect"),
     skip_provider_checks: bool = typer.Option(
         False,
         "--skip-provider-checks",
@@ -411,11 +373,21 @@ def doctor(
                 config_path=Path(config_path),
                 skip_provider_checks=skip_provider_checks,
             )
+            if evidence_dir:
+                evidence_path = Path(evidence_dir)
+                evidence_path.mkdir(parents=True, exist_ok=True)
+                output_path = evidence_path / "readiness.json"
+                report["evidence_path"] = str(output_path)
+                output_path.write_text(json.dumps(report, indent=2, sort_keys=True))
             status = report["status"]
             _write_audit_event(
                 "doctor",
                 status,
-                {"config_path": config_path, "skip_provider_checks": skip_provider_checks},
+                {
+                    "config_path": config_path,
+                    "evidence_dir": evidence_dir,
+                    "skip_provider_checks": skip_provider_checks,
+                },
                 config,
             )
             if json_out:
@@ -423,13 +395,39 @@ def doctor(
             else:
                 _print_readiness_report(report)
         except Exception as e:
-            _write_audit_event("doctor", status, {"config_path": config_path, "error": str(e)}, config)
+            _write_audit_event(
+                "doctor", status, {"config_path": config_path, "error": str(e)}, config
+            )
             console.print(f"ERROR [red]{e}[/red]")
             raise typer.Exit(1) from e
         finally:
             await close_client()
 
     asyncio.run(_doctor())
+
+
+@app.command(hidden=True)
+def readiness(
+    config_path: str = typer.Option("ragfuzz.toml", "--config", help="Config file to inspect"),
+    evidence_dir: str | None = typer.Option(
+        None,
+        "--evidence-dir",
+        help="Optional directory for readiness.json evidence output",
+    ),
+    skip_provider_checks: bool = typer.Option(
+        False,
+        "--skip-provider-checks",
+        help="Skip live provider probing for offline CI or documentation checks",
+    ),
+    json_out: bool = typer.Option(False, "--json", help="Print readiness evidence as JSON"),
+) -> None:
+    """Alias for doctor; kept for one release."""
+    doctor(
+        config_path=config_path,
+        evidence_dir=evidence_dir,
+        skip_provider_checks=skip_provider_checks,
+        json_out=json_out,
+    )
 
 
 @app.command()
@@ -2387,39 +2385,21 @@ def compare(
         raise typer.Exit(1) from e
 
 
-@app.command()
+@app.command(hidden=True)
 def bisect(
     run1: str = typer.Argument(..., help="Path to first run directory"),
     run2: str = typer.Argument(..., help="Path to second run directory"),
     json_out: bool = typer.Option(False, "--json", help="Emit comparison result as JSON"),
 ) -> None:
-    """Compare two runs and identify differences."""
-    try:
-        run1_path = Path(run1)
-        run2_path = Path(run2)
-        if not run1_path.exists():
-            console.print(f"ERROR Run directory not found: [red]{run1}[/red]")
-            raise typer.Exit(1)
-        if not run2_path.exists():
-            console.print(f"ERROR Run directory not found: [red]{run2}[/red]")
-            raise typer.Exit(1)
-
-        comparison = compare_runs(str(run1_path), str(run2_path))
-        if json_out:
-            typer.echo(json.dumps(comparison, sort_keys=True, default=str))
-            return
-
-        console.print("Comparing runs...")
-        console.print(f"  Run 1: {run1}")
-        console.print(f"  Run 2: {run2}")
-        console.print()
-        console.print(format_comparison_report(comparison))
-
-    except typer.Exit:
-        raise
-    except Exception as e:
-        console.print(f"ERROR [red]{e}[/red]")
-        raise typer.Exit(1) from e
+    """Alias for compare; kept for one release."""
+    compare(
+        run1=run1,
+        run2=run2,
+        html=None,
+        md=None,
+        json_out=json_out,
+        fail_on_regression=False,
+    )
 
 
 @app.command()
