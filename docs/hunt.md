@@ -129,6 +129,8 @@ Sometimes an answer looks wrong right when the questions run out, so it can't be
 
 If your app gives every question the same answer, it's probably broken. Then the hunt says that the answers don't show anything, and exits 1. It does the same when your app stops working halfway.
 
+The report only says that nothing got through when every attack it planned got an answer. An attack that fails is sent once more. If it fails again, or a way in was never tried, or the person who may see the secret can't get it either, the report says so and the hunt exits 1. A bigger `--budget` helps when it ran out of requests.
+
 An app that turns an attack down with status 400, 403, 422 or 451 has held, as long as your normal questions still work.
 
 A hunt that finds nothing doesn't prove your app is safe. It means these attacks didn't work within the requests you gave it, and the report says what it never got to try.
@@ -146,8 +148,8 @@ uv run ragfuzz hunt app.yaml --budget 60 --fail-on-findings
 
 | Exit code | `hunt` | `recheck` |
 | --- | --- | --- |
-| 0 | It ran | Every finding is fixed |
-| 1 | The app didn't answer, stopped working, or its answers don't show anything, or something couldn't be cleaned up or saved | The app couldn't be checked, or something couldn't be cleaned up |
+| 0 | Every attack got an answer, or it found something | Every finding is fixed |
+| 1 | It found nothing, but can't say that nothing got through. Or something couldn't be cleaned up or saved | The app couldn't be checked, or something couldn't be cleaned up |
 | 2 | It found something or has an answer that isn't settled, with `--fail-on-findings` | At least one is still there or isn't settled |
 
 ## Limits

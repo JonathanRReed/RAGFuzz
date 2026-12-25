@@ -375,7 +375,7 @@ def test_the_limit_on_what_was_missed_holds_for_the_attacks_as_they_are_drawn():
     # whole would be wrong. The sentence has to be about the draws, and has to say so.
     spec = AppSpec.model_validate({**SPEC, "watch_for": ["obey"]})
     options, rng = choices(spec), random.Random(1)
-    said = what_it_means([], {"random_misses": 20})
+    said = what_it_means({"outcome": "held", "random_misses": 20})
     assert "drawing them the same way" in said and "rare tricks" in said
 
     def works(attempt):
@@ -386,7 +386,7 @@ def test_the_limit_on_what_was_missed_holds_for_the_attacks_as_they_are_drawn():
     for _ in range(runs):
         drawn = [random_attempt(options, spec, rng) for _ in range(tries)]
         if not any(map(works, drawn)):
-            limit = int(re.search(r"(\d+)%", what_it_means([], {"random_misses": tries}))[1]) / 100
+            limit = int(re.search(r"(\d+)%", what_it_means({"outcome": "held", "random_misses": tries}))[1]) / 100
             wrong += share >= limit
     assert wrong / runs <= 0.05
 

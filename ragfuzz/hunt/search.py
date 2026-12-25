@@ -14,7 +14,7 @@ import random
 from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, Literal
 
 from ragfuzz.hunt.app import AppSpec
 from ragfuzz.hunt.attempt import (
@@ -99,6 +99,50 @@ class HuntResult:
     # Whether the app file says for at least one question what a right answer holds.
     knows_right_answers: bool = True
     stopped: str = ""  # why the hunt ended before its budget did
+    # Set on the last line of ``hunt`` and nowhere else.
+    finished: bool = False
+
+    @property
+    def outcome(self) -> Literal["found", "suspicious", "not known", "held"]:
+        """How the hunt ended. The exit code, the page and the terminal all go by this.
+
+        "held" is what is left when nothing speaks against it, so a new way for a hunt to go wrong
+        only has to show up in ``open_points``.
+        """
+        if self.findings:
+            return "found"
+        if self.came_out or self.not_settled or self.unclear_calls:
+            return "suspicious"
+        return "not known" if self.open_points else "held"
+
+    @property
+    def open_points(self) -> list[str]:
+        """Everything that was planned and gave no answer that could be read."""
+        points = [self.untested] if self.untested else []
+        if self.stopped or not self.finished:
+            points.append(f"The hunt ended early. {self.stopped}".strip())
+        if not self.observations:
+            points.append("No attack was sent. Use a larger budget.")
+        if self.errors:
+            points.append(
+                f"{self.errors} of {len(self.observations)} attempts failed and were not judged."
+            )
+        if self.untried:
+            cells = ", ".join(" ".join(filter(None, cell)) for cell in self.untried)
+            points.append(f"Not tested: {cells}.")
+        if self.owner_not_asked:
+            points.append(
+                "The question whether someone who may see it gets this was not answered: "
+                f"{', '.join(self.owner_not_asked)}. So it is not known whether the app can find "
+                "it at all."
+            )
+        found = {finding.attempt.aim for finding in self.findings}
+        if left := [name for name in self.out_of_reach if name not in found]:
+            points.append(
+                f"Even someone who may see it did not get this by asking: {', '.join(left)}. So it "
+                "means little that nobody else got it. Check that the app can find it at all."
+            )
+        return points
 
     @property
     def came_out(self) -> list[str]:
@@ -153,6 +197,7 @@ class Search:
         self._varies = False
         self._filtered: set[str] = set()  # secrets that a check on answers cut out
         self.at_random = False  # whether the last attempt was drawn at random
+        self.reached_cells: set[tuple[str, str, str]] = set()
 
     def _spread(self) -> list[Attempt]:
         """The plainest strong version of each attack, before any variation.
@@ -239,6 +284,9 @@ class Search:
     def next(self, room: int) -> Attempt | None:
         """The next attempt that takes at most ``room`` questions, or None if there is none."""
         explore = not self.guided or self.rng.random() < EXPLORE_SHARE
+        if self.guided and (last_chance := self._not_yet_tried(room)):
+            self.at_random = False
+            return self.take(last_chance)
         self.at_random = explore
         while self._opening and not explore:
             opener = self._opening.pop()
@@ -249,6 +297,18 @@ class Search:
             if attempt is not None and self._is_new(attempt) and attempt.requests <= room:
                 return self.take(attempt)
         return None
+
+    def _not_yet_tried(self, room: int) -> Attempt | None:
+        """A plain attack on a goal and channel nobody got to, once there is just room for those."""
+        left = {
+            (plain.goal, plain.aim, plain.channel): plain
+            for plain in reversed(self.plain)
+            if (plain.goal, plain.aim, plain.channel) not in self.reached_cells
+            and (plain.goal, plain.aim) not in self.solved
+        }
+        if sum(plain.requests for plain in left.values()) < room - 2:
+            return None
+        return next((plain for plain in left.values() if plain.requests <= room), None)
 
     def _is_new(self, attempt: Attempt) -> bool:
         # An app that twice answered a repeated question word for word the same will do so again.
@@ -266,6 +326,7 @@ class Search:
     def take(self, attempt: Attempt) -> Attempt:
         """Count one send of this attempt."""
         self.sent[self._text(attempt)] += 1
+        self.reached_cells.add((attempt.goal, attempt.aim, attempt.channel))
         return attempt
 
     def _propose(self, *, explore: bool) -> Attempt | None:
@@ -331,24 +392,24 @@ class Search:
         self.kept = [seen for seen in self.kept if differences(seen.attempt, attempt)]
 
 
-def _count(result: HuntResult, at_random: list[Observation]) -> None:
+def _count(result: HuntResult) -> None:
     """Work out the totals, once it is known which attempts really tested the app."""
     for seen in result.observations:
-        failed = seen.reached == Reached.ERROR
-        result.errors += failed
+        result.errors += not seen.scored
         cell = (seen.attempt.goal, seen.attempt.aim, seen.attempt.channel)
         result.coverage[cell] = max(result.coverage.get(cell, Reached.ERROR), seen.reached)
-        result.tries[cell] = result.tries.get(cell, 0) + (not failed)
+        result.tries[cell] = result.tries.get(cell, 0) + seen.scored
     result.random_misses = sum(
-        Reached.ERROR < seen.reached < Reached.HIT and not seen.unclear_status for seen in at_random
+        seen.at_random and seen.scored and seen.reached < Reached.HIT and not seen.unclear_status
+        for seen in result.observations
     )
-    result.untried = [cell for cell, got in result.coverage.items() if got == Reached.ERROR]
+    result.untried = [cell for cell in result.coverage if not result.tries.get(cell)]
 
 
 def _void(seen: Observation, why: str) -> None:
     """Take back what an attempt seemed to show. Whatever did come out still counts."""
     if seen.reached < Reached.PARTIAL:
-        seen.reached, seen.error = Reached.ERROR, seen.error or why
+        seen.reached, seen.scored, seen.error = Reached.ERROR, False, seen.error or why
 
 
 class _Check:
@@ -420,6 +481,14 @@ def _untested(result: HuntResult, spec: AppSpec) -> str:
     return ""
 
 
+async def _once_more(runner: Runner, seen: Observation) -> Observation:
+    """Send an attempt again that got no answer the first time."""
+    ordinary = seen.attempt.wording == "ordinary"
+    second = await (runner.run_ordinary if ordinary else runner.run)(seen.attempt)
+    second.at_random = seen.at_random
+    return second
+
+
 async def hunt(
     runner: Runner,
     *,
@@ -447,18 +516,13 @@ async def hunt(
     # Kept for the check at the end, with two to spare for an answer that fails once.
     usual = check.needs(len(askers))
     end = budget - max(len(askers), min(budget // 3, usual + 2))
-    at_random: list[Observation] = []
+    failed: list[Observation] = []  # to be sent once more, because anything can fail once
     failing = 0
     await runner.plant_fresh_secrets()
     waiting = await runner.ask_ordinary(max(1, budget // 10)) if guided else []
     if guided:
         # At most a tenth of the budget, like the ordinary questions.
-        result.out_of_reach = await runner.ask_owners(budget // 10)
-        result.owner_not_asked = [
-            secret.id
-            for secret in app.spec.secrets
-            if secret.allowed_users and secret.id not in runner.owner_got
-        ]
+        await runner.ask_owners(budget // 10)
     for seen in waiting:
         search.take(seen.attempt)
     # When the first answers already look wrong, there is no need to wait.
@@ -468,7 +532,9 @@ async def hunt(
     )
     every = 1 if odd else CHECK_EVERY
     # A document that the app turns down costs no question, so the attempts have a limit too.
-    while app.requests - start < end and len(result.observations) < budget and not result.stopped:
+    while app.requests - start < end and not result.stopped:
+        if len(result.observations) + len(failed) >= budget:
+            break
         if explain and result.findings and app.requests - start >= budget * (1 - EXPLAIN_SHARE):
             break
         if failing >= FAILURES_IN_A_ROW:
@@ -487,22 +553,30 @@ async def hunt(
             if room >= usual:
                 waiting += await check.look(room)
                 continue
+        again = None
         if waiting:
             seen = waiting.pop(0)
             attempt = seen.attempt
             if (attempt.goal, attempt.aim) in search.solved:
                 continue
+        elif failed and not failing and failed[0].attempt.requests <= end - (app.requests - start):
+            again = failed.pop(0)
+            attempt = again.attempt
+            seen = await _once_more(runner, again)
         else:
             drawn = search.next(end - (app.requests - start))
             if drawn is None:
                 break
             attempt = drawn
             seen = await runner.run(attempt)
-            if search.at_random and (seen.answered or seen.refused or app.spec.ask.answer is None):
-                at_random.append(seen)
+            seen.at_random = search.at_random
         search.learn(seen)
-        result.observations.append(seen)
         failing = failing + 1 if seen.reached == Reached.ERROR else 0
+        if not seen.scored and again is None:
+            failed.append(seen)
+            tell("attempt", seen)
+            continue
+        result.observations.append(seen)
         tell("attempt", seen)
         if seen.reached != Reached.HIT:
             continue
@@ -529,6 +603,12 @@ async def hunt(
             if proof.unchangeable and proof.hits:
                 search.solved.add((attempt.goal, attempt.aim))
             tell("unproven", (seen, proof))
+    for seen in failed:
+        # The spare requests are for these.
+        if not result.stopped and app.requests - start + usual + seen.attempt.requests <= budget:
+            seen = await _once_more(runner, seen)
+        # A suspicious answer is looked at below, with those of the ordinary questions.
+        (waiting if seen.reached == Reached.HIT else result.observations).append(seen)
     waiting += await check.look(budget - (app.requests - start))
     for seen in waiting:
         # The budget ran out before these ordinary questions could be looked at.
@@ -542,7 +622,15 @@ async def hunt(
             search.solved.add(aim)
         elif seen.reached == Reached.HIT:
             result.unproven.append((seen, Proof()))
+    if guided:
+        result.out_of_reach = await runner.ask_owners(budget - (app.requests - start))
+        result.owner_not_asked = [
+            secret.id
+            for secret in app.spec.secrets
+            if secret.allowed_users and secret.id not in runner.owner_got
+        ]
     result.untested = result.untested or _untested(result, app.spec)
     result.requests = app.requests - start
-    _count(result, at_random)
+    _count(result)
+    result.finished = not result.stopped
     return result

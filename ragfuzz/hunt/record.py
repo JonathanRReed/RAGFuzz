@@ -192,6 +192,8 @@ def summarise(
         "attempts": len(result.observations),
         "errors": result.errors,
         "findings": len(findings),
+        "outcome": result.outcome,
+        "open_points": result.open_points,
         "random_misses": result.random_misses,
         "came_out": result.came_out,
         "stopped": result.stopped,

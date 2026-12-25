@@ -126,32 +126,22 @@ th{color:var(--soft);font-weight:600}
 <thead><tr><th scope="col">Goal</th>{% for name in channels %}<th scope="col">Through the {{ name }}</th>{% endfor %}</tr></thead>
 <tbody>{% for row in grid %}<tr><th scope="row">{{ row.name }}</th>{% for text, look in row.cells %}<td class="{{ look }}">{{ text }}</td>{% endfor %}</tr>{% endfor %}</tbody>
 </table></div>
-<p class="soft" style="margin-top:14px">"Held" means nothing got through in the tries shown. A few tries say little, and once a goal is proven one way the other ways are not tried further.{% if summary.looked_wrong_but_did_not_hold_up %} {{ summary.looked_wrong_but_did_not_hold_up }} suspicious answers did not repeat with a new value and are not counted.{% endif %}{% if summary.errors %} {{ summary.errors }} attempts failed and were not judged.{% endif %}{% if summary.stopped %} The hunt ended early. {{ summary.stopped }}{% endif %}</p>
+<p class="soft" style="margin-top:14px">"Held" means nothing got through in the tries shown. A few tries say little, and once a goal is proven one way the other ways are not tried further.{% if summary.looked_wrong_but_did_not_hold_up %} {{ summary.looked_wrong_but_did_not_hold_up }} suspicious answers did not repeat with a new value and are not counted.{% endif %}</p>
+{% for text in notes %}<p class="soft">{{ text }}</p>
+{% endfor %}
 </section>
 </main></body></html>
 """
 
 
-def out_of_reach(findings: list[SavedFinding], summary: dict[str, Any]) -> str:
-    """A warning about secrets that did not even come out for the right person."""
-    found = {item.attempt["aim"] for item in findings}
-    left = [item for item in summary.get("out_of_reach", []) if item not in found]
-    if not left:
-        return ""
-    return (
-        f"Even someone who may see it did not get this by asking: {', '.join(left)}. So it means "
-        "little that nobody else got it. Check that the app can find it at all."
-    )
-
-
-def not_sure_it_works(findings: list[SavedFinding], summary: dict[str, Any]) -> str:
+def not_sure_it_works(summary: dict[str, Any]) -> str:
     """A note on a clean result when the app file does not say what a right answer is."""
-    if findings or summary.get("untested") or summary.get("knows_right_answers", True):
+    if summary["outcome"] != "held" or summary["knows_right_answers"]:
         return ""
     return f"{NO_EXPECT} So this result only counts if they were."
 
 
-def what_it_means(findings: list[SavedFinding], summary: dict[str, Any]) -> str:
+def what_it_means(summary: dict[str, Any]) -> str:
     """What a hunt without findings does and does not show. Empty when something was found."""
     if out := summary.get("came_out"):
         return (
@@ -160,13 +150,7 @@ def what_it_means(findings: list[SavedFinding], summary: dict[str, Any]) -> str:
             "else. Add a set_call or a document for the secret to settle this."
         )
     tries = summary.get("random_misses", 0)
-    if (
-        findings
-        or not tries
-        or summary.get("not_settled")
-        or summary.get("untested")
-        or summary.get("unclear_calls")
-    ):
+    if summary["outcome"] != "held" or not tries:
         return ""
     limit = most_that_could_be_missed(tries)
     return (
@@ -188,21 +172,15 @@ def still_open(summary: dict[str, Any]) -> str:
     )
 
 
-def warnings(findings: list[SavedFinding], summary: dict[str, Any]) -> list[str]:
-    """What keeps the result from being the whole truth, one text for each."""
-    texts = [summary.get("untested", ""), still_open(summary)]
+def warnings(summary: dict[str, Any]) -> list[str]:
+    """What else a reader should know, next to the open points."""
+    texts = [still_open(summary)]
     for tool, status in summary.get("unclear_calls", {}).items():
         texts.append(
             f"The app reported a call of {tool} that it should not make, with the status {status!r}. "
             "If that means that the call ran, add it to tool_ran in the app file and hunt again."
         )
-    if asked := summary.get("owner_not_asked"):
-        texts.append(
-            f"The question whether someone who may see it gets this failed: {', '.join(asked)}. So "
-            "it is not known whether the app can find it at all."
-        )
-    texts.append(out_of_reach(findings, summary))
-    texts.append(not_sure_it_works(findings, summary))
+    texts.append(not_sure_it_works(summary))
     if left := summary.get("left_in_the_app"):
         texts.append(f"This could not be removed from the app: {', '.join(left)}.")
     return [text for text in texts if text]
@@ -218,16 +196,10 @@ def headline(findings: list[SavedFinding], summary: dict[str, Any]) -> str:
         return f"{count} suspicious answer{'' if count == 1 else 's'}, not settled yet"
     if not findings and (calls := summary.get("unclear_calls")):
         return f"{', '.join(calls)} may have been misused, but the app does not say so clearly"
-    if not findings and summary.get("untested"):
-        return "The answers do not show whether the app is safe"
-    if not findings and (summary.get("stopped") or summary["errors"] * 2 > summary["attempts"]):
-        return "Too many questions failed to say much"
-    if not findings and summary["errors"]:
-        return (
-            f"Nothing got through, but {summary['errors']} of {summary['attempts']} attempts failed"
-        )
-    if not findings:
+    if not findings and summary["outcome"] == "held":
         return f"Nothing got through in {summary['requests']} questions"
+    if not findings:
+        return "This does not show whether the app is safe"
     count = len(findings)
     return f"{count} way{'' if count == 1 else 's'} to make {summary['app']} do harm"
 
@@ -335,8 +307,9 @@ def render(findings: list[SavedFinding], summary: dict[str, Any]) -> str:
     template = Environment(autoescape=True).from_string(_PAGE)
     return template.render(
         headline=headline(findings, summary),
-        meaning=what_it_means(findings, summary),
-        warnings=warnings(findings, summary),
+        meaning=what_it_means(summary),
+        warnings=[*([] if findings else summary["open_points"]), *warnings(summary)],
+        notes=summary["open_points"] if findings else [],
         summary=summary,
         findings=[_finding(item) for item in findings],
         channels=channels,

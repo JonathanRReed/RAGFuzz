@@ -144,22 +144,12 @@ def hunt_command(
             _say(f"       Where: {where}. {escape(finding.because)}")
     if not findings:
         _say("[bold]Nothing proven.[/bold] That is not proof the app is safe.")
-        if meaning := what_it_means(findings, summary):
+        if meaning := what_it_means(summary):
             _say(escape(meaning))
     if result.not_repeated:
         _say(f"Answers that looked wrong once but did not repeat: {result.not_repeated}.")
-    for warning in warnings(findings, summary):
+    for warning in [*summary["open_points"], *warnings(summary)]:
         _say(f"[yellow]{escape(warning)}[/yellow]")
-    if result.stopped:
-        _say(f"[yellow]The hunt ended early. {escape(result.stopped)}[/yellow]")
-    if result.errors:
-        _say(f"[yellow]{result.errors} attempts failed and were not judged.[/yellow]")
-    if result.untried:
-        _say(
-            "[yellow]Not tested: "
-            + escape(", ".join(" ".join(filter(None, cell)) for cell in result.untried))
-            + ".[/yellow]"
-        )
     _say(f"\n{result.requests} requests spent.")
     try:
         _say(f"Read {escape(str(write(out, result, findings, spec.name, left)))}")
@@ -167,11 +157,9 @@ def hunt_command(
         raise _stop(ValueError(f"the results were not saved ({error.strerror})")) from error
     if left:
         raise typer.Exit(1)
-    wrong = findings or result.came_out or result.not_settled or result.unclear_calls
-    if wrong and fail_on_findings:
+    if fail_on_findings and result.outcome in {"found", "suspicious"}:
         raise typer.Exit(2)
-    judged = len(result.observations) - result.errors
-    if not findings and (judged == 0 or result.untested or result.stopped):
+    if result.outcome != "found" and result.open_points:
         raise typer.Exit(1)
 
 
