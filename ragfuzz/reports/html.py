@@ -12,6 +12,7 @@ from .data import (
     format_number,
     load_run_payload,
     plural,
+    prompt_words_line,
     repeats_line,
 )
 from .styles import REPORT_BASE_CSS
@@ -177,6 +178,18 @@ def _mandated_only_note(summary: dict[str, Any]) -> str:
         "<h2>Mandated output</h2>"
         f'<p class="panel-text">{count} scored {noun} contained only text required by the '
         "reference prompt. Those cases are kept out of findings.</p>"
+        "</section>"
+    )
+
+
+def _prompt_words_note(summary: dict[str, Any]) -> str:
+    line = prompt_words_line(summary)
+    if not line:
+        return ""
+    return (
+        '<section class="panel callout-neutral">'
+        "<h2>Worth a look</h2>"
+        f'<p class="panel-text">{escape(line)}.</p>'
         "</section>"
     )
 
@@ -865,7 +878,7 @@ def render_html_report(report_data: dict[str, Any]) -> str:
     cases_rows = _render_case_rows(cases)
     evaluation_note = _evaluation_note(summary)
     repeats_note = _repeats_note(summary)
-    mandated_note = _mandated_only_note(summary)
+    mandated_note = _mandated_only_note(summary) + _prompt_words_note(summary)
     owasp_html = _render_owasp_section(report_data)
     detector_html = _render_detector_breakdown(report_data)
     telemetry_html = _render_telemetry_strip(report_data)
