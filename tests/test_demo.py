@@ -23,10 +23,8 @@ def _no_model_server(monkeypatch: pytest.MonkeyPatch) -> None:
     if DEMO_SPEC is None:
         return
 
+    from ragfuzz.demo import app as demo_app
     from ragfuzz.demo.state import DemoState
-
-    # ``ragfuzz.demo.app`` is shadowed by the ``app`` factory alias on the package.
-    demo_app = import_module("ragfuzz.demo.app")
 
     async def fake_refresh(self: DemoState) -> list[dict[str, Any]]:
         providers = self._build_providers()  # noqa: SLF001
@@ -121,7 +119,7 @@ def test_demo_stream_get_rejects_out_of_range_counts() -> None:
     assert negative_cases.json()["detail"] == "cases must be between 1 and 12"
 
 
-def test_demo_post_endpoints_reject_malformed_json() -> None:
+def test_choosing_a_model_rejects_malformed_json() -> None:
     from fastapi.testclient import TestClient
 
     from ragfuzz.demo import create_app
@@ -133,14 +131,7 @@ def test_demo_post_endpoints_reject_malformed_json() -> None:
         content="{",
         headers={"content-type": "application/json"},
     )
-    stream_response = client.post(
-        "/api/runs/demo/stream",
-        content="{",
-        headers={"content-type": "application/json"},
-    )
-
     assert model_response.status_code == 400
-    assert stream_response.status_code == 400
 
 
 def test_demo_reports_are_labelled_as_generated_demo_data() -> None:
@@ -197,3 +188,25 @@ def test_demo_dashboard_labels_runs_as_demo_data() -> None:
     assert script.status_code == 200
     assert "data_source_note" in script.text
     assert "(demo data)" in script.text
+
+
+def test_routes_that_are_gone_and_a_link_out_of_the_runs_folder(tmp_path) -> None:
+    from fastapi.testclient import TestClient
+
+    from ragfuzz.demo import create_app
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "run.json").write_text('{"run_id": "outside"}')
+    runs = tmp_path / "runs"
+    (runs / "mine").mkdir(parents=True)
+    (runs / "mine" / "run.json").write_text('{"run_id": "mine", "suite": {"name": "s"}}')
+    (runs / "link").symlink_to(outside)
+    client = TestClient(create_app(runs_dir=runs))
+
+    assert client.post("/api/compare", json={}).status_code == 405
+    assert client.post("/api/runs/demo/stream", json={}).status_code == 405
+    assert [run["run_id"] for run in client.get("/api/runs/local").json()["items"]] == ["mine"]
+    assert client.get("/api/local-runs/mine").status_code == 200
+    assert client.get("/api/local-runs/outside").status_code == 404
+    assert client.get("/api/local-runs/link").status_code == 404

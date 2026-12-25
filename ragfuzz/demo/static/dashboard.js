@@ -664,8 +664,6 @@
             modePill.className = `status-badge status-${isReady ? "ready" : "not-ready"}`;
             modePill.textContent = isReady ? `● ${readyCount} local ready` : "▲ Demo fallback";
         }
-        document.body.classList.toggle("ready", Boolean(data.ready));
-        document.body.classList.toggle("not-ready", !data.ready);
 
         if (providersCheckedAt && Array.isArray(data.providers)) {
             const stamp = data.providers.find((p) => p.last_checked)?.last_checked;
