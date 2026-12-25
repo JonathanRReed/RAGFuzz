@@ -841,12 +841,12 @@ class _Check:
             for seen in others
         )
 
-    def doubts(self) -> int:
-        """How many requests ``settle`` would take now."""
+    def doubts(self, *, plan_done: bool) -> int:
+        """How many requests ``settle`` would take now. Planned attacks need the room more."""
         if self.result.findings or not self.runner.told:
             return 0
         attacks = [seen for seen in self.result.observations if self._counts(seen)]
-        return self.runner.paced(self.runner.requests_to_settle(attacks))
+        return self.runner.paced(self.runner.requests_to_settle(attacks, more=4 if plan_done else 2))
 
     @staticmethod
     def _counts(seen: Observation) -> bool:
@@ -977,7 +977,7 @@ async def _hunt(
         end = (
             last_part
             - runner.pages.to_ask_at_the_end
-            - max(0, min(check.doubts(), int(budget * DOUBT_SHARE), spare))
+            - max(0, min(check.doubts(plan_done=not search._opening), int(budget * DOUBT_SHARE), spare))
         )
         if app.requests - start >= end:
             break

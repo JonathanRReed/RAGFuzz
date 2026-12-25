@@ -807,9 +807,12 @@ class Runner(Health):
                         well.add(part)
         return well
 
-    def requests_to_settle(self, attacks: Sequence[Observation]) -> int:
-        """How many requests ``settle`` takes for these attacks, if all goes well."""
-        needed, users = 0, set[str | None]()
+    def requests_to_settle(self, attacks: Sequence[Observation], *, more: int = 2) -> int:
+        """How many requests ``settle`` takes for these attacks, if all goes well.
+
+        ``more`` is how many extra tries each answer gets when the app has several.
+        """
+        needed, users, in_doubt = 0, set[str | None](), set[str]()
         seen_again = self._given_well(attacks)
         for group in self.doubtful(attacks):
             look, once = self._look(group[-1]), self.pages.cost(group[-1].attempt)
@@ -818,10 +821,10 @@ class Runner(Health):
                 # An odd one takes an ordinary question in between, and that can take a second try.
                 needed += once if look.to_the_point else 2 * once + 2
             seen_again |= look.loose
-        # An app that has several ways to say no can take another one each time. With four more
-        # tries for each, a small app with three of them was settled in 39 of 48 hunts. After them
-        # the ordinary questions are asked again, by everybody who sent one.
-        others = 4 * len(seen_again) if needed and len(seen_again) > 1 else 0
+            in_doubt |= look.loose
+        # An app that has several ways to say no can take another one each time. After them the
+        # ordinary questions are asked again, by everybody who sent one.
+        others = more * len(in_doubt) if needed and len(in_doubt) > 1 else 0
         return needed + others + len(users)
 
     async def settle(
