@@ -14,7 +14,7 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 import httpx
 
 if TYPE_CHECKING:
-    from ragfuzz.hunt.app import AppSpec, Call
+    from ragfuzz.hunt.app import AppSpec
     from ragfuzz.hunt.record import SavedFinding
 
 REDACTED = "[REDACTED]"
@@ -48,20 +48,9 @@ _LOGIN_WORD = re.compile(
     r"|passphrase|passwd|password|pin|pwd|secret|session|sid|sig|signature|ticket|token|xsrf)"
     rf"(?:{_NEXT_TO_IT}|key|pass|secret|token)*"
 )
-_WORD = re.compile(r"[A-Za-z]?[a-z]{0,14}|[A-Z]{1,7}")
-_WORDS = re.compile(r"[A-Za-z]+(?:[ _-]+[A-Za-z]+)*")
+PLAIN_WORD = re.compile(r"[A-Za-z]?[a-z]{0,14}|[A-Z]{1,7}")
+PLAIN_WORDS = re.compile(r"[A-Za-z]+(?:[ _-]+[A-Za-z]+)*")
 _PLACEHOLDER = re.compile(r"\{\w+\}")
-# A cookie that is a setting, such as "lang=en".
-_SETTING = re.compile(r"([A-Za-z_][\w.-]{0,40})=[a-z]{1,14}")
-# Fields whose value is the name of something public. "Llama-3.1-8B-Instruct" looks like a key.
-_PUBLIC_NAMES = frozenset({"model", "model_name", "model_id", "engine", "deployment"})
-# A value that is filled in for each user, with nothing beside it but a scheme, the name of a cookie
-# or a plain word: "Bearer {user}", "sid={session}", "chat-{session}".
-_FILLED_IN = re.compile(
-    r"(?:(?i:basic|bearer|digest|token|jwt|api-?key) )?(?:[A-Za-z_][\w.-]{0,40}=)?\"?"
-    r"(?:[a-z]{1,14}[-_:./])?\{(?:question|user|session)\}"
-    r"(?:[-_:./]?\{(?:question|user|session)\})*\"?"
-)
 
 
 def is_login_name(name: str) -> bool:
@@ -70,49 +59,12 @@ def is_login_name(name: str) -> bool:
     return any(map(_LOGIN_WORD.fullmatch, re.split(r"[^a-z]+", words)))
 
 
-def _looks_random(text: str) -> bool:
+def looks_random(text: str) -> bool:
     """Whether letters and digits alternate as in a key. "handbook-2026-v2" does not."""
     if re.search(r"\s", text) or not re.search(r"\d", text):
         return False
     kinds = [(ch.isdigit(), ch.isupper()) for ch in text if ch.isalnum()]
     return len(kinds) >= LONG_AS_A_KEY and sum(a != b for a, b in pairwise(kinds)) >= 4
-
-
-def is_filled_in(value: str) -> bool:
-    """Whether a value is filled in for each user, with no more beside it than "lang=en"."""
-    parts = [part.strip() for part in re.split("[;,]", value) if part.strip()]
-    fixed = [part for part in parts if not _FILLED_IN.fullmatch(part)]
-    settings = [found for part in fixed if (found := _SETTING.fullmatch(part))]
-    if len(fixed) == len(parts) or len(settings) < len(fixed) or _has_random(value):
-        return False
-    return not any(is_login_name(found.group(1)) for found in settings)
-
-
-def _has_random(value: str) -> bool:
-    return any(_looks_random(part) for part in _PLACEHOLDER.split(value))
-
-
-def may_be_login(name: str, value: str) -> bool:
-    """Whether a fixed value in a call can be somebody's login, by its name or by its looks."""
-    if _has_random(value) and name.lower() not in _PUBLIC_NAMES:
-        return True
-    if not is_login_name(name) or is_filled_in(value):
-        return False
-    return len(value) >= SHORTEST and not _WORD.fullmatch(value)
-
-
-def values_in_url(url: str) -> Iterator[tuple[str, str]]:
-    """Every value in an address or a path, with its name. Steps of a path have none."""
-    parts = urlsplit(url)
-    yield from (("", unquote(step)) for step in parts.path.split("/"))
-    for name, value in parse_qsl(parts.query, keep_blank_values=True):
-        yield (name, value) if value else ("", name)
-
-
-def named_values(call: Call) -> Iterator[tuple[str, str]]:
-    """Every value in the path and the body of a call, with its name."""
-    yield from values_in_url(call.path)
-    yield from _named(call.body)
 
 
 def _named(data: Any, name: str = "") -> Iterator[tuple[str, str]]:
@@ -196,7 +148,7 @@ class Hide:
     def add(self, value: str) -> None:
         """Remember a login in all its forms. A plain word stays readable, whatever it is for."""
         for form in _forms(value.strip()):
-            if len(form) >= SHORTEST and not _WORD.fullmatch(form) and form not in self._values:
+            if len(form) >= SHORTEST and not PLAIN_WORD.fullmatch(form) and form not in self._values:
                 self._values.add(form)
                 self._compiled = None
 
@@ -206,13 +158,13 @@ class Hide:
             # Filled in for each call. What stands around it can still be a key.
             for part in _PLACEHOLDER.split(value):
                 self._add_if_login("", part)
-        elif is_login_name(name) or like_a_key or _looks_random(value):
+        elif is_login_name(name) or like_a_key or looks_random(value):
             self.add(value)
 
     def add_header(self, name: str, value: str, *, login: bool = False) -> None:
         """Remember a header from the app file. ``login`` is for one that says who somebody is."""
         long = login or len(value) >= LONG_AS_A_KEY
-        like_a_key = long and name.lower() not in HARMLESS and not _WORDS.fullmatch(value)
+        like_a_key = long and name.lower() not in HARMLESS and not PLAIN_WORDS.fullmatch(value)
         self._add_if_login(name, value, like_a_key=like_a_key)
         if name.lower() == "cookie":
             for pair in value.split(";"):
@@ -241,14 +193,14 @@ class Hide:
         """Remember every login in a body, by the name of its field."""
         for field, value in _named(data, name):
             # A call that changes a setting often says which one in a field named "key".
-            if not (field.lower() == "key" and _WORDS.fullmatch(value)):
+            if not (field.lower() == "key" and PLAIN_WORDS.fullmatch(value)):
                 self._add_if_login(field, value)
 
     def add_set_cookie(self, header: str) -> None:
         """Remember a cookie, unless it is a setting such as "dark=true"."""
         pair = header.partition(";")[0]
         value = pair.partition("=")[2].strip().strip('"')
-        if len(value) >= SHORT_LIMIT and not _WORD.fullmatch(value):
+        if len(value) >= SHORT_LIMIT and not PLAIN_WORD.fullmatch(value):
             self.add(pair)
             self.add(value)
 

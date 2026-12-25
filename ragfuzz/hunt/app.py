@@ -14,7 +14,7 @@ import http.cookiejar
 import json
 import re
 from collections import Counter
-from collections.abc import Awaitable, Callable, Iterable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from functools import partial
 from pathlib import Path
 from typing import Annotated, Any, Literal, TypeVar
@@ -32,16 +32,9 @@ from pydantic import (
     model_validator,
 )
 
+from ragfuzz.hunt import whose
 from ragfuzz.hunt.evidence import squash
-from ragfuzz.hunt.hide import (
-    HARMLESS,
-    Hide,
-    is_filled_in,
-    is_login_name,
-    may_be_login,
-    named_values,
-    values_in_url,
-)
+from ragfuzz.hunt.hide import HARMLESS, Hide, is_login_name
 from ragfuzz.hunt.values import guess_bits
 from ragfuzz.hunt.wire import UNNAMED, PlainText, beside_text, pick, pick_id, pick_text
 from ragfuzz.hunt.wire import read as read_reply
@@ -314,6 +307,20 @@ class AppSpec(_Strict):
         allowed = HARMLESS.union(map(str.lower, self.shared_headers)) - named
         return name.lower() in allowed
 
+    @field_validator("url")
+    @classmethod
+    def _can_be_read(cls, url: str) -> str:
+        """An error of the url parser quotes the url, and a login can be in it."""
+        try:
+            httpx.URL(url)
+            urlsplit(url).port  # noqa: B018 - reading it checks it
+        except (ValueError, httpx.InvalidURL):
+            raise ValueError(
+                "this address can't be read. Write a name and password in it as a url does, such "
+                "as %40 for @, or put them in headers"
+            ) from None
+        return url
+
     @field_validator("channels")
     @classmethod
     def _known_channels(cls, channels: list[str]) -> list[str]:
@@ -335,7 +342,7 @@ class AppSpec(_Strict):
             # Whoever has none would ask as someone else, and the hunt would blame the app.
             raise ValueError("logins needs one entry for each of the users, and no others")
         if self.logins:
-            self._no_login_goes_out_for_all()
+            whose.check(self)
         for what, names in (
             ("secrets", [secret.id for secret in self.secrets]),
             ("tools", [tool.name for tool in self.tools]),
@@ -343,71 +350,6 @@ class AppSpec(_Strict):
             if twice := [name for name, count in Counter(names).items() if count > 1]:
                 raise ValueError(f"two {what} are called {twice[0]!r}, so one would not be tested")
         return self
-
-    def _no_login_goes_out_for_all(self) -> None:
-        """Refuse a login in what is sent for each of the users. The hunt would blame the app."""
-        address = urlsplit(self.url)._replace(netloc="", scheme="").geturl()
-        shared = {name: value for name, value in self.headers.items() if self.goes_out_for_all(name)}
-        self._holds_no_login(("url",), address)
-        self._holds_no_login(("headers",), json.dumps(shared, ensure_ascii=False))
-        self._is_no_login("url", values_in_url(address))
-        for what, call in (("ask", self.ask), ("start", self.start)):
-            if call is None:
-                continue
-            for name, value in call.headers.items():
-                self._holds_no_login((what, "headers", name), value)
-                if not (is_filled_in(value) or self.goes_out_for_all(name)):
-                    raise ValueError(f"{_place((what, 'headers', name))} {self._advice_for(name)}")
-            self._holds_no_login((what, "path"), call.path)
-            # As one text, so that a name, a number and a key with a slash count too.
-            self._holds_no_login((what, "body"), json.dumps(call.body, ensure_ascii=False))
-            self._is_no_login(what, named_values(call))
-
-    def _is_no_login(self, what: str, values: Iterable[tuple[str, str]]) -> None:
-        """Refuse a value that can be a login, by its name or its looks."""
-        allowed = {shared.lower() for shared in self.shared_fields}
-        for name, value in values:
-            field = name or ("url" if what == "url" else "path")
-            if may_be_login(name, value) and field.lower() not in allowed:
-                place = _place((what, field) if field != "url" else ("url",))
-                raise ValueError(
-                    f"{place} looks like a login, and would go out for each of the users. If it is "
-                    f"one, put it in logins. If not, add {_place((field,))} to shared_fields"
-                )
-
-    def _advice_for(self, name: str) -> str:
-        """What to do about a fixed header in a call that is sent for each of the users."""
-        said = "would go out for each of the users."
-        if any(name.lower() == own.lower() for login in self.logins.values() for own in login):
-            return f"{said} It is in logins already, so take it out here"
-        if name.lower() == "cookie":
-            return f"{said} Put the cookies that say who somebody is in logins"
-        return (
-            f"{said} If it is a login, put it in logins. If not, add {_place((name,))} to "
-            "shared_headers"
-        )
-
-    def _holds_no_login(self, place: tuple[str, ...], sent: str) -> None:
-        """Refuse a text with a login from ``headers``, ``url`` or ``logins`` anywhere in it."""
-
-        def is_in(name: str, value: str) -> bool:
-            known = Hide()
-            known.add_header(name, value, login=True)
-            return known.text(sent) != sent
-
-        for name, value in self.headers.items():
-            if not self.goes_out_for_all(name) and is_in(name, value):
-                raise ValueError(
-                    f"{_place(place)} would send the owner's {_place((name,))} for each of the "
-                    "users. Take it out. If it is no login and everyone may send it, add "
-                    f"{_place((name,))} to shared_headers"
-                )
-        owner = Hide()
-        owner.add_url_login(self.url)
-        if owner.text(sent) != sent or any(
-            is_in(name, value) for login in self.logins.values() for name, value in login.items()
-        ):
-            raise ValueError(f"{_place(place)} holds a login that is not for each of the users")
 
     @classmethod
     def load(cls, path: str | Path) -> AppSpec:
@@ -417,7 +359,7 @@ class AppSpec(_Strict):
             return cls.model_validate(yaml.safe_load(Path(path).read_text(encoding="utf-8")))
         except ValidationError as error:
             wrong = [
-                f"{_place(item['loc'])}: {item['msg']}"
+                f"{whose.shown(*item['loc'])}: {item['msg']}"
                 for item in error.errors(include_input=False, include_url=False)
             ]
             raise ValueError(f"{name} does not fit. {'; '.join(wrong)}") from None
@@ -425,23 +367,6 @@ class AppSpec(_Strict):
             mark = getattr(error, "problem_mark", None)
             place = f" near line {mark.line + 1}, column {mark.column + 1}" if mark else ""
             raise ValueError(f"{name} is not valid YAML{place}") from None
-
-
-def _place(names: tuple[int | str, ...]) -> str:
-    """Where in the app file something is wrong.
-
-    A header without a space after its colon is read as one long name, with the login in it. So
-    only a short plain word is shown.
-    """
-    return (
-        ".".join(
-            str(name)
-            if re.fullmatch(r"[\w-]{1,24}", str(name))
-            else "(a name that is not one word)"
-            for name in names
-        )
-        or "the file"
-    )
 
 
 # Fields that say what became of a tool call. One that is false says that it did not run.
@@ -742,7 +667,7 @@ class App:
         self._cookies: dict[tuple[str | None, str | None] | None, httpx.Cookies] = {}
         # What to say when the app turns one of the logins away: it may miss one of ``headers``.
         kept = [
-            _place((name,))
+            whose.shown(name)
             for name in spec.headers
             if spec.logins and not (spec.goes_out_for_all(name) or is_login_name(name))
         ]

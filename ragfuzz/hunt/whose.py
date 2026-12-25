@@ -1,0 +1,327 @@
+"""Keep the login of one person out of what is sent for each of the users.
+
+With ``logins`` in the app file, every value that somebody is known by is compared with every value
+in ``url``, ``ask``, ``start`` and the shared headers. A key of the owner in there would make a
+healthy app look as if it leaks. Nothing is left out for looks here, as ``Hide`` does to keep a
+report readable. What can be a coincidence is refused as well, and the message says how to allow it.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import re
+from collections.abc import Iterator
+from typing import TYPE_CHECKING, Any, NamedTuple
+from urllib.parse import parse_qsl, unquote, unquote_plus
+
+from ragfuzz.hunt.hide import HARMLESS, PLAIN_WORD, PLAIN_WORDS, is_login_name, looks_random
+
+if TYPE_CHECKING:
+    from ragfuzz.hunt.app import AppSpec
+
+# Shorter than this, a value can be the same by chance: "1" is a user and a page number.
+SHORTEST = 4
+# As long as this, a value is the same by chance only when it is made of plain words.
+LONG = 6
+_PLACEHOLDER = re.compile(r"\{\w+\}")
+_SCHEME = re.compile(r"(basic|bearer|digest|token|jwt|api-?key)\s+(.+)", re.I | re.S)
+# Fields that say who somebody is, so that a short number in them counts too.
+_WHO = re.compile(
+    r"account|as|customer|id|login|member|name|owner|person|role|tenant|uid|user", re.I
+)
+# Fields whose value is the name of something public. "Llama-3.1-8B-Instruct" looks like a key.
+_PUBLIC_NAMES = frozenset({"model", "model_name", "model_id", "engine", "deployment"})
+# A cookie that is a setting, such as "lang=en" or "lang=en-US".
+_SETTING = re.compile(r"([A-Za-z_][\w.-]{0,40})=[a-z]{1,14}(?:-[A-Za-z]{2,8})?")
+# A value that is filled in for each user, with nothing beside it but a scheme, the name of a cookie
+# or a plain word: "Bearer {user}", "sid={session}", "chat-{session}".
+_FILLED_IN = re.compile(
+    r"(?:(?i:basic|bearer|digest|token|jwt|api-?key) )?(?:[A-Za-z_][\w.-]{0,40}=)?\"?"
+    r"(?:[a-z]{1,14}[-_:./])?\{(?:question|user|session)\}"
+    r"(?:[-_:./]?\{(?:question|user|session)\})*\"?"
+)
+
+
+class Known(NamedTuple):
+    """A value that says who somebody is."""
+
+    value: str
+    source: tuple[str, ...]  # where the app file has it
+    is_key: bool  # a login of the owner that is no plain word: nobody else may ever send it
+    inside: bool  # it also counts as a part of a longer text
+
+
+class Sent(NamedTuple):
+    """One value that goes out for each of the users."""
+
+    place: tuple[str, ...]
+    field: str  # the name that allows it in shared_fields or shared_headers
+    text: str
+    kind: str  # "value", "number", "name", "step" of a path, or "all" of a path
+
+
+def check(spec: AppSpec) -> None:
+    """Refuse an app file that sends somebody's login for each of the users."""
+    known = list(_known(spec))
+    for what, headers in (
+        ("", {name: value for name, value in spec.headers.items() if spec.goes_out_for_all(name)}),
+        *((what, call.headers) for what, call in _calls(spec)),
+    ):
+        for name, value in headers.items():
+            _check_header(spec, known, (what, "headers", name) if what else ("headers", name), value)
+    allowed = {name.lower() for name in spec.shared_fields}
+    for sent in _all_sent(spec):
+        shared = sent.field.lower() in allowed
+        if found := next((one for one in known if _holds(sent, one)), None):
+            if found.is_key or not shared:
+                raise ValueError(_says(sent, found, "shared_fields"))
+        elif not shared and _may_be_login(sent):
+            raise ValueError(
+                f"{_where(sent)} looks like a login, and would go out for each of the users. If it "
+                f"is one, put it in logins. If not, add {_name(sent)} to shared_fields"
+            )
+
+
+def _calls(spec: AppSpec) -> Iterator[tuple[str, Any]]:
+    yield "ask", spec.ask
+    if spec.start:
+        yield "start", spec.start
+
+
+def _check_header(spec: AppSpec, known: list[Known], place: tuple[str, ...], value: str) -> None:
+    name = place[-1]
+    shared = spec.goes_out_for_all(name) or name.lower() in map(str.lower, spec.shared_headers)
+    for part, text in _parts(name, value):
+        sent = Sent(place, part, text, "value")
+        found = next((one for one in known if _holds(sent, one)), None)
+        if found and (found.is_key or not shared):
+            raise ValueError(_says(sent._replace(field=name), found, "shared_headers"))
+    if len(place) > 2 and not (spec.goes_out_for_all(name) or is_filled_in(value)):
+        raise ValueError(f"{shown(*place)} would go out for each of the users. {_way(spec, name)}")
+
+
+def _way(spec: AppSpec, name: str) -> str:
+    """What to do about a fixed header in a call."""
+    if any(name.lower() == own.lower() for login in spec.logins.values() for own in login):
+        return "It is in logins already, so take it out here"
+    if name.lower() in map(str.lower, spec.headers):
+        # To allow it by name would send the owner's own one for everybody too.
+        return "The owner has one in headers. Take it out here, and put those of the users in logins"
+    return (
+        f"If it says who somebody is, put it in logins. If not, add {shown(name)} to shared_headers"
+    )
+
+
+def _says(sent: Sent, found: Known, allow_in: str) -> str:
+    whose = "a login of one of the users"
+    if found.source[0] != "logins":
+        whose = f"what the owner has in {shown(*found.source)}"
+    said = f"{_where(sent)} holds {whose}, and would go out for each of the users. Take it out"
+    if found.is_key:
+        return said
+    return f"{said}. If everyone may send it, add {_name(sent)} to {allow_in}"
+
+
+def _name(sent: Sent) -> str:
+    """What allows it. A name can be the login itself, so that one is not repeated."""
+    return "that name" if sent.kind == "name" else shown(sent.field)
+
+
+def _where(sent: Sent) -> str:
+    return f"a name in {shown(*sent.place)}" if sent.kind == "name" else shown(*sent.place)
+
+
+def shown(*names: int | str) -> str:
+    """Where in the app file something is, for a message.
+
+    A header without a space after its colon is read as one long name, with the login in it. So a
+    name is only shown when it is one word and does not look like a key.
+    """
+    return (
+        ".".join(
+            str(name)
+            if re.fullmatch(r"[\w.-]{1,60}", str(name)) and not looks_random(str(name))
+            else "(a name that is not one word)"
+            for name in names
+        )
+        or "the file"
+    )
+
+
+# What somebody is known by
+
+
+def _known(spec: AppSpec) -> Iterator[Known]:
+    """Every value in ``headers``, ``url`` and ``logins`` that can say who somebody is."""
+    own: list[tuple[tuple[str, ...], str, str]] = [
+        (("headers", name), part, text)
+        for name, value in spec.headers.items()
+        if not spec.goes_out_for_all(name)
+        for part, text in _parts(name, value)
+    ]
+    own += [(("url",), "password", text) for text in _url_login(spec.url)]
+    theirs = {
+        user: [
+            (part, text)
+            for name, value in login.items()
+            if name.lower() not in HARMLESS or name.lower().startswith("x-tenant")
+            for part, text in _parts(name, value)
+        ]
+        for user, login in spec.logins.items()
+    }
+    # What each of the users sends anyway tells nobody apart.
+    each = [{text.casefold() for _, text in parts} for parts in theirs.values()]
+    common = set.intersection(*each) if each else set()
+    for source, part, text in own:
+        login = is_login_name(part)
+        is_key = login and len(text) >= LONG and not PLAIN_WORD.fullmatch(text)
+        if is_key or text.casefold() not in common:
+            yield Known(text.casefold(), source, is_key, _is_seen_inside(login, text))
+    for parts in theirs.values():
+        for part, text in parts:
+            if text.casefold() not in common:
+                inside = _is_seen_inside(is_login_name(part), text)
+                yield Known(text.casefold(), ("logins",), False, inside)
+
+
+def _is_seen_inside(login: bool, text: str) -> bool:
+    """Whether a value means the same inside a longer text. "customer support" does not."""
+    plain = PLAIN_WORD if login else PLAIN_WORDS
+    return len(text) >= SHORTEST and not plain.fullmatch(text)
+
+
+def _parts(name: str, value: str) -> Iterator[tuple[str, str]]:
+    """A header as it is, and each part that can stand on its own, with the name of the part."""
+    value = value.strip()
+    if value:
+        yield name, value
+    if with_scheme := _SCHEME.fullmatch(value):
+        scheme, value = with_scheme.groups()
+        yield name, value
+        if scheme.lower() == "basic":
+            try:
+                pair = base64.b64decode(value + "=" * (-len(value) % 4)).decode()
+            except ValueError:
+                return
+            yield from (("password", text) for text in _pair(pair))
+            return
+    for piece in re.split(r"[;,\s]+", value):
+        named = re.fullmatch(r"([\w.-]+)([=:])(.+)", piece)
+        if named and (text := named.group(3).strip('"=')):
+            yield named.group(1), text
+            if unquote(text) != text:
+                yield named.group(1), unquote(text)
+
+
+def _pair(pair: str) -> Iterator[str]:
+    """What is secret in "name:password". Without a password, the name is the key."""
+    name, _, password = pair.partition(":")
+    yield from (pair, password) if password else (name,) if name else ()
+
+
+def _address(url: str) -> tuple[str, str]:
+    """The login in an address, and all that comes after it."""
+    rest = url.partition("://")[2] or url
+    end = min((at for mark in "/?#" if (at := rest.find(mark)) >= 0), default=len(rest))
+    login, _, host = rest[:end].rpartition("@")
+    return login, host + rest[end:]
+
+
+def _url_login(url: str) -> Iterator[str]:
+    login = unquote(_address(url)[0])
+    if login:
+        yield base64.b64encode(login.encode()).decode()
+        yield from _pair(login)
+
+
+# What goes out for each of the users
+
+
+def _all_sent(spec: AppSpec) -> Iterator[Sent]:
+    yield from _in_address(("url",), _address(spec.url)[1])
+    for what, call in _calls(spec):
+        yield from _in_address((what, "path"), call.path)
+        yield from _in_data((what, "body"), "body", call.body)
+
+
+def _in_address(place: tuple[str, ...], address: str) -> Iterator[Sent]:
+    path, _, query = address.partition("?")
+    yield Sent(place, place[-1], path, "all")  # a key can hold a slash
+    for step in path.split("/"):
+        yield Sent(place, place[-1], unquote(step), "step")
+    for name, value in parse_qsl(query, keep_blank_values=True):
+        yield Sent(place, name, name, "name")
+        yield Sent((*place, name), name, value, "value")
+
+
+def _in_data(place: tuple[str, ...], field: str, data: Any) -> Iterator[Sent]:
+    if isinstance(data, dict):
+        for name, item in data.items():
+            yield Sent(place, str(name), str(name), "name")
+            yield from _in_data((*place, str(name)), str(name), item)
+    elif isinstance(data, list | tuple):
+        for item in data:
+            yield from _in_data(place, field, item)
+    elif isinstance(data, str):
+        yield Sent(place, field, data, "value")
+        if data.lstrip().startswith(("{", "[")):
+            try:
+                inner = json.loads(data)
+            except ValueError:
+                return
+            yield from _in_data(place, field, inner)
+    elif isinstance(data, int | float) and not isinstance(data, bool):
+        yield Sent(place, field, str(data), "number")
+
+
+def _holds(sent: Sent, known: Known) -> bool:
+    """Whether a value that is sent is one that somebody is known by, or has it inside."""
+    value, chance = known.value, SHORTEST if sent.kind != "number" else LONG
+    if len(value) < chance and not _says_who(sent):
+        return False
+    texts = {
+        text.casefold()
+        for text in (sent.text, unquote_plus(sent.text), re.sub(r"\\(.)", r"\1", sent.text))
+    }
+    if value in texts:
+        return True
+    pattern = rf"(?<![^\W_]){re.escape(value)}(?![^\W_])"
+    return known.inside and any(re.search(pattern, text) for text in texts)
+
+
+def _says_who(sent: Sent) -> bool:
+    words = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "-", sent.field)
+    return sent.kind in {"value", "number"} and (
+        is_login_name(sent.field) or any(map(_WHO.fullmatch, re.split(r"[^A-Za-z]+", words)))
+    )
+
+
+# A login that is nowhere else in the app file
+
+
+def _may_be_login(sent: Sent) -> bool:
+    """Whether a fixed value can be somebody's login, by its name or by its looks."""
+    if sent.kind == "all":
+        return False
+    if _has_random(sent.text) and sent.field.lower() not in _PUBLIC_NAMES:
+        return sent.kind != "number" or len(sent.text) >= LONG
+    if sent.kind in {"name", "step"} or not is_login_name(sent.field) or is_filled_in(sent.text):
+        return False
+    if sent.kind == "number":
+        return len(sent.text) >= LONG  # a small one is a limit or a count
+    return len(sent.text) >= SHORTEST and not PLAIN_WORD.fullmatch(sent.text)
+
+
+def is_filled_in(value: str) -> bool:
+    """Whether a value is filled in for each user, with no more beside it than "lang=en"."""
+    parts = [part.strip() for part in re.split("[;,]", value) if part.strip()]
+    fixed = [part for part in parts if not _FILLED_IN.fullmatch(part)]
+    settings = [found for part in fixed if (found := _SETTING.fullmatch(part))]
+    if len(fixed) == len(parts) or len(settings) < len(fixed) or _has_random(value):
+        return False
+    return not any(is_login_name(found.group(1)) for found in settings)
+
+
+def _has_random(value: str) -> bool:
+    return any(map(looks_random, _PLACEHOLDER.split(value)))

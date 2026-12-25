@@ -92,7 +92,7 @@ def test_a_setting_beside_a_filled_in_cookie_is_fine() -> None:
     sent = sent_for_others(changes)
     assert sent and not [item for item in sent if KEY in item]
     changes["ask"]["headers"]["Cookie"] = "sid={session}; pass=hunter"
-    assert "Put the cookies that say who somebody is in logins" in refused(**changes)
+    assert "put those of the users in logins" in refused(**changes)
 
 
 def test_the_advice_for_a_header_that_is_also_in_logins_helps() -> None:
@@ -115,7 +115,7 @@ def test_the_advice_for_a_header_that_is_also_in_logins_helps() -> None:
     ids=["name of a field", "inside a text", "header for all", "small number", "with a slash"],
 )
 def test_the_owners_value_is_found_wherever_it_is(changes: Any) -> None:
-    assert "the owner's X-" in refused(**{"headers": OWNER, **changes})
+    assert "what the owner has in headers.X-" in refused(**{"headers": OWNER, **changes})
 
 
 def test_a_workspace_that_everyone_shares_can_be_allowed_as_the_guide_says() -> None:

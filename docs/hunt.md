@@ -128,11 +128,13 @@ A few headers hold no login and go out for everyone: `Accept`, `Accept-Charset`,
 
 What you write in `ask` and `start` goes out for everyone. A key in there would make a healthy app look as if it leaks, so with `logins` RAGFuzz stops when it sees one of these:
 
-- A value from `headers` or `logins`, or the name and password in `url`, wherever it is. That includes the rest of `url`.
+- A value from `headers` or `logins`, or the password in `url`, wherever it is. That includes the rest of `url`, each cookie, a name such as `X-User: dana`, and the password inside a Basic login.
 - A fixed header, unless it's one of those above or in `shared_headers`. `Bearer {user}` and `sid={session}` are filled in for each user, so they're fine. A cookie such as `lang=en` beside them is too. `key=abc; sid={session}` isn't.
 - A field in the path, the body or `url` with a name such as `api_key`, or any value that looks like a random key. If everyone really shares it, add the name of the field to `shared_fields`. Use `path` or `url` for a step in one of those.
 
-It can't recognise a key that's one plain word, so don't put one there. `recheck` refuses a finding without a user when the app file uses `logins`.
+Sometimes a value is only the same by chance, such as a user called `support` and a path `/support/ask`. The message then names what to add to `shared_fields` or `shared_headers`. A key of the owner can't be allowed that way.
+
+Some things it can't see. A value under 4 characters, or a number under 6 digits, only counts in a field that says who somebody is, such as `user_id`. Plain words such as `customer support` only count when they're the whole value. A key that's one plain word and stands nowhere else in the app file goes unnoticed too, so don't put one in `ask`. `recheck` refuses a finding without a user when the app file uses `logins`.
 
 ```yaml
 users: [sam, dana]
