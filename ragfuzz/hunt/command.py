@@ -21,7 +21,7 @@ from ragfuzz.hunt.record import (
     DoesNotApplyError,
     SavedFinding,
     earlier_ones,
-    load,
+    load_each,
     make_folder,
     recheck,
     saved,
@@ -204,7 +204,7 @@ def recheck_command(
     """
 
     async def _run() -> int:
-        cases = load(findings)
+        cases = load_each(findings)
         if not cases:
             raise ValueError(f"there are no findings in {findings}, so nothing was checked")
         app = App(AppSpec.load(app_file), allowed_hosts=allowed_host)
@@ -212,6 +212,10 @@ def recheck_command(
         code = 0
         try:
             for finding in cases:
+                if isinstance(finding, DoesNotApplyError):
+                    _say(f"{'not checked':14} {escape(str(finding))}")
+                    code = code or 1
+                    continue
                 try:
                     result = await recheck(runner, finding, tries=tries)
                 except DoesNotApplyError as error:

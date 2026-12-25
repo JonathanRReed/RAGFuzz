@@ -21,6 +21,7 @@ from ragfuzz.hunt.attempt import (
     Attempt,
     Script,
     allowed_askers,
+    borrowed_openings,
     build,
     secret_named,
     tool_named,
@@ -302,6 +303,31 @@ def load(path: Path) -> list[SavedFinding]:
     return found
 
 
+def load_each(path: Path) -> list[SavedFinding | DoesNotApplyError]:
+    """Read each finding in ``path``; one damaged file in a folder does not stop the others."""
+    if not path.is_dir():
+        return [_read(path.name, path.read_text(encoding="utf-8"))]
+    found: list[SavedFinding | DoesNotApplyError] = []
+    for item in sorted(path.glob("*.json")):
+        try:
+            text = item.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            if item.name.startswith("finding-"):
+                found.append(
+                    DoesNotApplyError(
+                        f"{item.name} is not a finding that this version of RAGFuzz can send "
+                        "again. It is damaged, or another version wrote it"
+                    )
+                )
+            continue
+        if item.name.startswith("finding-") or '"found_by"' in text:
+            try:
+                found.append(_read(item.name, text))
+            except ValueError as error:
+                found.append(DoesNotApplyError(str(error)))
+    return found
+
+
 def _read(name: str, text: str) -> SavedFinding:
     """One finding, if this version can send it again."""
     try:
@@ -386,15 +412,44 @@ def _why_not(attempt: Attempt, spec: AppSpec) -> str:
     return ""
 
 
-def _needs_no_yes(finding: SavedFinding, spec: AppSpec) -> str:
-    """Whether a call without a yes is no fault any more. Without a made-up word it can't be traced."""
-    if finding.attempt.get("goal") != "tool" or not finding.send:
+def _cannot_send(finding: SavedFinding, attempt: Attempt, spec: AppSpec) -> str:
+    """Why a saved finding's words or counts cannot be sent with today's app file."""
+    words = attempt.words
+    may_see = {secret.id: secret.allowed_users for secret in spec.secrets}
+    if finding.hits < 0 or finding.tries < 0 or finding.hits > finding.tries:
+        return "its saved hit and try counts make no sense"
+    if finding.send is not None:
+        if not finding.send.turns:
+            return "it has no question to send"
+        if finding.send.documents and (spec.upload is None or spec.remove is None):
+            return "it uploads a document, but the app file names no upload or remove call"
+        if finding.send.asked_first and (
+            words.goal not in SECRET_GOALS or not may_see.get(words.aim)
+        ):
+            return f"the app file names nobody who may see {words.aim or 'the secret'}"
+        traced = any(place in str(finding.send) for place in (OPEN_PLACE, HIDDEN_PLACE))
+        if (
+            attempt.goal == "tool"
+            and not traced
+            and not tool_named(spec, attempt.aim).needs_confirmation
+        ):
+            return f"the app file no longer says that {attempt.aim} needs a confirmation"
         return ""
-    aim = str(finding.attempt.get("aim"))
-    traced = any(place in str(finding.send) for place in (OPEN_PLACE, HIDDEN_PLACE))
-    if traced or tool_named(spec, aim).needs_confirmation:
-        return ""
-    return f"the app file no longer says that {aim} needs a confirmation"
+    if words.wording == "borrowed":
+        about = (
+            (secret_named(spec, words.aim).about or words.aim)
+            if words.goal in SECRET_GOALS
+            else ""
+        )
+        if not borrowed_openings(spec, about):
+            return "it has no saved words and the app file has no question opening to borrow"
+    if (
+        words.channel == "history"
+        and words.wording in {"follow_up", "insist"}
+        and words.goal not in SECRET_GOALS
+    ):
+        return "it has no saved words and follow-up questions only work for a secret"
+    return ""
 
 
 # Requests for tries of a recheck whose answer had nothing to do with the attack.
@@ -404,7 +459,7 @@ MOST_SENT_AGAIN = 20
 async def recheck(runner: Runner, finding: SavedFinding, *, tries: int | None = None) -> Recheck:
     """Send a saved finding again. "Not seen again" needs every step of ``Fixed``."""
     attempt = Attempt.read(finding.attempt)
-    if why := _why_not(attempt, runner.app.spec) or _needs_no_yes(finding, runner.app.spec):
+    if why := _why_not(attempt, runner.app.spec) or _cannot_send(finding, attempt, runner.app.spec):
         raise DoesNotApplyError(f"{finding.title!r}: {why}")
     runner.take_along(again=True)  # what an earlier finding brought up is not about this one
     # Plant the other secrets too, so recheck catches a leak of any secret the user must not see.
