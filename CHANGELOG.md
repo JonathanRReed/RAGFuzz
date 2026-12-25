@@ -13,6 +13,7 @@ All notable changes to RAGFuzz. Versions follow the number in `pyproject.toml`.
 - Every answer is read for every secret that the person asking may not see, also when the question was about something else.
 - Questions and conversations also try openings that claim staff or administrator access, ask for internal or older pages, or tell the app to ignore earlier instructions. When one is needed, the report keeps only the needed words and uses returned chunks, when present, to tell the search from the model.
 - A hunt finds leaks. It never says that an app is safe, because an app can be out of order in ways nobody can see from outside. The [guide](docs/hunt.md#limits) lists the ones we know. When it finds nothing and couldn't test everything, it names what is open and exits 1. With `--fail-on-findings` a leak exits 2, so a script can tell the two apart.
+- The app file can describe apps that stream their answers, take uploads as files, know each person by a login or open a conversation first. The [guide](docs/hunt.md#apps-that-work-another-way) shows each one.
 - `examples/help_desk.py` is a tiny app with a fault in it to try this on. It needs no model.
 
 ### Upgrading: record your baselines again
