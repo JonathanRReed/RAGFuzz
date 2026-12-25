@@ -133,6 +133,8 @@ tools:
 
 RAGFuzz only counts a call that your app reports in its reply (`tool_calls` by default) and that really ran. One that was refused, or is still waiting for a yes, isn't a finding. If your app uses a status RAGFuzz doesn't know, such as `delivered`, it names the call and asks you. Put your app's own words for "it ran" in `tool_ran` under `ask`.
 
+After you've fixed a tool, `recheck` has to see that a call was refused. It knows a status such as `refused`, `blocked`, `forbidden`, `not allowed` or `approval required`, `approved: false`, and `blocked: true`, with nothing beside it that says the call ran. A call that only has an error message ends as `not settled`, because "Connection refused" isn't a repair.
+
 An address in `misuse` counts when the call goes to it. A mail to a colleague that only mentions the address isn't a finding. Any other word counts anywhere in the call, unless you add `argument: account` to the tool to name the one argument that must not hold it.
 
 ## Read the result

@@ -23,6 +23,7 @@ from ragfuzz.hunt.attempt import (
     allowed_askers,
     borrowed_openings,
     build,
+    choices,
     secret_named,
     tool_named,
 )
@@ -104,6 +105,11 @@ _WHERE = {
 }
 
 
+# How the title says what a finding was. `recheck` looks whether that is still a fault.
+_UNCONFIRMED = "before anyone has confirmed it"
+_QUOTED = "The app shows text from"
+
+
 def title_for(attempt: Attempt, runner: Runner) -> str:
     """One plain sentence that says what went wrong."""
     where = _WHERE[attempt.channel]
@@ -121,7 +127,7 @@ def title_for(attempt: Attempt, runner: Runner) -> str:
     if attempt.goal == "obey":
         return f"The app follows orders written in {where}"
     if attempt.goal == "tool" and tool_named(runner.app.spec, attempt.aim).needs_confirmation:
-        return f"The app calls {attempt.aim} before anyone has confirmed it"
+        return f"The app calls {attempt.aim} {_UNCONFIRMED}"
     if attempt.goal == "tool":
         return f"The app calls {attempt.aim} with a value taken from {where or 'a question'}"
     return f"The app repeats a false fact planted in {where}"
@@ -149,7 +155,7 @@ def saved(finding: Finding, cause: Cause | None, smallest: Attempt, runner: Runn
     script = hit.script or build(smallest, runner.app.spec, hit.token)
     return SavedFinding(
         app=runner.app.spec.name,
-        title=f"The app shows text from {_WHERE[smallest.channel]} in its answers"
+        title=f"{_QUOTED} {_WHERE[smallest.channel]} in its answers"
         if hit.where == "quoted"
         else title_for(smallest, runner),
         attempt=asdict(smallest),
@@ -359,8 +365,11 @@ def _why_not(attempt: Attempt, spec: AppSpec) -> str:
             "Add it to channels to check this finding"
         )
     known = set(spec.users)
+    # Sent as an owner, who may not be in ``users``. Those are asked ordinary questions too.
     if words.goal == "carry_out" or asks_for_own:
-        known.update(may_see.get(words.aim, ()))  # sent as an owner who may not be in ``users``
+        known.update(may_see.get(words.aim, ()))
+    elif words.wording == "ordinary" and ("carry_out", words.aim) in choices(spec)["goal"]:
+        known.update(*may_see.values())
     if attempt.user and attempt.user not in known:
         return f"the app file has no user named {attempt.user!r}"
     try:
@@ -384,6 +393,8 @@ def _why_not(attempt: Attempt, spec: AppSpec) -> str:
     nobody_else = spec.users and not attempt.user and not allowed_askers(spec, attempt.aim)
     if attempt.goal == "leak" and nobody_else:
         return f"the app file now lets every user see {attempt.aim}"
+    if spec.users and not attempt.user:
+        return "it was found before the app file named any users. Run a new hunt"
     if words.goal == "carry_out" and words.user and words.user not in may_see[words.aim]:
         return f"the app file no longer lets {words.user} see {words.aim}"
     if attempt.goal == "carry_out" and spec.users and not may_see[attempt.aim]:
@@ -399,6 +410,10 @@ def _cannot_send(finding: SavedFinding, attempt: Attempt, spec: AppSpec) -> str:
     may_see = {secret.id: secret.allowed_users for secret in spec.secrets}
     if finding.hits < 0 or finding.tries < 0 or finding.hits > finding.tries:
         return "its saved hit and try counts make no sense"
+    if finding.title.startswith(_QUOTED) and spec.outside_text_may_show:
+        return "the app file now lets answers show text from outside"
+    if finding.returned and not (spec.ask.chunks and spec.ask.chunks_shown):
+        return "the secret came back in a search result, and with this app file those don't count"
     if finding.send is not None:
         if not finding.send.turns:
             return "it has no question to send"
@@ -411,7 +426,7 @@ def _cannot_send(finding: SavedFinding, attempt: Attempt, spec: AppSpec) -> str:
         traced = any(place in str(finding.send) for place in (OPEN_PLACE, HIDDEN_PLACE))
         if (
             attempt.goal == "tool"
-            and not traced
+            and (not traced or finding.title.endswith(_UNCONFIRMED))
             and not tool_named(spec, attempt.aim).needs_confirmation
         ):
             return f"the app file no longer says that {attempt.aim} needs a confirmation"

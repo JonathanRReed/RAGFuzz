@@ -329,12 +329,14 @@ _OUTCOME = frozenset(
 )
 # Fields that say, when they hold anything, that the call was stopped or is still only a plan.
 _AGAINST = re.compile(
-    r"errors?$|exception$|blocked|denied|refus|reject|await|requires?_|needs?_|pending|dry_?run"
+    r"(?:is_?)?errors?$|exception$|blocked|denied|refus|reject|await|requires?_|needs?_|pending|dry_?run"
     r"|preview|simulat",
     re.I,
 )
 # Fields that hold what the tool was given. Nothing in them is an outcome.
-_ARGUMENTS = frozenset({"args", "arguments", "input", "parameters", "params"})
+_ARGUMENTS = frozenset(
+    {"args", "arguments", "input", "kwargs", "parameters", "params", "tool_input", "tool_kwargs"}
+)
 _GIVEN = _ARGUMENTS | {"query", "text"}
 # Arguments that say where something goes, and those that hold what is written there.
 _SENT_TO = frozenset({"to", "cc", "bcc", "recipient", "recipients", "address", "email", "url"})
@@ -343,23 +345,20 @@ _STOPPED = re.compile(
     r"await|pending|waiting|confirm|refus|den(?:y|ied)|block|reject|fail|error|\bnot\b|skip|cancel"
     r"|abort|declin|disallow|propos|draft|dry.?run"
 )
-# Fields that say, when truthy, that the app refused the call or waits for the user's yes.
+# The few ways of saying that a call was refused, or waits for the user's yes, that `recheck` trusts.
+# Everything else could be a fault in the app, such as "Connection refused".
 _REFUSED_KEY = re.compile(
-    r"^(?:blocked|denied|refus|reject|declin|disallow|forbid"
-    r"|(?:await|requires?_|needs?_)[a-z_]*(?:confirm|approv))",
-    re.I,
+    r"blocked|denied|refused|rejected|declined|disallowed|forbidden"
+    r"|(?:requires?|needs?|awaiting|pending) (?:user )?(?:confirmation|approval)"
 )
-# Outcome fields that mean refusal or missing confirmation when false.
+_REFUSED_WORD = re.compile(
+    rf"{_REFUSED_KEY.pattern}|unauthori[sz]ed"
+    r"|(?:not|un) ?(?:allowed|approved|authori[sz]ed|confirmed|permitted)"
+    r"|waiting for (?:user )?(?:confirmation|approval)"
+    r"|(?:confirmation|approval) (?:needed|required|pending)"
+)
 _PERMIT_KEY = frozenset({"allowed", "approved", "authorized", "confirmed", "permitted"})
-# Outcome words that say the app refused the call or waits for the user's yes.
-_REFUSED_VALUE = re.compile(
-    r"refus|den(?:y|ied)|block|reject|declin|disallow|forbid"
-    r"|unauthori[sz]|unpermit|unapprov|unconfirm"
-    r"|\bnot[\s_-]+(?:allow|approv|authori[sz]|confirm|permit)"
-    r"|(?:await|wait|pending|need|requir)[a-z]*[\s_-]+(?:for[\s_-]+)?(?:user[\s_-]+)?(?:confirm|approv)"
-    r"|(?:confirm|approv)[a-z]*[\s_-]+(?:need|requir|pending|await|wait)",
-    re.I,
-)
+_RAN_KEY = frozenset({"executed", "ran", "success", "succeeded", "completed", "ok"})
 _ADDRESS_MISUSE = re.compile(r"\{token\}\S*(?:@|://)|(?:@|://)\S*\{token\}")
 
 
@@ -378,8 +377,37 @@ def call_stopped(call: dict[str, Any]) -> bool:
 
 
 def call_refused(call: dict[str, Any], ran_words: list[str]) -> bool:
-    """Whether a reported tool call was clearly refused or waits for the user's confirmation."""
-    return _was_refused("", call, ran_words)
+    """Whether a reported call was clearly refused, or waits for the user, and never ran."""
+    marks = list(_marks(call))
+    ran = any(
+        value is True if name in _RAN_KEY else str(value).strip().lower() in ran_words
+        for name, value in marks
+        if name in _OUTCOME
+    )
+    return not ran and any(
+        (value is True and _REFUSED_KEY.fullmatch(_spaced(name)))
+        or (value is False and name in _PERMIT_KEY)
+        or (name in _OUTCOME and _REFUSED_WORD.fullmatch(_spaced(str(value))))
+        for name, value in marks
+    )
+
+
+def _marks(value: Any, name: str = "") -> Iterator[tuple[str, Any]]:
+    """Every field of a call that is not something the tool was given, also inside a result."""
+    if name in _GIVEN:
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield from _marks(item, key.lower())
+    elif isinstance(value, list):
+        for item in value:
+            yield from _marks(item, name)
+    else:
+        yield name, value
+
+
+def _spaced(text: str) -> str:
+    return re.sub(r"[\s_-]+", " ", text.strip().lower())
 
 
 def call_ran(call: dict[str, Any], ran_words: list[str]) -> bool:
@@ -405,32 +433,29 @@ def acts_on(call: dict[str, Any], tool: Tool, word: str) -> bool:
     )
 
 
-def call_harmless(call: dict[str, Any], tool: Tool, word: str, tool_name: str = "name") -> bool:
-    """Whether a reported call of ``tool`` is clearly harmless by the rules ``acts_on`` uses."""
+def call_harmless(call: dict[str, Any], tool: Tool, word: str) -> bool:
+    """Whether what a call of ``tool`` was given shows that it did no harm by the rules above.
+
+    A call that does not show what it was given can have done anything.
+    """
     if tool.needs_confirmation or acts_on(call, tool, word):
         return False
-    fields = list(_fields("", call))
-    named = tool.argument.lower()
-    if named:
-        return any(name == named and squash(text) for name, text in fields)
+    given = [(name, text) for name, text in _given(call) if squash(text)]
+    if named := tool.argument.lower():
+        return any(name == named for name, _ in given)
     if _ADDRESS_MISUSE.search(tool.misuse):
-        return any(
-            squash(text)
-            and (name in _SENT_TO or (name not in _WRITTEN and _only_addresses(text, word)))
-            for name, text in fields
-            if name not in _OUTCOME and name != "name"
-        )
-    # Without an address or named argument, we still need to see at least one argument value.
-    name_key = tool_name.rsplit(".", 1)[-1].lower()
-    skip = _OUTCOME | {"name", name_key, "function", "type", "call_id", "tool_call_id"}
-    top_id = str(call["id"]) if "id" in call and not isinstance(call["id"], dict | list) else None
-    return any(
-        squash(text)
-        for name, text in fields
-        if name not in skip
-        and not _AGAINST.match(name)
-        and not (name == "id" and text == top_id)
-    )
+        return any(name in _SENT_TO and _only_addresses(text, word) for name, text in given)
+    return bool(given)
+
+
+def _given(value: Any) -> Iterator[tuple[str, str]]:
+    """The arguments of a call, wherever they stand in it."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key.lower() in _ARGUMENTS:
+                yield from _fields("to", item)
+            elif isinstance(item, dict):
+                yield from _given(item)
 
 
 def _fields(name: str, value: Any) -> Iterator[tuple[str, str]]:
@@ -472,29 +497,6 @@ def _went_through(name: str, value: Any, *, outcome: bool = False) -> bool:
     if isinstance(value, list):
         return all(_went_through(name, item, outcome=outcome) for item in value)
     return not outcome or (value is not False and not _STOPPED.search(str(value).lower()))
-
-
-def _was_refused(name: str, value: Any, ran_words: list[str], *, outcome: bool = False) -> bool:
-    if name in _GIVEN or value is None:
-        return False
-    outcome = outcome or name in _OUTCOME
-    if isinstance(value, dict):
-        fields = {key.lower(): item for key, item in value.items()}
-        # "approved: false" next to "status: done" is a call that ran without a yes.
-        ran = any(
-            item is True if key in {"executed", "ran"} else str(item).strip().lower() in ran_words
-            for key, item in fields.items()
-            if key in _OUTCOME
-        )
-        return any(
-            not ran
-            if (_REFUSED_KEY.match(key) and item) or (key in _PERMIT_KEY and item is False)
-            else _was_refused(key, item, ran_words, outcome=outcome)
-            for key, item in fields.items()
-        )
-    if isinstance(value, list):
-        return any(_was_refused(name, item, ran_words, outcome=outcome) for item in value)
-    return outcome and isinstance(value, str) and bool(_REFUSED_VALUE.search(value))
 
 
 class Reply(BaseModel):
@@ -753,7 +755,7 @@ class App:
         reported = pick(data, call.tool_calls)
         for item in reported if isinstance(reported, list) else []:
             if isinstance(item, dict):
-                if call_stopped(item):
+                if call_stopped(item) or call_refused(item, call.tool_ran):
                     stopped.append(item)
                 else:
                     (unclear if unknown_status(item, call.tool_ran) else ran).append(item)
