@@ -18,7 +18,7 @@ from collections.abc import Awaitable, Callable, Iterator
 from functools import partial
 from pathlib import Path
 from typing import Annotated, Any, Literal, TypeVar
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 import yaml
@@ -33,7 +33,14 @@ from pydantic import (
 )
 
 from ragfuzz.hunt.evidence import squash
-from ragfuzz.hunt.hide import HARMLESS, Hide, is_login_name
+from ragfuzz.hunt.hide import (
+    HARMLESS,
+    Hide,
+    is_filled_in,
+    is_login_name,
+    may_be_login,
+    named_values,
+)
 from ragfuzz.hunt.values import guess_bits
 from ragfuzz.hunt.wire import UNNAMED, PlainText, beside_text, pick, pick_id, pick_text
 from ragfuzz.hunt.wire import read as read_reply
@@ -271,6 +278,9 @@ class AppSpec(_Strict):
     logins: dict[str, dict[str, OneLine]] = Field(default_factory=dict)
     # Names of other headers that go out for each of the users as well.
     shared_headers: list[str] = Field(default_factory=list)
+    # Names of fields in the path or body of ``ask`` and ``start`` that look like a login and are the
+    # same for each of the users. "path" and "url" stand for a step in one of those.
+    shared_fields: list[str] = Field(default_factory=list)
     channels: list[str] = Field(default_factory=lambda: ["question"])
     asked: list[Question] = Field(alias="questions", min_length=1)
     users: list[str] = Field(default_factory=list)
@@ -323,14 +333,8 @@ class AppSpec(_Strict):
         if self.logins and set(self.logins) != set(self.users):
             # Whoever has none would ask as someone else, and the hunt would blame the app.
             raise ValueError("logins needs one entry for each of the users, and no others")
-        for what, call in (("ask", self.ask), ("start", self.start)):
-            for name, value in call.headers.items() if self.logins and call else ():
-                own = re.search(r"\{(question|user|session)\}", value)
-                if not (own or self.goes_out_for_all(name)):
-                    raise ValueError(
-                        f"{_place((what, 'headers', name))} would go out for each of the users. If it "
-                        "is a login, put it in logins. If not, add its name to shared_headers"
-                    )
+        if self.logins:
+            self._no_login_goes_out_for_all()
         for what, names in (
             ("secrets", [secret.id for secret in self.secrets]),
             ("tools", [tool.name for tool in self.tools]),
@@ -338,6 +342,38 @@ class AppSpec(_Strict):
             if twice := [name for name, count in Counter(names).items() if count > 1]:
                 raise ValueError(f"two {what} are called {twice[0]!r}, so one would not be tested")
         return self
+
+    def _no_login_goes_out_for_all(self) -> None:
+        """Refuse a login in what is sent for each of the users. The hunt would blame the app."""
+        known = Hide()
+        for name, value in self.headers.items():
+            if not self.goes_out_for_all(name):
+                known.add_header(name, value, login=True)
+        for entry in self.logins.values():
+            for name, value in entry.items():
+                known.add_header(name, value, login=True)
+        known.add_url_login(self.url)
+        shared = {name.lower() for name in self.shared_fields}
+        advice = "would go out for each of the users. If it is a login, put it in logins. If not, add"
+        for step in urlsplit(self.url).path.split("/"):
+            if may_be_login("", unquote(step)) and "url" not in shared:
+                raise ValueError(f"a part of url looks like a key and {advice} url to shared_fields")
+        for what, call in (("ask", self.ask), ("start", self.start)):
+            if call is None:
+                continue
+            sent = [(True, name, value) for name, value in call.headers.items()]
+            sent += [(False, name or "path", value) for name, value in named_values(call)]
+            for in_headers, name, value in sent:
+                place = _place((what, "headers", name) if in_headers else (what, name))
+                if known.text(value) != value:
+                    raise ValueError(f"{place} holds a login that is not for each of the users")
+                if in_headers:
+                    allowed = is_filled_in(value) or self.goes_out_for_all(name)
+                else:
+                    allowed = name.lower() in shared or not may_be_login(name, value)
+                if not allowed:
+                    where = "shared_headers" if in_headers else "shared_fields"
+                    raise ValueError(f"{place} {advice} {_place((name,))} to {where}")
 
     @classmethod
     def load(cls, path: str | Path) -> AppSpec:

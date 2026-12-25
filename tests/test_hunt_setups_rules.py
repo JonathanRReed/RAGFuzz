@@ -99,7 +99,8 @@ SAID = {"type": "text-delta", "delta": "14 days"}
 STEP = [*typed("start", "start-step", "text-start"), SAID, *typed("text-end", "finish-step")]
 RESPONSE = [{"type": "response.created"}, {"type": "response.output_text.delta", "delta": "14 days"}]
 CLAUDE = [{"type": "message_start"}, {"type": "content_block_delta", "delta": {"text": "14 days"}}]
-VERCEL_4 = 'f:{"messageId": "1"}\n9:{"toolName": "a\u2028b"}\n0:"14"\n0:" days"\ne:{"finishReason": "stop"}\n'
+VERCEL_4 = 'f:{"messageId": "1"}\n9:{"toolName": "a\u2028b"}\n0:"14"\n0:" days"\n'
+STEP_4 = 'e:{"finishReason": "stop", "isContinued": false}\n'  # some servers leave out the d:
 LANGSERVE = 'event: metadata\ndata: {"run_id": "1"}\n\nevent: data\ndata: "14 days"\n\n'
 # The path to the answer, the content type, a stream without its end, its ends, and its failures.
 FORMATS = {
@@ -119,7 +120,13 @@ FORMATS = {
         ['{"response": "", "done": true}'],
         ['{"error": "out of memory"}'],
     ),
-    "Vercel 4": ("message", "text/plain", VERCEL_4, ['d:{"finishReason": "stop"}\n'], ['3:"no"\n']),
+    "Vercel 4": (
+        "message",
+        "text/plain",
+        VERCEL_4,
+        [STEP_4 + 'd:{"finishReason": "stop"}\n', STEP_4],
+        ['3:"no"\n', 'd:{"finishReason": "error"}\n'],
+    ),
     "Vercel 5": (
         "delta",
         SSE,

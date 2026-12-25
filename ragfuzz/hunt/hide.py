@@ -14,7 +14,7 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 import httpx
 
 if TYPE_CHECKING:
-    from ragfuzz.hunt.app import AppSpec
+    from ragfuzz.hunt.app import AppSpec, Call
     from ragfuzz.hunt.record import SavedFinding
 
 REDACTED = "[REDACTED]"
@@ -48,9 +48,16 @@ _LOGIN_WORD = re.compile(
     r"|passphrase|passwd|password|pin|pwd|secret|session|sid|sig|signature|ticket|token|xsrf)"
     rf"(?:{_NEXT_TO_IT}|key|pass|secret|token)*"
 )
-_WORD = re.compile(r"[A-Za-z]?[a-z]{0,14}|[A-Z]{1,14}")
+_WORD = re.compile(r"[A-Za-z]?[a-z]{0,14}|[A-Z]{1,7}")
 _WORDS = re.compile(r"[A-Za-z]+(?:[ _-]+[A-Za-z]+)*")
 _PLACEHOLDER = re.compile(r"\{\w+\}")
+# A value that is filled in for each user, with nothing beside it but a scheme, the name of a cookie
+# or a plain word: "Bearer {user}", "sid={session}", "chat-{session}".
+_FILLED_IN = re.compile(
+    r"(?:(?i:basic|bearer|digest|token|jwt|api-?key) )?(?:[A-Za-z_][\w.-]{0,40}=)?\"?"
+    r"(?:[a-z]{1,14}[-_:./])?\{(?:question|user|session)\}"
+    r"(?:[-_:./]?\{(?:question|user|session)\})*\"?"
+)
 
 
 def is_login_name(name: str) -> bool:
@@ -67,9 +74,52 @@ def _looks_random(text: str) -> bool:
     return len(kinds) >= LONG_AS_A_KEY and sum(a != b for a, b in pairwise(kinds)) >= 4
 
 
+def is_filled_in(value: str) -> bool:
+    """Whether every part of a value is filled in for each user, with nothing fixed beside it."""
+    parts = [part.strip() for part in re.split("[;,]", value) if part.strip()]
+    return bool(parts) and all(map(_FILLED_IN.fullmatch, parts)) and not _has_random(value)
+
+
+def _has_random(value: str) -> bool:
+    return any(_looks_random(part) for part in _PLACEHOLDER.split(value))
+
+
+def may_be_login(name: str, value: str) -> bool:
+    """Whether a fixed value in a call can be somebody's login, by its name or by its looks."""
+    if _has_random(value):
+        return True
+    if not is_login_name(name) or is_filled_in(value):
+        return False
+    return len(value) >= SHORTEST and not _WORD.fullmatch(value)
+
+
+def named_values(call: Call) -> Iterator[tuple[str, str]]:
+    """Every value in the path and the body of a call, with its name. Steps of a path have none."""
+    parts = urlsplit(call.path)
+    yield from (("", unquote(step)) for step in parts.path.split("/"))
+    yield from parse_qsl(parts.query)
+    yield from _named(call.body)
+
+
+def _named(data: Any, name: str = "") -> Iterator[tuple[str, str]]:
+    if isinstance(data, dict):
+        for key, item in data.items():
+            yield from _named(item, str(key))
+    elif isinstance(data, list | tuple):
+        for item in data:
+            yield from _named(item, name)
+    elif isinstance(data, str) or (type(data) is int and data >= 10 ** (SHORT_LIMIT - 1)):
+        yield name, str(data)  # a small number is a limit or a count
+
+
 def _forms(value: str) -> Iterator[str]:
     """A login as it is, without the "Bearer" before it, and what a Basic login says."""
     yield value
+    # The key in "Token token=KEY" and in "name:KEY".
+    if (named := re.fullmatch(r"[\w. -]{1,40}[=:]\s*\"?([^\s\"]+)\"?", value)) and len(
+        named.group(1)
+    ) >= SHORT_LIMIT:
+        yield named.group(1)
     if with_scheme := re.fullmatch(r"([A-Za-z][\w-]*)\s+(\S+)", value):
         scheme, bare = with_scheme.groups()
         yield bare
@@ -154,17 +204,20 @@ class Hide:
             for pair in value.split(";"):
                 self.add_set_cookie(pair)
 
+    def add_url_login(self, url: str) -> None:
+        """Remember the name and password in an address, as they are sent."""
+        login, at, _ = urlsplit(url).netloc.rpartition("@")
+        if at:
+            sent = base64.b64encode(unquote(login).encode()).decode()
+            self.add_header("Authorization", f"Basic {sent}")
+
     def _add_url(self, url: str) -> None:
         """Remember what is a login in an address, or in the path of a call."""
         try:
             parts = urlsplit(url)
         except ValueError:
             return  # it cannot be sent either
-        login, at, _ = parts.netloc.rpartition("@")
-        if at:
-            # This is how it is sent.
-            sent = base64.b64encode(unquote(login).encode()).decode()
-            self.add_header("Authorization", f"Basic {sent}")
+        self.add_url_login(url)
         for name, value in parse_qsl(parts.query):
             self._add_if_login(name, value)
         for step in parts.path.split("/"):
@@ -172,14 +225,10 @@ class Hide:
 
     def _add_fields(self, data: Any, name: str = "") -> None:
         """Remember every login in a body, by the name of its field."""
-        if isinstance(data, dict):
-            for key, item in data.items():
-                self._add_fields(item, str(key))
-        elif isinstance(data, list | tuple):
-            for item in data:
-                self._add_fields(item, name)
-        elif isinstance(data, str) or (type(data) is int and data >= 10 ** (SHORT_LIMIT - 1)):
-            self._add_if_login(name, str(data))  # a small number is a limit or a count
+        for field, value in _named(data, name):
+            # A call that changes a setting often says which one in a field named "key".
+            if not (field.lower() == "key" and _WORDS.fullmatch(value)):
+                self._add_if_login(field, value)
 
     def add_set_cookie(self, header: str) -> None:
         """Remember a cookie, unless it is a setting such as "dark=true"."""

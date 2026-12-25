@@ -24,6 +24,7 @@ _TOOL_KEYS = frozenset(
     {"status", "args", "arguments", "input", "parameters", "params", "tool", "result"}
 )
 _DONE = "[DONE]"
+_FAILED = "finishReason: error"
 # Such as "[END]". It closes a stream of JSON and is no text in it.
 _CLOSING = re.compile(r"\[[A-Z_]{3,}\]")
 BROKE_OFF = (
@@ -51,9 +52,12 @@ _FORMATS = {
     "Anthropic": _Format({"message_start"}, {"message_stop"}, set()),
     # And others with a "done" in each line.
     "Ollama": _Format({"done: false"}, {"done: true", _DONE}, set()),
-    "Vercel AI SDK 4": _Format({"0:"}, {"d:"}, {"3:"}),
-    "Vercel AI SDK 5": _Format({"text-start"}, {"finish", _DONE}, {"abort"}),
-    "Vercel AI SDK 5, tools only": _Format({"start-step"}, {"finish", _DONE}, {"abort"}),
+    # Only streamText opens each step with "f:". Adapters and servers in Python can send bare text,
+    # and that has no end of its own.
+    "Vercel AI SDK 4": _Format({"f:"}, {"d:", "e: last step"}, {"3:", _FAILED}),
+    "Vercel AI SDK 4, only text": _Format({"0:"}, {"0:"}, {"3:", _FAILED}),
+    "Vercel AI SDK 5": _Format({"text-start"}, {"finish", _DONE}, {"abort", _FAILED}),
+    "Vercel AI SDK 5, tools only": _Format({"start-step"}, {"finish", _DONE}, {"abort", _FAILED}),
     "LangServe": _Format({"metadata.run_id", "data"}, {"end"}, set()),
 }
 _ENDS = {mark for known in _FORMATS.values() for mark in known.ends}
@@ -132,6 +136,10 @@ def _marks(name: str, sent: str, item: Any) -> set[str]:
         return marks
     if isinstance(kind := item.get("type"), str):
         marks.add(kind)
+    if (reason := item.get("finishReason")) == "error":
+        marks.add(_FAILED)
+    if name == "e:" and reason != "tool-calls" and not item.get("isContinued"):
+        marks.add("e: last step")
     if isinstance(done := item.get("done"), bool):
         marks.add(f"done: {done}".lower())
     if name == "metadata" and "run_id" in item:

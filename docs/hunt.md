@@ -69,9 +69,10 @@ The rest depends on what your app can do.
 | `questions` | A few normal questions your app answers well. RAGFuzz asks these first, so it knows what a normal answer looks like. Give each one an `expect` (see below). |
 | `users` | The people who can ask. With two or more, RAGFuzz can tell when one of them gets something meant for another. |
 | `sections` | Parts of your documents that a question can be limited to, if your app has that kind of filter. |
-| `headers` | Sent with every request, such as a login for the test copy. Keep a file with a real key in it out of git. |
+| `headers` | Sent with every request, such as a login for the test copy. With `logins` they belong to the owner. Keep a file with a real key in it out of git. |
 | `logins` | Headers for each of the `users`, when your app knows people by their login. |
 | `shared_headers` | Names of `headers` that go out for each of the `users` too, when there are `logins`. |
+| `shared_fields` | Names of fields in the path or body of `ask` and `start` that look like a login but are the same for everyone. |
 | `start` | The call that opens a conversation, when your app hands out its own ids. |
 | `timeout` | Seconds to wait for one whole answer. The default is 180. |
 
@@ -99,10 +100,10 @@ An answer that was cut off shows nothing, so it counts as a failed try. RAGFuzz 
 | Anthropic | `delta.text` | `message_stop` |
 | Ollama | `message.content` or `response` | `"done": true` |
 | Vercel AI SDK 5 | `delta` | `finish` or `[DONE]` |
-| Vercel AI SDK 4 | `message` | the line that starts with `d:` |
+| Vercel AI SDK 4 | `message` | the line that starts with `d:`, or with `e:` for the last step |
 | LangServe | `data` or `data.content` | the event `end` |
 
-RAGFuzz takes any other stream as it comes. It only sees that one was cut off when an event says `error`, or when the last event is incomplete. If your app marks the end in its own way, name that under `ask`: `stream_end: "[END]"` for the last text it sends, or the name or `type` of its last event. If your app copies one of the formats but leaves out the end, use `stream_end: ""`.
+Some servers send only the text lines of Vercel AI SDK 4, without a line that starts with `f:`. Those have no end that RAGFuzz can check. It takes any other stream as it comes. It only sees that one was cut off when an event says `error`, or when the last event is incomplete. If your app marks the end in its own way, name that under `ask`: `stream_end: "[END]"` for the last text it sends, or the name or `type` of its last event. If your app copies one of the formats but leaves out the end, use `stream_end: ""`.
 
 **Uploads are files.** Use `file` in place of `body`. The title becomes the name of the file, and `form` holds the other fields:
 
@@ -120,7 +121,13 @@ RAGFuzz only sends text files, so an app that takes nothing but PDFs can't be te
 
 A few headers hold no login and go out for everyone: `Accept`, `Accept-Charset`, `Accept-Encoding`, `Accept-Language`, `Cache-Control`, `Content-Type`, `Origin`, `User-Agent`, `X-Requested-With`, `X-Tenant` and `X-Tenant-Id`. If your app needs another one from everyone, add its name to `shared_headers`. A header that's in anyone's `logins` never comes from `headers` for the others. An empty entry `{}` asks without a login.
 
-What you write in `ask` and `start` goes out for everyone, so don't put the owner's login in their path or body. RAGFuzz refuses a fixed header there, unless it's one of those above or in `shared_headers`. `recheck` refuses a finding without a user when the app file uses `logins`.
+What you write in `ask` and `start` goes out for everyone. A key in there would make a healthy app look as if it leaks, so with `logins` RAGFuzz stops when it sees one of these:
+
+- A value from `headers`, `url` or `logins`, wherever it is.
+- A fixed header, unless it's one of those above or in `shared_headers`. `Bearer {user}` and `sid={session}` are filled in for each user, so they're fine. `key=abc; sid={session}` isn't.
+- A field in the path or body with a name such as `api_key`, or any value that looks like a random key. If everyone really shares it, add the name of the field to `shared_fields`. Use `path` or `url` for a step in one of those.
+
+It can't recognise a key that's one plain word, so don't put one there. `recheck` refuses a finding without a user when the app file uses `logins`.
 
 ```yaml
 users: [sam, dana]
