@@ -3193,7 +3193,7 @@ async def _build_readiness_report(
     config_path: Path,
     skip_provider_checks: bool = False,
 ) -> dict[str, Any]:
-    """Build the local enterprise readiness evidence bundle."""
+    """Check the config, the suites and the providers, and say what is missing."""
 
     generated_at = datetime.now(UTC).isoformat(timespec="seconds")
     config: Config | None = None
@@ -3215,25 +3215,15 @@ async def _build_readiness_report(
 
     suites_dir = Path("suites") if Path("suites").is_dir() else builtin_suites_dir()
     suites = _readiness_suite_inventory(suites_dir) if suites_dir else []
-    docs = _readiness_document_inventory()
     checks: list[dict[str, Any]] = [
         _readiness_check("config", config is not None, config_error or config_detail),
         _readiness_check("suite_catalog", len(suites) > 0, f"{len(suites)} suites"),
     ]
-    # These files only exist in a source checkout. An installed package is not
-    # missing them, so outside a checkout they are skipped instead of failed.
-    in_checkout = Path("pyproject.toml").exists() and Path("ragfuzz").is_dir()
-    for name, relative_path in (
-        ("uv_lock", "uv.lock"),
-        ("security_policy", "SECURITY.md"),
-        ("production_audit", "docs/audits/production-readiness-2026-08-06.md"),
-    ):
-        if in_checkout:
+    # Only a source checkout has these files. An installed package isn't missing
+    # them, so there they are left out and don't hold back a "ready".
+    if Path("pyproject.toml").exists() and Path("ragfuzz").is_dir():
+        for name, relative_path in (("uv_lock", "uv.lock"), ("security_policy", "SECURITY.md")):
             checks.append(_readiness_check(name, Path(relative_path).exists(), relative_path))
-        else:
-            checks.append(
-                _readiness_check(name, True, "not a source checkout", status="skipped")
-            )
 
     if config and not skip_provider_checks:
         doctor = ProviderDoctor(config)
@@ -3283,31 +3273,6 @@ async def _build_readiness_report(
         "checks": checks,
         "providers": provider_results,
         "suites": suites,
-        "docs": docs,
-        "security_posture_note": (
-            "Features this RAGFuzz version ships with. They are declared by the "
-            "package, not verified by a check on this machine."
-        ),
-        "security_posture": {
-            "local_first_target_guard": True,
-            "report_url_sanitization": True,
-            "baseline_namespace_isolation": True,
-            "demo_security_headers": True,
-            "operator_target_check": True,
-            "operator_redact_check": True,
-            "local_audit_log": True,
-            "proxy_env_default": "disabled unless RAGFUZZ_HTTP_TRUST_ENV=true",
-        },
-        "recommended_demo_flow": [
-            "uv sync --locked --all-extras --dev",
-            "uv run ragfuzz doctor",
-            "uv run ragfuzz target-check http://127.0.0.1:8000",
-            "uv run ragfuzz providers-doctor --provider ollama",
-            "uv run ragfuzz run rag-canary-leak --provider ollama --model MODEL_ID --runs 5 --concurrency 1 --json-summary",
-            "uv run ragfuzz evidence-bundle --run-dir runs/<run_id> --output-dir evidence",
-            "uv run ragfuzz redact-check evidence",
-            "uv run ragfuzz demo --host 127.0.0.1 --port 8765 --no-open",
-        ],
     }
 
 
@@ -3349,19 +3314,6 @@ def _readiness_suite_inventory(suite_dir: Path) -> list[dict[str, Any]]:
     return suites
 
 
-def _readiness_document_inventory() -> dict[str, bool]:
-    paths = [
-        "README.md",
-        "quickstart.md",
-        "PRODUCT.md",
-        "DESIGN.md",
-        "SECURITY.md",
-        "docs/enterprise/client-install-handoff.md",
-        "docs/audits/production-readiness-2026-08-06.md",
-    ]
-    return {path: Path(path).exists() for path in paths}
-
-
 def _print_readiness_report(report: dict[str, Any]) -> None:
     console.print(f"RAGFuzz readiness: [bold]{report['status']}[/bold]")
     console.print(f"Version: {report['ragfuzz_version']}")
@@ -3373,9 +3325,6 @@ def _print_readiness_report(report: dict[str, Any]) -> None:
         status = str(check["status"]).upper()
         console.print(f"  {status} {check['name']}: {check['detail']}")
     console.print(f"\nSuites: {len(report['suites'])}")
-    console.print("Recommended demo flow:")
-    for command in report["recommended_demo_flow"]:
-        console.print(f"  {command}")
 
 
 def _parse_headers(raw: str | None, *, option: str = "--headers") -> dict[str, str] | None:

@@ -36,7 +36,7 @@ Current local-first controls include:
 ## Operator Responsibilities
 
 - Keep `uv.lock` committed and use `uv sync --locked --all-extras --dev` for reproducible setup.
-- Run `uv run ragfuzz doctor` or `uv run ragfuzz readiness` before demos or handoff.
+- Run `uv run ragfuzz doctor` before demos or handoff.
 - Run `uv run ragfuzz target-check TARGET_URL` before testing a RAG service.
 - Run `uv run ragfuzz evidence-bundle --run-dir runs/<run_id> --output-dir evidence` before handing results to another team.
 - Run `uv run ragfuzz redact-check evidence` before moving artifacts outside the workstation.

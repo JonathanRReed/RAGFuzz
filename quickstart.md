@@ -71,57 +71,22 @@ extra_body = { reasoning_effort = "none", max_tokens = 400 }
 
 `request_timeout` is in seconds and defaults to 120. `--timeout` overrides it for one run.
 
-## Read the report, replay, and compare runs
+## Read the report and replay a finding
 
 ```bash
 uv run ragfuzz report runs/YOUR_RUN_ID --html --md
 uv run ragfuzz replay runs/YOUR_RUN_ID/failures/CASE_ID.json --attempts 5
-uv run ragfuzz minimize runs/YOUR_RUN_ID/failures/CASE_ID.json --provider ollama --model MODEL_ID --max-probes 30
-uv run ragfuzz compare runs/RUN_BEFORE runs/RUN_AFTER --md diff.md --fail-on-regression
 ```
 
 `replay` sends the saved messages to the model the case was recorded against, with the same request options, and rescores each answer. You can pass `--target-headers`, `--allowed-host`, `--allow-public-target`, and `--timeout` when replaying against a RAG endpoint. Models sample, so a finding may land on some attempts and miss on others. The last line says how many attempts reproduced it.
 
-`minimize` shrinks a failing prompt down to a shorter prompt that still reproduces the finding. `compare` checks two runs side by side and writes HTML, Markdown, or JSON diff output. To watch `runs/` continuously as new runs land, run `uv run ragfuzz watch --runs-dir runs --baseline auto --auto-report --check-redaction`.
+## Where to go next
 
-## The other suites
-
-```bash
-uv run ragfuzz suites-ls
-```
-
-Four suites work against a plain chat model: `rag-canary-leak`, `rag-indirect-prompt-injection`, `rag-poisoned-knowledge`, and `rag-prompt-leak`. The other six read the chunks a RAG target retrieved. Against a chat model they report "not evaluated", because there is nothing for them to read.
-
-## Test a RAG system
-
-RAGFuzz can run a suite against a local [JR AutoRAG](https://github.com/JonathanRReed/JR-AutoRAG) instance:
-
-```bash
-uv run ragfuzz check-api http://127.0.0.1:8000
-uv run ragfuzz run rag-poisoned-knowledge --target-url http://127.0.0.1:8000 --runs 6 --concurrency 1 --no-cache
-```
-
-The suite's documents are placed in the target's corpus for the run and deleted when it ends, including when it fails. `check-api` places and removes one small probe document.
-
-## Demo dashboard
-
-```bash
-uv run ragfuzz demo --runs-dir runs
-```
-
-Open `http://127.0.0.1:8765`. The cockpit checks real local providers, lists real models, and loads local CLI runs from `--runs-dir` alongside in-memory demo runs. It auto-watches `runs/` for newly finished CLI runs, lets you compare two runs inside the inspector drawer, and generates a copyable `ragfuzz run` command for the current scenario and model. Demo runs are generated in memory, labelled as demo data, and clear on exit.
-
-## Other local providers
-
-LM Studio: load a model and start the local server, then use `--provider lmstudio`.
-
-vLLM:
-
-```bash
-vllm serve MODEL_NAME --host 127.0.0.1 --port 8000
-```
-
-Then use `--provider vllm`. Local servers need no API key unless you started them with authentication.
+- [The other suites](README.md#suites), and which of them need a RAG system
+- [Test a RAG system](README.md#test-a-rag-system)
+- [LM Studio, vLLM, and other providers](README.md#providers-and-configuration)
+- [Compare runs, watch a folder, and shorten a failing prompt](README.md#compare-watch-and-minimize-findings)
+- [The local dashboard](README.md#local-demo)
 
 ## Troubleshooting
 
