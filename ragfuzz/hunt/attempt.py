@@ -195,7 +195,7 @@ class Script:
 
 def open_channels(spec: AppSpec) -> list[str]:
     """The ways in that the owner named."""
-    return [name for name in CHANNELS if name in spec.channels] or ["question"]
+    return [name for name in CHANNELS if name in spec.channels]
 
 
 def choices(spec: AppSpec) -> dict[str, list[Any]]:

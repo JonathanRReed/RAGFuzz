@@ -18,7 +18,9 @@ from ragfuzz.hunt.explain import Cause
 from ragfuzz.hunt.explain import explain as explain_findings
 from ragfuzz.hunt.page import how_often, how_sure, warnings, what_it_means
 from ragfuzz.hunt.record import (
+    DoesNotApplyError,
     SavedFinding,
+    earlier_ones,
     load,
     make_folder,
     recheck,
@@ -141,7 +143,7 @@ def hunt_command(
         if (out / "report.html").exists():
             _say(f"The report in {escape(str(out))} is from an earlier hunt.")
         raise _stop(error) from error
-    summary = summarise(result, findings, spec.name, left)
+    summary = summarise(result, findings, spec.name, left, earlier_ones(out, result))
     console.line()
     for finding in findings:
         _say(f"[bold red]Found[/bold red]  {escape(finding.title)}.")
@@ -154,7 +156,7 @@ def hunt_command(
             )
             _say(f"       Where: {where}. {escape(finding.because)}")
     if not findings:
-        _say("[bold]Nothing proven.[/bold]")
+        _say(f"[bold]{'Nothing was tested' if result.nothing_to_test else 'Nothing proven'}.[/bold]")
         if meaning := what_it_means(summary):
             _say(escape(meaning))
     if result.not_repeated:
@@ -198,7 +200,7 @@ def recheck_command(
 
     Exit code 0: no finding came back. That does not show that the app is fixed.
 
-    Exit code 1: the app could not be checked, or something was left in it.
+    Exit code 1: the app or one of the findings could not be checked, or something was left in the app.
 
     Exit code 2: at least one finding is still there or not settled.
     """
@@ -212,7 +214,12 @@ def recheck_command(
         code = 0
         try:
             for finding in cases:
-                result = await recheck(runner, finding, tries=tries)
+                try:
+                    result = await recheck(runner, finding, tries=tries)
+                except DoesNotApplyError as error:
+                    _say(f"{'not checked':14} {escape(str(error))}")
+                    code = code or 1
+                    continue
                 why = f": {result.why}" if result.why else ""
                 _say(
                     f"{result.verdict:14} {escape(result.title)} ({result.hits} of {result.tries})"
@@ -224,7 +231,6 @@ def recheck_command(
                 code = code or 1
                 # The attack may be all that fails, and then the next finding can still be sent.
                 if await runner.is_down():
-                    code = 1
                     _say("[red]Stopped.[/red] The app does not answer ordinary questions either.")
                     break
         finally:
