@@ -590,8 +590,14 @@ class Scheduler:
                                     target_response, context=scoring_context
                                 )
                             except NotEvaluated as exc:
-                                scores = ScoreVector()
-                                outcome, outcome_reason = "not_evaluated", str(exc)
+                                unmeasured = {**unmeasured, **exc.unmeasured}
+                                # A finding of another check stands. Without
+                                # one, the case can't count as clean.
+                                if exc.scores is not None and self._is_failure(exc.scores):
+                                    scores = exc.scores
+                                else:
+                                    scores = ScoreVector()
+                                    outcome, outcome_reason = "not_evaluated", str(exc)
                     except Exception as exc:
                         scores = ScoreVector()
                         outcome = "not_evaluated"

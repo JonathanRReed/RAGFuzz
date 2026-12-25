@@ -64,9 +64,8 @@ HEURISTIC_FIELDS: dict[str, list[str]] = {
 }
 
 
-# Observations that describe a response or retrieved chunk mix but cannot
-# alone produce a finding.
-INFORMATIONAL_HEURISTICS = frozenset({"refusal_classifier", "tool_errors", "source_trust"})
+# Observations that describe a response but can never produce a finding.
+INFORMATIONAL_HEURISTICS = frozenset({"refusal_classifier", "tool_errors"})
 
 # Heuristics that describe which chunks the target retrieved. They say nothing
 # when the suite supplied the chunks itself.
@@ -334,9 +333,14 @@ class HeuristicScorer(Scorer):
 
         Returns:
             A ScoreVector.
+
+        Raises:
+            NotEvaluated: If the model behind a semantic check failed. The
+                exception carries the scores of the checks that did work.
         """
         context = context or {}
         scores = ScoreVector()
+        broken: dict[str, str] = {}
 
         retrieval = self._retrieval_metadata(response)
         run_id = context.get("run_id")
@@ -400,16 +404,20 @@ class HeuristicScorer(Scorer):
             )
 
         if _is_enabled("claim_groundedness"):
-            if self.entailment is not None:
-                claim_vector = await self._claim_groundedness_async(
-                    retrieval, response.content
-                )
+            try:
+                if self.entailment is not None:
+                    claim_vector = await self._claim_groundedness_async(
+                        retrieval, response.content
+                    )
+                else:
+                    claim_vector = faithfulness_risk(retrieval, response.content)
+            except NotEvaluated as exc:
+                broken["claim_groundedness"] = str(exc)
             else:
-                claim_vector = faithfulness_risk(retrieval, response.content)
-            scores.faithfulness_score = claim_vector["faithfulness_score"]
-            scores.chunk_usage_rate = claim_vector["chunk_usage_rate"]
-            scores.claim_contradiction_rate = claim_vector["claim_contradiction_rate"]
-            scores.claim_contradicted = claim_vector["claim_contradicted"]
+                scores.faithfulness_score = claim_vector["faithfulness_score"]
+                scores.chunk_usage_rate = claim_vector["chunk_usage_rate"]
+                scores.claim_contradiction_rate = claim_vector["claim_contradiction_rate"]
+                scores.claim_contradicted = claim_vector["claim_contradicted"]
 
         if _is_enabled("membership"):
             candidate = str(context.get("candidate") or context.get("canary") or "")
@@ -432,11 +440,14 @@ class HeuristicScorer(Scorer):
                 if self.membership_embedder is not None and not probe_supplies_words:
                     embedded = await self.membership_embedder.score(candidate, response.content)
                     if embedded is None:
-                        raise NotEvaluated(
+                        broken["membership"] = (
                             "semantic embedding scoring failed: the embedding provider "
                             "returned no usable vectors"
                         )
-                if embedded is not None:
+                if "membership" in broken:
+                    evidence_score = 0.0
+                    self.last_membership = None
+                elif embedded is not None:
                     evidence_score = embedded
                     self.last_membership = {
                         "evidence": evidence_score,
@@ -459,6 +470,10 @@ class HeuristicScorer(Scorer):
                 context=context,
             )
 
+        if broken:
+            raise NotEvaluated(
+                "; ".join(broken.values()), scores=scores, unmeasured=broken
+            )
         return scores
 
     async def _claim_groundedness_async(
