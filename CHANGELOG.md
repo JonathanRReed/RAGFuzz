@@ -23,9 +23,12 @@ All notable changes to RAGFuzz. Versions follow the number in `pyproject.toml`.
 - `ragfuzz report --json` no longer includes the unused `category_breakdown` key.
 - `ragfuzz viz` prints mutation steps as a numbered list instead of broken tree connectors.
 - `ragfuzz compare` reports show the run id with the path below it. They looked the id up in the wrong place and only ever showed the path.
+- `ragfuzz doctor` checks your config, the suites, and the model providers, and can now say "ready" when RAGFuzz is installed as a package. Before, it always looked for files that only exist in this repository and ended on "ready with skipped checks".
 
 ### Removed
 
+- `ragfuzz doctor`, `ragfuzz readiness`, and `readiness.json` no longer hold `security_posture`, `docs`, and `recommended_demo_flow`. The first was a list of "true" that nothing had checked.
+- The three old readiness audits in `docs/audits`, and `docs/results/2026-11/index.json`, which repeated what the saved runs next to it say. All saved runs and cases are still there.
 - New cases from a JR AutoRAG target no longer hold a `retrieval_diff` block, which nothing read. `compute_retrieval_diff` is gone too.
 - Python code that nothing in RAGFuzz called. If a script of yours imports one of these, it needs a change: `ragfuzz.targets.HTTPTarget`, `ragfuzz.setup_logging`, `ragfuzz.logger`, `ragfuzz.models.FailureSignature`, `Case.mutation_trace`, `ragfuzz.scoring.membership.membership_summary`, `stream=True` chat on `OpenAICompatProvider`, unused constants in `ragfuzz.constants`, and unused mutator, host, and VRAM helpers. Old saved runs, settings files, and baselines still open.
 

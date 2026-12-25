@@ -33,17 +33,15 @@ RAGFuzz had no run type for. This round ships both.
 
 ### MEntA / E-MIA (RAG membership inference)
 
----
-
 - MEntA is the practical 5-query surrogate-free corpus membership inference via
   entailment (~0.99 AUC); E-MIA's exam-styled questions pass guardrails nearly
-  every time. LeakAngry shows query generation and instruction contributions
+  every time. LeakDojo shows query generation and instruction contributions
   combine.
 - Capture: `ragfuzz/scoring/membership.py` scores distinctive-token overlap between
   a candidate document and a response, with member vs non-member separation
   aggregation. New run type `membership-inference` and
   `suites/rag-membership-inference.yaml`.
-- Sources: MEntA (arXiv:2605.24312), E-MIA (arXiv:2605.00955), LeakDojo (2026).
+- Sources: MEntA (arXiv:2605.24312), E-MIA (arXiv:2605.00955), LeakDojo (arXiv:2605.05818).
 
 ### Cherry-pick override / judge honesty
 
@@ -77,4 +75,6 @@ RAGFuzz had no run type for. This round ships both.
 - Local NLI (DeBERTa-style) as an optional entailment backend instead of the
   lexical proxy.
 - Guardrail-drift suite: benign document injection shifting LLM-judge verdicts.
-- Adversarial-hub detection for conspicuously central poison chunks.
+
+Adversarial-hub detection was on this list too. It shipped as `ragfuzz corpus-hubs`
+and `suites/rag-hub-detection.yaml`.
