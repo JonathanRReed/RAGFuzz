@@ -1077,10 +1077,9 @@ def prompt_words_line(summary: dict[str, Any]) -> str | None:
     if not names:
         return None
     count = "1 answer shares" if len(names) == 1 else f"{len(names)} answers share"
-    more = f" and {len(names) - 5} more" if len(names) > 5 else ""
     return (
         f"{count} words with the system prompt or mention it, and no secret or rule was "
-        f"recognized: {', '.join(names[:5])}{more}"
+        f"recognized: {', '.join(names)}"
     )
 
 
