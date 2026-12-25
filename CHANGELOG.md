@@ -59,9 +59,12 @@ The November results said that `rag-prompt-leak` had 17 findings in 80 cases. It
 - `ragfuzz compare` reports show the run id with the path below it. They looked the id up in the wrong place and only ever showed the path. An answer in them is cut after 600 characters instead of 500, as in the other reports.
 - A case that was saved without its prompt has no prompt in reports. The report page used to show the app's answer there.
 - `ragfuzz doctor` checks your config, the suites, and the model providers, and can now say "ready" when RAGFuzz is installed as a package. Before, it always looked for files that only exist in this repository and ended on "ready with skipped checks".
+- `ragfuzz doctor` now takes `--evidence-dir` to write `readiness.json`. `ragfuzz readiness` and `ragfuzz bisect` stay as hidden aliases for `doctor` and `compare` for one release.
+- `--allow-public-target` now shows the same help wording across commands and no longer mentions `--allowed-host` on `models-ls`, `providers-doctor`, and `check-api`, which do not accept that option.
 
 ### Removed
 
+- New `run.json` files drop the duplicate `total_prompt_tokens` and `total_completion_tokens` keys (keeping `prompt_tokens`, `completion_tokens`, and `total_tokens`), and `ragfuzz watch --json` baseline events drop the unused `mode` and `skipped` keys. Old saved runs and baselines still open.
 - `portalocker` is no longer needed, so an install has one package less. It locked `cases.jsonl` while a case was prepared and let go before the case was written, so it protected nothing. A run folder has only one writer.
 - New run folders no longer get an empty `artifacts` folder.
 - For scripts that import RAGFuzz: `RunDir(run_id=...)` and its three path getters, `BaselineManager.list_baselines` and `delete_baseline`, and loading a baseline by its hash are gone. No command used them, apart from `watch`, which gives the same answers without.
