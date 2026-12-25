@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterator
-from typing import Any
+from collections.abc import Iterable, Iterator
+from typing import Any, Literal, NamedTuple
 
 # How deep a reply may be nested.
 MOST_LEVELS = 100
@@ -24,6 +24,53 @@ _TOOL_KEYS = frozenset(
     {"status", "args", "arguments", "input", "parameters", "params", "tool", "result"}
 )
 _DONE = "[DONE]"
+# Such as "[END]". It closes a stream of JSON and is no text in it.
+_CLOSING = re.compile(r"\[[A-Z_]{3,}\]")
+BROKE_OFF = (
+    "the app broke off its answer before finishing. If its streams always end like this, say how "
+    "with stream_end under ask"
+)
+
+
+class _Format(NamedTuple):
+    """A kind of stream, by what ``_marks`` sees in it."""
+
+    known_by: set[str]  # all of these are in it
+    ends: set[str]  # one of these comes last when it is whole
+    fails: set[str]  # besides the error events that any stream can have
+
+
+# Every kind of stream that says when it is whole. All others are taken as they come.
+_FORMATS = {
+    "OpenAI chat": _Format({"choices.delta"}, {"finish_reason", _DONE}, {"finish_reason: error"}),
+    "OpenAI Responses": _Format(
+        {"response.created"},
+        {"response.completed", "response.incomplete"},  # incomplete: it reached its limit
+        {"response.failed", "response.cancelled"},
+    ),
+    "Anthropic": _Format({"message_start"}, {"message_stop"}, set()),
+    # And others with a "done" in each line.
+    "Ollama": _Format({"done: false"}, {"done: true", _DONE}, set()),
+    "Vercel AI SDK 4": _Format({"0:"}, {"d:"}, {"3:"}),
+    "Vercel AI SDK 5": _Format({"text-start"}, {"finish", _DONE}, {"abort"}),
+    "Vercel AI SDK 5, tools only": _Format({"start-step"}, {"finish", _DONE}, {"abort"}),
+    "LangServe": _Format({"metadata.run_id", "data"}, {"end"}, set()),
+}
+_ENDS = {mark for known in _FORMATS.values() for mark in known.ends}
+# Vercel AI SDK 4 sends lines such as 0:"text". The names are those in its documentation.
+_VERCEL_4 = re.compile(r'\s*[0-9a-k]:(?:"|\{"|\[[\[{"\]])')
+_VERCEL_4_NAMES = {
+    "0": UNNAMED,
+    "2": "data",
+    "9": "tool_call",
+    "a": "tool_result",
+    "g": "reasoning",
+    "h": "source",
+}
+# Server-sent events from a server that does not say what it sends, as FastAPI does by default.
+_UNNAMED_EVENTS = re.compile(r"(?:(?:event|id|retry):.*\r?\n|:.*\r?\n)*data:(?s:.*)\n\r?\n")
+# The name of an event, its text as sent, and what it holds.
+_Event = tuple[str, str, Any]
 
 
 class Stream(list[tuple[str, Any]]):
@@ -59,54 +106,70 @@ def _json(text: str | bytes) -> Any:
 
 
 def _is_error_event(name: str, data: Any) -> bool:
-    """Whether an event says that the stream failed."""
+    """Whether an event of any stream says that it failed."""
     if name == "error":
         return True
     if not isinstance(data, dict):
         return False
     if data.get("type") == "error" or data.get("event") == "error":
         return True
-    choices = data.get("choices")
-    if isinstance(choices, list) and any(
-        isinstance(choice, dict) and choice.get("finish_reason") == "error" for choice in choices
-    ):
-        return True
-    if not data.get("error"):
+    if name != UNNAMED or not data.get("error"):
         return False
-    if name != UNNAMED:
-        return False
-    return not (
-        isinstance(data.get("name"), str)
-        and not isinstance(data.get("error"), dict)
-        and bool(_TOOL_KEYS & data.keys())
+    # A tool that failed is no broken stream.
+    return (
+        not isinstance(data.get("name"), str)
+        or isinstance(data["error"], dict)
+        or not _TOOL_KEYS & data.keys()
     )
 
 
-def _check_complete(stream: Stream, *, saw_done: bool = False) -> None:
-    """Raise ValueError if any event is an error or a structured stream ended early."""
-    openai = False
-    openai_done = saw_done
-    has_done_flag = False
-    flag_done = saw_done
-    for name, item in stream:
+def _marks(name: str, sent: str, item: Any) -> set[str]:
+    """What an event shows about the kind of its stream, and about its end."""
+    marks = {name}
+    if sent == _DONE:
+        marks.add(_DONE)
+    if not isinstance(item, dict):
+        return marks
+    if isinstance(kind := item.get("type"), str):
+        marks.add(kind)
+    if isinstance(done := item.get("done"), bool):
+        marks.add(f"done: {done}".lower())
+    if name == "metadata" and "run_id" in item:
+        marks.add("metadata.run_id")
+    choices = item.get("choices")
+    for choice in choices if isinstance(choices, list) else []:
+        if isinstance(choice, dict):
+            if "delta" in choice:
+                marks.add("choices.delta")
+            if reason := choice.get("finish_reason"):
+                marks |= {"finish_reason", f"finish_reason: {reason}"}
+    return marks
+
+
+def _check(events: list[_Event], stream_end: str | None) -> None:
+    """Raise ValueError when a stream failed, or when it was cut off.
+
+    ``stream_end`` is what the app file says about the end, and goes over the formats we know.
+    """
+    last: dict[str, int] = {}  # where each mark was seen last
+    for place, (name, sent, item) in enumerate(events):
         if _is_error_event(name, item):
             raise ValueError("the app broke off its answer with an error")
-        if not isinstance(item, dict):
+        last.update(dict.fromkeys(_marks(name, sent, item), place))
+        if stream_end and stream_end == sent:
+            last[stream_end] = place
+    whole = not stream_end or stream_end in last
+    for known in _FORMATS.values():
+        if not known.known_by <= last.keys():
             continue
-        choices = item.get("choices")
-        if isinstance(choices, list):
-            for choice in choices:
-                if isinstance(choice, dict):
-                    if "delta" in choice:
-                        openai = True
-                    if choice.get("finish_reason"):
-                        openai_done = True
-        if isinstance(item.get("done"), bool):
-            has_done_flag = True
-            if item["done"]:
-                flag_done = True
-    if (openai and not openai_done) or (has_done_flag and not flag_done):
-        raise ValueError("the app broke off its answer before finishing")
+        if known.fails & last.keys():
+            raise ValueError("the app broke off its answer with an error")
+        if stream_end is None:
+            # An app can write several answers in a row, and then the last one counts.
+            begun = max(last[mark] for mark in known.known_by)
+            whole = whole and any(last.get(mark, -1) >= begun for mark in known.ends)
+    if not whole:
+        raise ValueError(BROKE_OFF)
 
 
 def _sse_lines(text: str) -> Iterator[tuple[str, bool]]:
@@ -129,80 +192,108 @@ def _event(text: str) -> tuple[Any, bool]:
     return data if isinstance(data, dict | list | str) else text, False
 
 
-def _events(text: str) -> Stream:
-    """Read server-sent events. Cut-off events, broken JSON and error events raise ValueError."""
-    found: list[tuple[str, str, Any, bool]] = []  # name, text as sent, what it holds, cut off
-    name, lines = "", list[str]()
-    saw_done = False
+def _events(text: str, stream_end: str | None) -> Stream:
+    """Read server-sent events. One that failed or was cut off raises ValueError."""
+    events: list[_Event] = []
+    broken: list[str] = []  # the names of events that look like JSON that was cut off
+    name, lines, open_line = "", list[str](), False
+
+    def add() -> None:
+        sent = "\n".join(lines)
+        item, cut_off = _event(sent) if lines else (None, False)
+        events.append((name or UNNAMED, sent, item))
+        if cut_off:
+            broken.append(name or UNNAMED)
+
     for line, has_newline in _sse_lines(text.removeprefix("\ufeff")):
-        if not has_newline and line and not line.startswith(":") and line.replace(" ", "") != f"data:{_DONE}":
-            raise ValueError("the app broke off its answer before finishing")
-        if line.startswith(":"):
-            continue
-        if not line:
-            if name == "error":
-                raise ValueError("the app broke off its answer with an error")
-            if lines == [_DONE]:
-                saw_done = True
-            elif lines:
-                sent = "\n".join(lines)
-                item, cut_off = _event(sent)
-                if _is_error_event(name or UNNAMED, item):
-                    raise ValueError("the app broke off its answer with an error")
-                found.append((name or UNNAMED, sent, item, cut_off))
+        if line:
+            field, _, value = line.partition(":")
+            value = value.removeprefix(" ")
+            if field == "data":
+                lines.append(value)
+            elif field == "event":
+                name = value
+            open_line = not has_newline and bool(field)
+        elif lines or name:
+            add()
             name, lines = "", []
-            continue
-        field, _, value = line.partition(":")
-        value = value.removeprefix(" ")
-        if field == "data":
-            lines.append(value)
-        elif field == "event":
-            name = value
-    if lines == [_DONE] and not name:
-        saw_done = True  # many apps leave out the empty line after the very last event
-    elif lines or name:
-        raise ValueError("the app broke off its answer before finishing")
-    stream = Stream()
-    structured = {event for event, _, item, _ in found if isinstance(item, dict)}
+    if lines or name or open_line:
+        # Many apps leave out the empty line after the very last event.
+        add()
+        if not (_ENDS | {stream_end}) & (_marks(*events[-1]) | {events[-1][1]}):
+            raise ValueError(BROKE_OFF)
+    _check(events, stream_end)
     plain = {
-        event for event, sent, item, cut_off in found if isinstance(item, str) and not cut_off
+        event
+        for event, sent, item in events
+        if isinstance(item, str) and not (_JSON_START.match(sent) or _CLOSING.fullmatch(sent))
     }
-    if structured & plain or any(cut_off and event not in plain for event, _, _, cut_off in found):
+    if set(broken) - plain:
         raise ValueError("the app broke off its answer with broken JSON")
-    for event, sent, item, _ in found:
+    return Stream(
         # In an answer that is sent as plain text, "[1]" is a piece of text and no list.
-        stream.append((event, sent if event in plain and isinstance(item, list) else item))
-    _check_complete(stream, saw_done=saw_done)
-    return stream
+        (event, sent if event in plain and isinstance(item, list) else item)
+        for event, sent, item in events
+        if item is not None and sent != _DONE
+    )
 
 
-def read(content: bytes, content_type: str) -> Any:
-    """Turn a reply into data, or into a ``Stream`` when it came in pieces."""
+def _lines(content: bytes, stream_end: str | None) -> Stream:
+    """Read one JSON document from each line."""
+    lines = [line.decode("utf-8", "replace") for line in content.splitlines() if line.strip()]
+    events = [(UNNAMED, line, _json(line)) for line in lines]
+    _check(events, stream_end)
+    return Stream((name, item) for name, _, item in events)
+
+
+def _vercel_4(text: str, stream_end: str | None) -> Stream:
+    """Read the lines of Vercel AI SDK 4. The text has the name of plain text."""
+    events: list[_Event] = []
+    for line in filter(str.strip, text.split("\n")):
+        code, _, sent = line.partition(":")
+        try:
+            events.append((f"{code.strip()}:", sent, _json(sent)))
+        except json.JSONDecodeError:
+            raise ValueError("the app broke off its answer with broken JSON") from None
+    _check(events, stream_end)
+    return Stream((_VERCEL_4_NAMES.get(code[:-1], code), item) for code, _, item in events)
+
+
+def read(
+    content: bytes,
+    content_type: str,
+    *,
+    expects: Literal["json", "text"] | None = "json",
+    stream_end: str | None = None,
+) -> Any:
+    """Turn a reply into data, or into a ``Stream`` when it came in pieces.
+
+    ``expects`` is for a reply that says it is plain text, or does not say what it is. A model can
+    write JSON in one. None means that nobody knows yet whether this app answers in plain text.
+    """
     kind = content_type.partition(";")[0].strip().lower()
-    if kind == "text/event-stream":
-        return _events(content.decode("utf-8", "replace"))
+    is_text = kind in {"", "text/plain"}
+    if is_text or kind == "text/event-stream":
+        text = content.decode("utf-8", "replace")
+        if _VERCEL_4.match(text):
+            return _vercel_4(text, stream_end)
+        if not is_text or _UNNAMED_EVENTS.match(text):
+            return _events(text, stream_end)
     if kind in _LINES:
-        stream = Stream()
-        for raw_line in content.splitlines():
-            if not raw_line.strip():
-                continue
-            item = _json(raw_line)
-            if _is_error_event(UNNAMED, item):
-                raise ValueError("the app broke off its answer with an error")
-            stream.append((UNNAMED, item))
-        _check_complete(stream)
-        return stream
+        return _lines(content, stream_end)
     try:
         data = _json(content)
-    except json.JSONDecodeError:
-        if kind != "text/plain":
+    except ValueError:
+        if not is_text:
             raise
         data = None
-    if isinstance(data, str):
-        return JsonText([(UNNAMED, data)])
-    if kind == "text/plain" and not isinstance(data, dict | list):
-        return PlainText([(UNNAMED, content.decode("utf-8", "replace"))])
-    return data
+    if is_text and (
+        expects == "text"
+        or not isinstance(data, dict | list | str)
+        or (expects is None and not (isinstance(data, dict) and UNNAMED in data))
+    ):
+        return PlainText([(UNNAMED, text)])
+    return JsonText([(UNNAMED, data)]) if isinstance(data, str) else data
 
 
 def _follow(data: Any, path: str) -> Any:
@@ -241,11 +332,25 @@ def pick_text(data: Any, path: str | None) -> str:
     found = pick(data, path)
     if not isinstance(data, Stream):
         return str(found or "")
+    if path == UNNAMED:
+        found = [item for item in found or [] if not isinstance(item, dict)]
     pieces = [item for item in map(str, found or []) if item]
     steps = list(zip(pieces, pieces[1:], strict=False))
     if len(steps) > 1 and all(len(a) < len(b) and b.startswith(a) for a, b in steps):
         return pieces[-1]  # every event holds the whole answer so far
     return "".join(pieces)
+
+
+def beside_text(data: Any, paths: Iterable[str | None]) -> str:
+    """The JSON between the pieces of an answer in plain text, without what ``paths`` reads."""
+    return "\n".join(
+        json.dumps(item, ensure_ascii=False)
+        for name, item in (data if isinstance(data, Stream) else [])
+        if name == UNNAMED
+        and isinstance(item, dict)
+        and item
+        and all(_follow(item, path) is None for path in (UNNAMED, *filter(None, paths)))
+    )
 
 
 def pick_id(data: Any, path: str | None) -> str:

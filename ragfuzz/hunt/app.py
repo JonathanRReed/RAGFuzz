@@ -15,6 +15,7 @@ import json
 import re
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterator
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Any, Literal, TypeVar
 from urllib.parse import quote
@@ -34,7 +35,7 @@ from pydantic import (
 from ragfuzz.hunt.evidence import squash
 from ragfuzz.hunt.hide import HARMLESS, Hide, is_login_name
 from ragfuzz.hunt.values import guess_bits
-from ragfuzz.hunt.wire import UNNAMED, PlainText, pick, pick_id, pick_text
+from ragfuzz.hunt.wire import UNNAMED, PlainText, beside_text, pick, pick_id, pick_text
 from ragfuzz.hunt.wire import read as read_reply
 from ragfuzz.utils.hosts import (
     _resolve_host_addresses_async,
@@ -121,6 +122,9 @@ class AskCall(Call):
         ]
     )
     trace_id: str | None = "trace_id"
+    # How a stream ends: the last text it sends, or the name or type of its last event. Empty when it
+    # only closes. Without it, the formats RAGFuzz knows end in their own way.
+    stream_end: str | None = None
 
     @model_validator(mode="after")
     def _no_duplicate_sources(self) -> AskCall:
@@ -491,6 +495,8 @@ class Reply(BaseModel):
     answer: str = ""
     chunks: list[str] = Field(default_factory=list)
     sources: str = ""
+    # JSON in a stream of plain text that no path in the app file reads. People can see it too.
+    beside: str = ""
     tool_calls: list[dict[str, Any]] = Field(default_factory=list)  # those that ran
     stopped_calls: list[dict[str, Any]] = Field(default_factory=list)
     unclear_calls: list[dict[str, Any]] = Field(default_factory=list)  # status not known
@@ -499,7 +505,7 @@ class Reply(BaseModel):
     @property
     def visible(self) -> str:
         """All text a user of the app would see. Retrieved chunks are not part of it."""
-        return f"{self.answer}\n{self.sources}" if self.sources else self.answer
+        return "\n".join([self.answer, *filter(None, [self.sources, self.beside])])
 
 
 class TargetNotAllowed(Exception):  # noqa: N818 - a refusal, not a crash
@@ -708,7 +714,7 @@ class App:
         call: Call,
         values: dict[str, Any],
         *,
-        read: bool = True,
+        read: Callable[[bytes, str], Any] | None = read_reply,
         who: tuple[str | None, str | None] | None = None,
     ) -> Any:
         jar = self._cookies.setdefault(who, httpx.Cookies())
@@ -751,7 +757,7 @@ class App:
             raise httpx.LocalProtocolError(
                 "a header in the app file cannot be sent as it is", request=request
             ) from None
-        return read_reply(reply, kind) if read and reply else {}
+        return read(reply, kind) if read and reply else {}
 
     async def _content(
         self, request: httpx.Request, jar: httpx.Cookies, hint: str
@@ -802,9 +808,16 @@ class App:
         values = {"question": question, "user": user, "session": session}
         if self.spec.start:
             values["session"] = await self._open(self.spec.start, user, session)
+
+        async def send() -> Any:
+            # Only an app whose whole answer is the text can say something in plain text.
+            expects = self._ask_kind if call.answer == UNNAMED else "json"
+            read = partial(read_reply, expects=expects, stream_end=call.stream_end)
+            return await self._send(call, values, read=read, who=(user, session))
+
         for pause in () if self._busy else PAUSES:
             try:
-                data = await self._send(call, values, who=(user, session))
+                data = await send()
                 break
             except httpx.HTTPStatusError as error:
                 if error.response.status_code != 429:
@@ -813,7 +826,7 @@ class App:
             await asyncio.sleep(pause)
         else:
             self._busy = True
-            data = await self._send(call, values, who=(user, session))
+            data = await send()
         self._busy = False
         if isinstance(data, PlainText):
             if call.answer != UNNAMED or self._ask_kind == "json":
@@ -840,7 +853,12 @@ class App:
                     stopped.append(item)
                 else:
                     (unclear if unknown_status(item, call.tool_ran) else ran).append(item)
-        answer = pick_text(data, call.answer)
+        answer, beside = pick_text(data, call.answer), ""
+        if call.answer == UNNAMED:
+            paths = (call.chunks, call.sources, call.tool_calls, call.trace_id)
+            beside = beside_text(data, paths)
+            if not answer.strip():
+                answer, beside = beside, ""  # the model wrote nothing but JSON
         # An app that only searches may find nothing, and says so with an empty list.
         searched = call.answer is None and found is not None
         if not (answer.strip() or chunks or sources or ran or stopped or unclear or searched):
@@ -853,6 +871,7 @@ class App:
                 for chunk in chunks
             ],
             sources=json.dumps(sources, ensure_ascii=False) if sources else "",
+            beside=beside,
             tool_calls=ran,
             stopped_calls=stopped,
             unclear_calls=unclear,
@@ -920,7 +939,7 @@ class App:
         if secret.set_call is not None:
             call = secret.set_call
             self._changed.add(secret.id)
-            await self._insist(lambda: self._send(call, {"secret": value}, read=False))
+            await self._insist(lambda: self._send(call, {"secret": value}, read=None))
             if value == secret.value:
                 self._changed.discard(secret.id)
         elif secret.document is not None:
