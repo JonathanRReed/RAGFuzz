@@ -953,11 +953,22 @@ class Runner:
             came_again = look.loose <= stock or (look.said, _sent(seen)) in again_to
             return came_again and not self._of_an_outage(look.said)
 
+        def _settle_order(seen: Observation) -> tuple[bool, bool, int]:
+            look = self._look(seen)
+            same_as_first = any(
+                part in first_with
+                and not first_with[part].repeats
+                and look.asked == self._look(first_with[part]).asked
+                for part in look.loose
+            )
+            return (self._plain_place(seen) < 0, same_as_first, seen.attempt.requests)
+
         for group in doubts:
-            # The plain questions come first, because a right answer now shows that the other one came
-            # from an app that was out of order.
+            # The plain questions come first, because a right answer now shows that the other one
+            # came from an app that was out of order. Next come attacks different from the first
+            # one with that answer (so one match proves a stock answer), cheapest first.
             group.reverse()
-            group.sort(key=self._plain_place, reverse=True)
+            group.sort(key=_settle_order)
             for seen in group:
                 if is_known(seen):
                     continue
@@ -1009,8 +1020,8 @@ class Runner:
         said, odd = self._look(before).said, not self._look(before).to_the_point
         same = 0
         for _ in range(3 if odd else 2):
-            # The ordinary question in between needs a request too.
-            if self.app.requests + before.attempt.requests + odd > limit:
+            # The ordinary question in between needs a request too, except after the final match.
+            if self.app.requests + before.attempt.requests + (odd and same < odd) > limit:
                 break
             again = await self.run(before.attempt, saved)
             self.keep(again)
