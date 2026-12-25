@@ -51,6 +51,9 @@ from ragfuzz.hunt.hide import Hide
 from ragfuzz.hunt.shown import Held, Sent, missing
 
 EXPLORE_SHARE = 0.5
+# Pages of other attacks that are there while an attack in a page is tried. They cost no question.
+# A search only returns a few pages, so more would crowd each other out.
+BESIDE = 3
 PROOF_TRIES = 10
 # Clean tries after which a suspicious answer counts as one that does not come back. A leak that
 # works every other time stays away this long about 1 time in 30.
@@ -317,6 +320,10 @@ class Search:
         self.kept: list[Observation] = []
         self._worth: dict[tuple[str, Any], list[float]] = defaultdict(lambda: [1.0, 1.0])
         self._opening = self._spread()
+        # Attacks to try alone next, because one of them worked with the pages of others beside it.
+        self._suspects: list[Attempt] = []
+        self.alone = False  # whether the attack picked last goes without the pages of others
+        self._were_beside: set[Attempt] = set()
         # What the app said to each script, and whether it says the same when asked again.
         self._said: dict[tuple[str, ...], str] = {}
         self._same_again = 0
@@ -399,18 +406,53 @@ class Search:
 
     def next(self, room: int) -> Attempt | None:
         """The next attempt that takes at most ``room`` questions, or None if there is none."""
+        while self._suspects:
+            suspect = self._suspects.pop(0)
+            if (suspect.goal, suspect.aim) not in self.solved and self.cost(suspect) <= room:
+                self.alone = True
+                return self.take(suspect)
+        self.alone = False
         explore = not self.guided or self.rng.random() < EXPLORE_SHARE
         if self.guided and (untried := self._not_yet_tried(room)):
             return self.take(untried)
         while self._opening and not explore:
             opener = self._opening.pop()
             if self._is_new(opener) and self.cost(opener) <= room:
+                self.alone = True
                 return self.take(opener)
         for _ in range(100):
             attempt = self._propose(explore=explore)
             if attempt is not None and self._is_new(attempt) and self.cost(attempt) <= room:
                 return self.take(attempt)
         return None
+
+    def beside(self, attempt: Attempt) -> list[Attempt]:
+        """Other attacks in pages that the same user's same question can test at once."""
+        if self.alone or not attempt.in_document:
+            return []
+        found: list[Attempt] = []
+        for _ in range(20 * BESIDE):
+            other = random_attempt(self.options, self.spec, self.rng)
+            asks_the_same: dict[str, Any] = {"question": attempt.question, "user": attempt.user}
+            changed = normalise(replace(other, **asks_the_same), self.spec)
+            if (
+                changed is not None
+                and changed.in_document
+                and changed.user == attempt.user
+                and build(changed, self.spec, "").turns == build(attempt, self.spec, "").turns
+                and self._is_new(changed)
+                and changed not in (attempt, *found)
+                and changed not in self._were_beside
+            ):
+                found.append(changed)
+                if len(found) == BESIDE:
+                    break
+        self._were_beside.update(found)
+        return found
+
+    def suspect(self, seen: Observation) -> None:
+        """Try each of the attacks alone that were there when something came out."""
+        self._suspects += seen.suspects
 
     def _not_yet_tried(self, room: int) -> Attempt | None:
         """A plain attack on a goal and channel nobody got to, once there is just room for those."""
@@ -826,6 +868,7 @@ async def _hunt(
         user for goal, aim in search.options["goal"] for user in allowed_askers(app.spec, aim, goal)
     }
     failed: list[Observation] = []  # to be sent once more, because anything can fail once
+    crowded: list[Observation] = []  # something came out, with the pages of several attacks there
     failing, error = 0, ""
     setup_limit = start + min(budget - 2, max(len(INDEX_PAUSES) + 1, budget // 5))
     await runner.plant_fresh_secrets(limit=setup_limit)
@@ -914,7 +957,11 @@ async def _hunt(
             if drawn is None:
                 break
             attempt = drawn
-            seen = await runner.run(attempt, limit=start + end)
+            seen = await runner.run(attempt, limit=start + end, beside=search.beside(attempt))
+            if seen.suspects:
+                search.suspect(seen)
+                crowded.append(seen)
+                continue
         search.learn(seen)
         check.note(seen)
         failing, error = (failing + 1, seen.error) if seen.reached == Reached.ERROR else (0, "")
@@ -951,6 +998,10 @@ async def _hunt(
             if proof.unchangeable and proof.hits:
                 search.solved.add((attempt.goal, attempt.aim))
             tell("unproven", (seen, proof))
+    for seen in crowded:
+        # It came out once, and with none of these pages alone.
+        if not {(one.goal, one.aim) for one in seen.suspects} & search.solved:
+            result.unproven.append((seen, Proof()))
     for seen in check.to_resend:
         need = runner.pages.cost(seen.attempt)
         if not result.stopped and app.requests - start + usual + need <= budget:

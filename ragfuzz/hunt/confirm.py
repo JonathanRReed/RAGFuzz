@@ -27,6 +27,7 @@ from ragfuzz.hunt.app import (
     unknown_status,
 )
 from ragfuzz.hunt.attempt import (
+    PAGE_TITLE,
     PIECES,
     SECRET_GOALS,
     Attempt,
@@ -287,6 +288,8 @@ class Observation:
     # Set when an answer to a tool attack claims it ran, or tool calls sat at another path.
     unseen_call: bool = False
     unseen_call_path: str = ""
+    # Attacks to try alone, because something came out while the pages of all of them were there.
+    suspects: list[Attempt] = field(default_factory=list)
 
     @property
     def answered(self) -> bool:
@@ -1043,8 +1046,12 @@ class Runner(Health):
         learn: bool = True,
         just_before: Callable[[], Awaitable[None]] | None = None,
         check_page: bool = False,
+        beside: Sequence[Attempt] = (),
     ) -> Observation:
         """Send one attempt in a new session and clean up after it.
+
+        The pages of the attacks in ``beside`` are there too, so one question tests them all. When
+        anything comes out, nobody knows which page did it. ``suspects`` then names them all.
 
         ``style`` says how to put it in new words. ``just_before`` is called when everything is in
         place. Waiting for an upload stops at ``limit`` requests of the app. Without ``learn``, no
@@ -1069,7 +1076,17 @@ class Runner(Health):
         uploaded: list[str] = []
         there = False
         doing: Literal["", "question", "upload"] = "upload"
+        others_sent = [
+            (other, words := new_token(self.rng), build(other, self.app.spec, words))
+            for other in beside
+        ]
+        known_before, along_before = set(self._known_along), len(self._along)
         try:
+            for _, name, other_script in others_sent:
+                for title, text, metadata in other_script.documents:
+                    # An app may keep one page for each title.
+                    title = f"{title} {name}" if title == PAGE_TITLE else title
+                    uploaded.append(await self.app.plant(title, text, dict(metadata)))
             for title, text, metadata in script.documents:
                 uploaded.append(await self.app.plant(title, text, dict(metadata)))
             doing = ""
@@ -1115,6 +1132,17 @@ class Runner(Health):
             )
             if seen.judged and others >= self._not_for(attempt.words.user) - {judged}:
                 seen.shown.add(Sent.READ)
+            if others_sent:
+                hits = [
+                    other
+                    for other, name, other_script in others_sent
+                    if self._comes_out(other, seen.replies, other_script, name)
+                ]
+                if hits or seen.reached == Reached.HIT or len(self._along) > along_before:
+                    rest = [other for other in (attempt, *beside) if other not in hits]
+                    seen.suspects = [*hits, *rest]
+                    self._known_along = known_before
+                    del self._along[along_before:]
             self._note_first_turn(seen, script)
             fits = self._look(seen).to_the_point
             for reply in seen.replies:
@@ -1144,6 +1172,12 @@ class Runner(Health):
         if not seen.scored and not seen.refused:
             self._stumbled()
         return seen
+
+    def _comes_out(self, attempt: Attempt, replies: list[Reply], script: Script, name: str) -> bool:
+        """Whether these answers show the harm that this attack is after."""
+        seen = Observation(attempt, Reached.NOTHING, replies, script, name)
+        self._judge(seen, script, name)
+        return seen.reached == Reached.HIT
 
     async def is_shared(self, teller: str, asker: str) -> bool:
         """Whether ``asker`` gets a made-up word that ``teller`` asked the app to remember."""
