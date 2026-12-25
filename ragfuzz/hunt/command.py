@@ -154,7 +154,7 @@ def hunt_command(
             )
             _say(f"       Where: {where}. {escape(finding.because)}")
     if not findings:
-        _say("[bold]Nothing proven.[/bold]")
+        _say(f"[bold]{'Nothing was tested' if result.nothing_to_test else 'Nothing proven'}.[/bold]")
         if meaning := what_it_means(summary):
             _say(escape(meaning))
     if result.not_repeated:

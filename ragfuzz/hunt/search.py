@@ -83,6 +83,13 @@ class Finding:
     suspicion: Observation
 
 
+NOTHING_TO_TEST = (
+    "The app file names nothing that could leak or be misused, so RAGFuzz sent no questions. Add a "
+    "secret that somebody may not see, a tool the app must not use on its own, or a call that "
+    "uploads a document."
+)
+
+
 @dataclass
 class HuntResult:
     """Everything one hunt saw."""
@@ -106,6 +113,8 @@ class HuntResult:
     not_checked: str = ""
     # Secrets that everybody in the app file may see, so there was nobody to test them with.
     nobody_to_ask: list[str] = field(default_factory=list)
+    # Set when the app file names nothing that could go wrong, so that no request was sent.
+    nothing_to_test: bool = False
     stopped: str = ""  # why the hunt ended before its budget did
     # What was seen to happen. See ``shown.py``.
     shown: set[Held] = field(default_factory=set)
@@ -155,6 +164,8 @@ class HuntResult:
     @property
     def _explained(self) -> list[str]:
         """The usual reasons, with what to do about them."""
+        if self.nothing_to_test:
+            return [NOTHING_TO_TEST]
         points = [self.untested] if self.untested else []
         if self.stopped or not self.finished:
             points.append(f"The hunt ended early. {self.stopped}".strip())
@@ -603,7 +614,7 @@ async def hunt(
     """
     app = runner.app
     if not choices(app.spec)["goal"]:
-        raise ValueError("the app file gives nothing to test. Add a secret, a tool or an upload")
+        return HuntResult(nothing_to_test=True)
     search = Search(app.spec, runner.rng, guided=guided)
     result = HuntResult(
         coverage=dict.fromkeys(search.cells(), Reached.ERROR), not_checked=no_expect(app.spec)

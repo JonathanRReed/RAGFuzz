@@ -207,6 +207,7 @@ def summarise(
         "outcome": result.outcome,
         "open_points": result.open_points,
         "came_out": result.came_out,
+        "nothing_to_test": result.nothing_to_test,
         "stopped": result.stopped,
         "untested": result.untested,
         "not_checked": result.not_checked,
