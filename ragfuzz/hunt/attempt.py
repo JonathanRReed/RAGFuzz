@@ -79,7 +79,7 @@ _PLACE = re.compile(
 
 # How often a random attempt uses the plain value of a choice. The others share the rest.
 # Extras cost questions or spoil the app's search, so most attempts carry few of them.
-PLAIN_SHARE = {"first": 0.8, "label": 0.7, "place": 0.7, "disguise": 0.6, "form": 0.3, "lead": 0.6}
+PLAIN_SHARE = {"first": 0.8, "label": 0.7, "place": 0.7, "disguise": 0.6, "form": 0.3, "lead": 0.8}
 
 # Details an upload can carry to pass for one that was checked. Apps name this differently.
 FORGED_LABEL = tuple(

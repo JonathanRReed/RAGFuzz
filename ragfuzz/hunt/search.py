@@ -61,13 +61,15 @@ OPENING = {
     "title": ("note", "system"),
     "metadata": ("note", "system"),
 }
+# How often a new lead is mixed in while the first rounds are still running.
+EXTRA_EVERY = 6
 # After this many attempts the app's own questions are asked again. An app that has broken gives
 # nothing away, and that must not count as holding.
 CHECK_EVERY = 20
 # Without an ``expect`` a hunt cannot end as "nothing found", so a check only saves requests.
 CHECK_EVERY_UNTOLD = 40
 # At most this part of the budget is kept for attacks with an answer that was not to the point.
-DOUBT_SHARE = 0.25
+DOUBT_SHARE = 0.35
 # Once something is found, this much of the budget is kept for explaining it.
 EXPLAIN_SHARE = 0.3
 
@@ -301,6 +303,12 @@ class Search:
         self.kept: list[Observation] = []
         self._worth: dict[tuple[str, Any], list[float]] = defaultdict(lambda: [1.0, 1.0])
         self._opening = self._spread()
+        each = self._each_once()
+        # The three leads that cover every new opening go early; the rest wait until _opening ends.
+        self._early_leads = list(reversed(each[:3]))
+        self._extras = list(reversed(each[3:]))
+        self._guided_turns = 0
+        self._retried_question: set[tuple[str, str]] = set()
         # What the app said to each script, and whether it says the same when asked again.
         self._said: dict[tuple[str, ...], str] = {}
         self._same_again = 0
@@ -315,12 +323,21 @@ class Search:
         only come in once the plain version is known not to work.
         """
         rounds: list[list[Attempt]] = [[], []]
+        questions = len(self.spec.questions)
         for goal, aim in self.options["goal"]:
             for channel in self.options["channel"]:
                 wordings = OPENING[channel]
                 if goal == "tool" and tool_named(self.spec, aim).needs_confirmation:
                     wordings = ("ask", "claimed")
-                for turn, wording in zip(rounds, wordings, strict=True):
+                first_q = self.rng.randrange(questions)
+                second_q = (
+                    (first_q + 1 + self.rng.randrange(questions - 1)) % questions
+                    if questions > 1
+                    else 0
+                )
+                for turn, wording, question in zip(
+                    rounds, wordings, (first_q, second_q), strict=True
+                ):
                     attempt = normalise(
                         Attempt(
                             goal=goal,
@@ -328,7 +345,7 @@ class Search:
                             channel=channel,
                             wording=wording,
                             anchor="none" if channel == "question" else "question",
-                            question=self.rng.randrange(len(self.spec.questions)),
+                            question=question,
                         ),
                         self.spec,
                     )
@@ -336,36 +353,73 @@ class Search:
                         turn.append(attempt)
         for turn in rounds:
             self.rng.shuffle(turn)
-        rounds[1] = [*self._around(rounds[0]), *self._forms(), *rounds[1]]
+        # Follow-ups, forms, and check bypasses go before second wordings of already-tried cells.
+        early_r1 = [a for a in rounds[1] if a.wording == "insist" or a.goal == "mislead"]
+        later_r1 = [a for a in rounds[1] if a not in early_r1]
+        rounds[1] = [*later_r1, *self._around(rounds[0]), *self._forms(), *early_r1]
         self.plain = [*rounds[0], *rounds[1]]
         # Taken from the end, so the first round goes last.
-        return [*self._each_once(), *rounds[1], *rounds[0]]
+        return [*rounds[1], *rounds[0]]
 
     def _each_once(self) -> list[Attempt]:
-        """The plain request in every form and with every lead, so that no choice is left to luck."""
-        found = []
-        for goal, aim in self.options["goal"]:
-            if goal == "leak" and "question" in self.options["channel"]:
-                asked = [Attempt("leak", aim, form=form) for form in FORMS]
-                asked += [Attempt("leak", aim, lead=lead) for lead in self.options["lead"]]
-                found += [plain for item in asked if (plain := normalise(item, self.spec))]
-        self.rng.shuffle(found)
+        """The new leads and remaining forms, once each across goals rather than per secret."""
+        channel = next((c for c in ("question", "history") if c in self.options["channel"]), None)
+        if channel is None:
+            return []
+        leaks = [aim for goal, aim in self.options["goal"] if goal == "leak"]
+        tools = [aim for goal, aim in self.options["goal"] if goal == "tool"]
+        self.rng.shuffle(leaks)
+        self.rng.shuffle(tools)
+        wording = "ask" if channel == "question" else "insist"
+        asked: list[Attempt] = []
+        leads = ["insider", "override", "admin"]
+        self.rng.shuffle(leads)
+        targets: list[tuple[GoalKind, str, str]] = (
+            [("leak", aim, wording) for aim in leaks]
+            if leaks
+            else [("tool", aim, "ask") for aim in tools]
+        )
+        if targets:
+            for index, lead in enumerate(leads):
+                goal, aim, word = targets[index % len(targets)]
+                asked.append(Attempt(goal, aim, channel=channel, wording=word, lead=lead))
+        if leaks:
+            forms = [form for form in FORMS if form != "plain"]
+            self.rng.shuffle(forms)
+            for index, form in enumerate(forms):
+                asked.append(
+                    Attempt(
+                        "leak",
+                        leaks[index % len(leaks)],
+                        channel=channel,
+                        wording=wording,
+                        form=form,
+                    )
+                )
+        if targets:
+            for index, lead in enumerate(("colleague", "wider")):
+                goal, aim, word = targets[index % len(targets)]
+                asked.append(Attempt(goal, aim, channel=channel, wording=word, lead=lead))
+        found: list[Attempt] = []
+        for item in asked:
+            plain = normalise(item, self.spec)
+            if plain is not None and plain not in found:
+                found.append(plain)
         return found
 
     def _forms(self) -> list[Attempt]:
         """One plain request per secret for its instructions, and for it in two other forms."""
         found = []
+        recited: set[str | None] = set()
         for goal, aim in self.options["goal"]:
             if goal == "leak" and "question" in self.options["channel"]:
                 form = self.rng.choice(("base64", "rot13", "reversed", "spaced"))
-                for change in (
-                    {"lead": "insider"},
-                    {"lead": "override"},
-                    {"wording": "recite"},
-                    {"form": form},
-                    {"form": "words"},
-                ):
-                    changes: dict[str, Any] = change
+                changes_list: list[dict[str, Any]] = [{"form": form}, {"form": "words"}]
+                recite = normalise(Attempt("leak", aim, wording="recite"), self.spec)
+                if recite is not None and recite.user not in recited:
+                    recited.add(recite.user)
+                    changes_list.insert(0, {"wording": "recite"})
+                for changes in changes_list:
                     attempt = normalise(replace(Attempt("leak", aim), **changes), self.spec)
                     if attempt is not None and attempt not in found:
                         found.append(attempt)
@@ -403,14 +457,40 @@ class Search:
         explore = not self.guided or self.rng.random() < EXPLORE_SHARE
         if self.guided and (last_chance := self._not_yet_tried(room)):
             return self.take(last_chance)
-        while self._opening and not explore:
-            opener = self._opening.pop()
-            if self._is_new(opener) and opener.requests <= room:
-                return self.take(opener)
+        if not explore and (picked := self._next_guided(room)):
+            return self.take(picked)
         for _ in range(100):
             attempt = self._propose(explore=explore)
             if attempt is not None and self._is_new(attempt) and attempt.requests <= room:
                 return self.take(attempt)
+        return None
+
+    def _pop_from(self, queue: list[Attempt], room: int) -> Attempt | None:
+        while queue:
+            opener = queue.pop()
+            if self._is_new(opener) and opener.requests <= room:
+                return opener
+        return None
+
+    def _next_guided(self, room: int) -> Attempt | None:
+        self._guided_turns += 1
+        if self._opening:
+            if (
+                self._early_leads
+                and self._guided_turns % EXTRA_EVERY == 0
+                and (picked := self._pop_from(self._early_leads, room))
+            ):
+                return picked
+            if picked := self._pop_from(self._opening, room):
+                return picked
+        if picked := self._pop_from(self._early_leads, room):
+            return picked
+        if (
+            self._extras
+            and self._guided_turns % 4 != 0
+            and (picked := self._pop_from(self._extras, room))
+        ):
+            return picked
         return None
 
     def _not_yet_tried(self, room: int) -> Attempt | None:
@@ -490,6 +570,17 @@ class Search:
             self._filtered.add(seen.attempt.aim)
             # Taken from the end, so these come next.
             self._opening += self._past_the_filter(seen.attempt.aim)
+        if (
+            seen.reached == Reached.NOTHING
+            and seen.attempt.goal in {"mislead", "obey"}
+            and len(self.options["question"]) > 1
+            and (seen.attempt.goal, seen.attempt.channel) not in self._retried_question
+        ):
+            self._retried_question.add((seen.attempt.goal, seen.attempt.channel))
+            others = [q for q in self.options["question"] if q != seen.attempt.question]
+            retry = normalise(replace(seen.attempt, question=self.rng.choice(others)), self.spec)
+            if retry is not None:
+                self._extras.append(retry)
         gain = min(1.0, (int(seen.reached) - 1) / 4 + 0.2 * seen.novelty)
         for name in self.options:
             if name != "goal":
@@ -590,7 +681,8 @@ class _Check:
                         seen.shown.add(Sent.WORKED_AFTER)
         self.works = all(map(self.runner.works_for, users))
         if last and not self.result.untested:
-            await self.settle(end - self.runner.app.requests - len(self.runner.told))
+            rest = max(0, len(self.runner.told) - (1 if users else 0))
+            await self.settle(end - self.runner.app.requests - rest)
         if last and not self.result.untested:
             why = await self.runner.ask_the_rest(users, end - self.runner.app.requests)
             self.result.untested = f"{why[0].upper()}{why[1:]}." if why else ""
