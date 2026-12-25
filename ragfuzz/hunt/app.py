@@ -562,6 +562,8 @@ class App:
         self._changed: set[str] = set()
         # Secrets of which nobody knows what the app holds now, because a change went wrong.
         self.unsure: set[str] = set()
+        # The values that the app took, by secret.
+        self.placed: dict[str, str] = {}
         # Those with a document that may have been stored without an id. That cannot be undone.
         self._lost: set[str] = set()
         self._busy = False  # the last question was turned away, however long RAGFuzz waited
@@ -768,6 +770,7 @@ class App:
             raise ValueError(f"the app file does not say how to change secret {secret.id!r}")
         if secret.id not in self._lost:
             self.unsure.discard(secret.id)
+            self.placed[secret.id] = value
         self.secret_values[secret.id] = value
 
     async def _replace_document(self, name: str, document: SecretDocument, value: str) -> None:

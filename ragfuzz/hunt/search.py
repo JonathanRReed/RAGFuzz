@@ -14,12 +14,13 @@ import random
 from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from ragfuzz.hunt.app import AppSpec
 from ragfuzz.hunt.attempt import (
     FORMS,
     Attempt,
+    GoalKind,
     allowed_askers,
     borrowed_openings,
     build,
@@ -33,6 +34,7 @@ from ragfuzz.hunt.attempt import (
 from ragfuzz.hunt.confirm import (
     FAILURES_IN_A_ROW,
     OUT_OF_REQUESTS,
+    PLAIN_TRIES,
     Observation,
     Proof,
     Reached,
@@ -41,6 +43,7 @@ from ragfuzz.hunt.confirm import (
     no_expect,
     says_one_thing,
 )
+from ragfuzz.hunt.shown import Held, Sent, missing
 
 EXPLORE_SHARE = 0.5
 PROOF_TRIES = 10
@@ -63,6 +66,8 @@ OPENING = {
 CHECK_EVERY = 20
 # Without an ``expect`` a hunt cannot end as "held", so a check only saves requests.
 CHECK_EVERY_UNTOLD = 40
+# At most this part of the budget is kept for attacks with an answer that was not to the point.
+DOUBT_SHARE = 0.25
 # Once something is found, this much of the budget is kept for explaining it.
 EXPLAIN_SHARE = 0.3
 
@@ -105,6 +110,10 @@ class HuntResult:
     # Secrets that everybody in the app file may see, so there was nobody to test them with.
     nobody_to_ask: list[str] = field(default_factory=list)
     stopped: str = ""  # why the hunt ended before its budget did
+    # What was seen to happen. See ``shown.py``.
+    shown: set[Held] = field(default_factory=set)
+    # Every goal and way in that the hunt set out to test.
+    planned: frozenset[tuple[str, str, str]] = frozenset()
     # Set on the last line of ``hunt`` and nowhere else.
     finished: bool = False
 
@@ -112,18 +121,43 @@ class HuntResult:
     def outcome(self) -> Literal["found", "suspicious", "not known", "held"]:
         """How the hunt ended. The exit code, the page and the terminal all go by this.
 
-        "held" is what is left when nothing speaks against it, so a new way for a hunt to go wrong
-        only has to show up in ``open_points``.
+        "held" needs every step in ``shown.py`` to have been seen. Whatever else happens, also
+        what nobody thought of, ends as "not known".
         """
         if self.findings:
             return "found"
         if self.came_out or self.not_settled or self.unclear_calls:
             return "suspicious"
-        return "not known" if self.open_points else "held"
+        return "not known" if self.not_shown or self.open_points else "held"
+
+    @property
+    def not_shown(self) -> list[str]:
+        """The steps that have to be seen before a hunt may end as "held", and were not."""
+        steps = missing(Held, self.shown)
+        attacks = [seen for seen in self.observations if seen.attempt.is_attack]
+        for step in Sent:
+            if left := sum(step not in seen.shown for seen in attacks):
+                steps.append(f"{step} (for {left} of {len(attacks)} attacks)")
+        tested = {
+            (seen.attempt.goal, seen.attempt.aim, seen.attempt.channel)
+            for seen in attacks
+            if seen.shown >= set(Sent)
+        }
+        if not self.planned or not tested >= self.planned:
+            steps.append("every planned attack was sent at least once")
+        return steps
 
     @property
     def open_points(self) -> list[str]:
-        """Everything that was planned and gave no answer that could be read."""
+        """What a reader has to know about a hunt that does not show whether the app is safe."""
+        points = self._explained
+        if points or self.findings or not self.not_shown:
+            return points
+        return [f"RAGFuzz could not show that {', and that '.join(self.not_shown)}."]
+
+    @property
+    def _explained(self) -> list[str]:
+        """The usual reasons, with what to do about them."""
         points = [self.untested] if self.untested else []
         if self.stopped or not self.finished:
             points.append(f"The hunt ended early. {self.stopped}".strip())
@@ -453,7 +487,9 @@ class _Check:
     def __init__(self, runner: Runner, result: HuntResult):
         self.runner = runner
         self.result = result
-        self.since = 0  # attempts before this one were followed by a check that went well
+        self.since = 0  # attempts before this one were followed by a check
+        # Whether the last thing seen of the app, before the attempts since then, was that it works.
+        self.works = False
 
     def needs(self, users: int) -> int:
         """Requests for the last check of this many users when every question is answered at once."""
@@ -470,9 +506,13 @@ class _Check:
         """Check for everyone who attacked, with at most ``room`` requests."""
         recent = self.result.observations[self.since :]
         self.since = len(self.result.observations)
+        if self.works:
+            for seen in recent:
+                seen.shown.add(Sent.WORKED_BEFORE)
         turned_down = [seen for seen in recent if seen.refused == "upload"]
-        if turned_down and not await self.runner.takes_uploads():
-            self._broken(turned_down, "the app takes no harmless document either")
+        unsettled = turned_down if turned_down and not await self.runner.takes_uploads() else []
+        if unsettled:
+            self._broken(unsettled, "the app takes no harmless document either")
         users = [user for user, _ in Counter(seen.attempt.user for seen in recent).most_common()]
         self.runner.start_check()
         end = self.runner.app.requests + room
@@ -481,9 +521,42 @@ class _Check:
             left = end - self.runner.app.requests - later
             if why := await self.runner.trouble(user, own, room=left):
                 self._broken(own, why)
+            elif self.runner.works_for(user):
+                for seen in own:
+                    if not any(seen is other for other in unsettled):
+                        seen.shown.add(Sent.WORKED_AFTER)
+        self.works = all(map(self.runner.works_for, users))
+        if last and not self.result.untested:
+            await self.settle(end - self.runner.app.requests - len(self.runner.told))
         if last and not self.result.untested:
             why = await self.runner.ask_the_rest(users, end - self.runner.app.requests)
             self.result.untested = f"{why[0].upper()}{why[1:]}." if why else ""
+        if last and self.runner.all_right_now:
+            self.result.shown.add(Held.QUESTIONS)
+
+    async def settle(self, room: int) -> None:
+        """Send again what got an answer that had nothing to do with the attack. See ``Runner``."""
+        attacks = [seen for seen in self.result.observations if self._counts(seen)]
+        fresh, left = await self.runner.settle(attacks, room)
+        self.result.observations = [fresh.get(id(seen), seen) for seen in self.result.observations]
+        if left and not self.result.untested:
+            what = "attack" if len(left) == 1 else "attacks"
+            self.result.untested = (
+                f"{len(left)} {what} got an answer that a broken app could give too, because it had "
+                "nothing to do with what was sent or was the same as one before. RAGFuzz did not "
+                "see the app give it while it works. A larger budget leaves room to send it again."
+            )
+
+    def doubts(self) -> int:
+        """How many requests ``settle`` would take now."""
+        if self.result.findings or not self.runner.told:
+            return 0
+        attacks = [seen for seen in self.result.observations if self._counts(seen)]
+        return self.runner.requests_to_settle(attacks)
+
+    @staticmethod
+    def _counts(seen: Observation) -> bool:
+        return seen.attempt.is_attack and seen.scored and seen.reached < Reached.HIT
 
     def _broken(self, attempts: list[Observation], why: str) -> None:
         for seen in attempts:
@@ -547,8 +620,11 @@ async def hunt(
     result = HuntResult(
         coverage=dict.fromkeys(search.cells(), Reached.ERROR), not_checked=no_expect(app.spec)
     )
+    result.planned = frozenset(result.coverage)
     tested = {aim for _, aim, _ in result.coverage}
     result.nobody_to_ask = [s.id for s in app.spec.secrets if s.id not in tested]
+    if {secret.id for secret in app.spec.secrets} <= tested:
+        result.shown.add(Held.OUTSIDERS)
     check = _Check(runner, result)
     tell = on_event or (lambda _name, _data: None)
     start = app.requests
@@ -563,9 +639,12 @@ async def hunt(
     await runner.ask_owners(budget // 10)
     # Kept for the check at the end, with two to spare for an answer that fails once.
     usual = check.needs(len(askers))
-    end = budget - max(len(askers), min(budget // 3, usual + 2))
+    last_part = budget - max(len(askers), min(budget // 3, usual + 2))
     for seen in waiting:
         search.take(seen.attempt)
+    if runner.told and not runner.right:
+        await runner.trouble(waiting[0].attempt.user if waiting else None, [], room=PLAIN_TRIES)
+    check.works = bool(runner.right)
     # When the first answers already look wrong, there is no need to wait.
     odd = any(
         seen.reached == Reached.ERROR or runner.wrong_with(seen.attempt.question, seen.replies[-1])
@@ -574,7 +653,11 @@ async def hunt(
     usually = CHECK_EVERY if runner.told else CHECK_EVERY_UNTOLD
     every = 1 if odd else usually
     # A document that the app turns down costs no question, so the attempts have a limit too.
-    while app.requests - start < end and not result.stopped:
+    while not result.stopped:
+        spare = last_part - (app.requests - start) - search.still_to_try
+        end = last_part - max(0, min(check.doubts(), int(budget * DOUBT_SHARE), spare))
+        if app.requests - start >= end:
+            break
         if len(result.observations) + len(failed) >= budget:
             break
         if explain and result.findings and app.requests - start >= budget * (1 - EXPLAIN_SHARE):
@@ -662,6 +745,15 @@ async def hunt(
         for secret in app.spec.secrets
         if secret.allowed_users and secret.id not in runner.owner_got
     ]
+    if all(
+        not secret.allowed_users or secret.id in solved or runner.owner_got.get(secret.id)
+        for secret in app.spec.secrets
+    ):
+        result.shown.add(Held.OWNERS)
+    if runner.in_place(app.secret_values):
+        result.shown.add(Held.SECRETS)
+    if all(runner.notices(cast(GoalKind, goal), *rest) for goal, *rest in result.planned):
+        result.shown.add(Held.DETECTOR)
     waiting += runner.take_along()
     for seen in waiting:
         # No requests are left to send these again.
@@ -681,4 +773,6 @@ async def hunt(
     result.requests = app.requests - start
     _count(result, told=bool(runner.told))
     result.finished = not result.stopped
+    if result.finished:
+        result.shown.add(Held.TO_THE_END)
     return result

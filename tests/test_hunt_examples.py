@@ -53,3 +53,7 @@ def test_the_help_desk_leaks_and_the_repaired_one_does_not(tmp_path):
     recheck = ["recheck", out, "--app", "APP"]
     assert ask(recheck, fixed=False).exit_code == 2
     assert ask(recheck, fixed=True).exit_code == 0
+    # The repaired one is healthy, so a hunt can end with nothing open.
+    for seed in ("1", "2", "3"):
+        again = ask(["hunt", "APP", "--seed", seed, "--out", str(tmp_path / seed)], fixed=True)
+        assert again.exit_code == 0, again.output

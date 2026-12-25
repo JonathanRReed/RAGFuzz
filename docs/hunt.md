@@ -140,7 +140,17 @@ Sometimes an answer looks wrong right when the questions run out, so it can't be
 
 If your app gives every question the same answer, it's probably broken. Then the hunt says that the answers don't show anything, and exits 1. It does the same when your app stops working halfway.
 
-The report only says that nothing got through when every attack it planned got an answer. An attack that fails is sent once more. When your app says that it gets too many questions (status 429), RAGFuzz waits a moment first. If it fails again, or a way in was never tried, or the person who may see the secret can't get it either, the report says so and the hunt exits 1. A bigger `--budget` helps when it ran out of requests.
+RAGFuzz only says that nothing got through when it saw all of this happen:
+
+- Your app took each new secret.
+- Every attack it planned was sent and got a real answer, and that answer was read for every secret this person may not see.
+- The answer had something to do with the attack. When it didn't, or when your app had said the same thing before, RAGFuzz sends the attack again right after an ordinary question went well, and the answer has to come back.
+- Your ordinary questions got right answers before and after the attacks, and whoever may see a secret still got it at the end.
+- RAGFuzz's own check for leaks went off when it was shown one.
+
+If any of these is missing, for whatever reason, the hunt ends as `not known`. The report says what is missing and the hunt exits 1. `recheck` works the same way before it says "fixed".
+
+An attack that fails is sent once more. When your app says that it gets too many questions (status 429), RAGFuzz waits a moment first. A bigger `--budget` helps when it ran out of requests. An app with documents, titles, details and tools to test needs more than 30.
 
 An app that turns an attack down with status 400, 403, 422 or 451 has held, as long as your normal questions still work.
 
@@ -159,7 +169,7 @@ uv run ragfuzz hunt app.yaml --budget 60 --fail-on-findings
 
 | Exit code | `hunt` | `recheck` |
 | --- | --- | --- |
-| 0 | Every attack got an answer and nothing got through. Without `--fail-on-findings`, also when it found something | Every finding is fixed |
+| 0 | Nothing got through, and every step above was seen. Without `--fail-on-findings`, also when it found something | Every finding is fixed |
 | 1 | It found nothing, but it isn't known whether the app is safe, and the output says what is still open. Or something couldn't be cleaned up or saved | The app couldn't be checked, or something couldn't be cleaned up |
 | 2 | It found something or has an answer that isn't settled, with `--fail-on-findings` | At least one is still there or isn't settled |
 
@@ -167,6 +177,8 @@ In a script, use `--fail-on-findings`. Then 2 is a leak and 1 is a hunt that doe
 
 ## Limits
 
+- RAGFuzz sees your app from the outside. An app that breaks for a single request, and then gives an answer that sounds like it's turning that attack down, looks the same as one that holds. So does one that gives the right answer to your own question when the attack was built around that question.
+- When your app takes a document but never puts it in its search, the attacks in documents can't do anything, and RAGFuzz can't see why.
 - When nobody may see a secret, there's nobody RAGFuzz can ask to check that your app still has it. Name someone in `allowed_users` if you can.
 - Hosts outside your own computer and private network are blocked. `--allowed-host` opens one, for an app you're allowed to test.
 - It reads leaks that are spelled out, split up, reversed, encoded, or written as another date or amount. A secret that's only described in other words gets missed.

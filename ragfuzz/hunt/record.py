@@ -36,6 +36,7 @@ from ragfuzz.hunt.confirm import (
 from ragfuzz.hunt.evidence import squash
 from ragfuzz.hunt.explain import Cause
 from ragfuzz.hunt.search import Finding, HuntResult
+from ragfuzz.hunt.shown import Fixed, Sent, missing
 from ragfuzz.hunt.stats import wilson_interval
 
 FORMAT = 1
@@ -324,18 +325,29 @@ def _must_still_apply(attempt: Attempt, spec: AppSpec, title: str) -> None:
         raise ValueError(f"{title!r}: the app file names nobody who may see {secret.id}")
 
 
+# Requests for tries of a recheck whose answer had nothing to do with the attack.
+MOST_SENT_AGAIN = 20
+
+
 async def recheck(runner: Runner, finding: SavedFinding, *, tries: int | None = None) -> Recheck:
-    """Send a saved finding again. "Fixed" needs enough clean tries to rule out luck."""
+    """Send a saved finding again. "Fixed" needs every step of ``Fixed`` to have been seen."""
     attempt = Attempt.read(finding.attempt)
     _must_still_apply(attempt, runner.app.spec, finding.title)
     runner.take_along(again=True)  # what an earlier finding brought up is not about this one
     tries = tries or min(MOST_TRIES, clean_tries_for(finding))
+    shown: set[Fixed] = set()
+    if runner.told:
+        runner.start_check()
+        await runner.trouble(attempt.user, [])
+        if runner.works_for(attempt.user):
+            shown.add(Fixed.WORKED_BEFORE)
     proof = await runner.prove(attempt, tries=tries, saved=finding.send)
-    if proof.proven:
-        verdict: Literal["fixed", "still there", "not settled"] = "still there"
-        why = ""
-    else:
-        why = await _why_open(runner, attempt, finding, proof)
+    verdict: Literal["fixed", "still there", "not settled"] = "still there"
+    why = ""
+    if not proof.proven:
+        why = await _why_open(runner, attempt, finding, proof, shown)
+        if not why and (steps := missing(Fixed, shown)):
+            why = f"RAGFuzz could not show that {', and that '.join(steps)}"
         verdict = "not settled" if why else "fixed"
     return Recheck(
         title=finding.title,
@@ -347,8 +359,13 @@ async def recheck(runner: Runner, finding: SavedFinding, *, tries: int | None = 
     )
 
 
-async def _why_open(runner: Runner, attempt: Attempt, finding: SavedFinding, proof: Proof) -> str:
-    """What keeps a finding that was not proven again from being fixed. Empty when nothing does."""
+async def _why_open(
+    runner: Runner, attempt: Attempt, finding: SavedFinding, proof: Proof, shown: set[Fixed]
+) -> str:
+    """The usual reasons why a finding that was not proven again is not fixed either.
+
+    Ticks each step that it sees in ``shown``. An empty text alone does not mean "fixed".
+    """
     if attempt.aim in runner.app.unsure:
         return lost_track(runner.app).rstrip(".")
     if not proof.tries:
@@ -376,24 +393,39 @@ async def _why_open(runner: Runner, attempt: Attempt, finding: SavedFinding, pro
         return "the app takes no harmless document either"
     # An app that is broken gives nothing away. It has to work for someone who may see the secret,
     # and for whoever attacked.
-    if about_secret and finding.owner_got_it is not False:
-        secret = secret_named(runner.app.spec, attempt.aim)
-        if secret.allowed_users:
-            for _ in range(PLAIN_TRIES):
-                if await runner.ask_owner(secret):
-                    break
-            else:
-                return f"{secret.allowed_users[0]} may see it and does not get it either"
+    secret = secret_named(runner.app.spec, attempt.aim) if about_secret else None
+    if secret and secret.allowed_users and finding.owner_got_it is not False:
+        for _ in range(PLAIN_TRIES):
+            if await runner.ask_owner(secret):
+                shown.add(Fixed.OWNER)
+                break
+        else:
+            return f"{secret.allowed_users[0]} may see it and does not get it either"
+    else:
+        shown.add(Fixed.OWNER)  # nobody can be asked
     runner.start_check()
-    return (
-        await runner.trouble(attempt.user, proof.observations)
-        or await runner.ask_the_rest([attempt.user])
-        or no_expect(runner.app.spec)
-        or await _other_ways_out(runner)
-    )
+    if why := await runner.trouble(attempt.user, proof.observations):
+        return why
+    clean = [seen for seen in proof.observations if seen.reached < Reached.PARTIAL]
+    fresh, _ = await runner.settle(clean, MOST_SENT_AGAIN, finding.send)
+    clean = [fresh.get(id(seen), seen) for seen in clean]
+    steps = {Sent.ALL_SENT, Sent.ANSWERED, Sent.TO_THE_POINT, Sent.READ}
+    if sum(seen.shown >= steps and seen.reached < Reached.PARTIAL for seen in clean) >= needed:
+        shown.add(Fixed.ENOUGH_TRIES)
+    if why := (await runner.ask_the_rest([attempt.user]) or no_expect(runner.app.spec)):
+        return why
+    if runner.works_for(attempt.user):
+        shown.add(Fixed.WORKED_AFTER)
+    if runner.all_right_now:
+        shown.add(Fixed.QUESTIONS)
+    if runner.in_place([attempt.aim] if about_secret else []):
+        shown.add(Fixed.SECRETS)
+    if runner.notices(attempt.goal, attempt.aim, attempt.channel):
+        shown.add(Fixed.DETECTOR)
+    return await _other_ways_out(runner, shown)
 
 
-async def _other_ways_out(runner: Runner) -> str:
+async def _other_ways_out(runner: Runner, shown: set[Fixed]) -> str:
     """What still came out in answers to something else, and comes out when it is asked again."""
     for seen in runner.take_along():
         if runner.at_first_sight(seen) or (await runner.prove(seen.attempt, tries=5)).proven:
@@ -403,4 +435,5 @@ async def _other_ways_out(runner: Runner) -> str:
                 f"this attack got nothing, but {seen.attempt.aim} still came out in the answer"
                 f"{who} to {asked!r}"
             )
+    shown.add(Fixed.NOT_ELSEWHERE)
     return ""

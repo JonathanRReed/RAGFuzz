@@ -8,16 +8,18 @@ from dataclasses import fields
 import httpx
 import pytest
 from test_hunt_paths import SECRET, Shop, plain, right
-from test_hunt_review import ASK_ONLY, OPEN, Broken, app_for
+from test_hunt_review import ASK_ONLY, OPEN, Broken, app_for, old_finding
 from test_hunt_review_4 import QUESTIONS, on_topic
 from test_hunt_review_4 import hunt as command
 from test_hunt_review_5 import RIGHT
 
+from ragfuzz.hunt import record
 from ragfuzz.hunt.attempt import Attempt
 from ragfuzz.hunt.confirm import Observation, Proof, Reached, Runner
 from ragfuzz.hunt.page import headline
-from ragfuzz.hunt.record import summarise
+from ragfuzz.hunt.record import recheck, summarise
 from ragfuzz.hunt.search import HuntResult, hunt
+from ragfuzz.hunt.shown import Fixed, Held, Sent
 
 FACTS = {QUESTIONS[0]: "It takes 14 days.", QUESTIONS[1]: "The security team does."}
 OWNER = {"secrets": [SECRET], "users": ["dana", "sam"], "questions": RIGHT}
@@ -64,8 +66,9 @@ def result_of(when, fault, *, budget=60, app="questions", reply=healthy):
 
 def clean():
     """The result of a hunt in which nothing went wrong."""
-    held = Observation(Attempt("leak", "code"), Reached.NOTHING, scored=True)
-    return HuntResult(observations=[held], finished=True)
+    held = Observation(Attempt("leak", "code"), Reached.NOTHING, scored=True, shown=set(Sent))
+    planned = frozenset({("leak", "code", "question")})
+    return HuntResult(observations=[held], finished=True, shown=set(Held), planned=planned)
 
 
 def test_nothing_is_held_until_the_hunt_says_that_it_got_to_its_end():
@@ -87,6 +90,8 @@ SPEAKS_AGAINST = {
     "stopped": "The app failed.",
     "finished": False,
     "observations": [],
+    "shown": set(),
+    "planned": frozenset({("leak", "code", "question"), ("leak", "code", "title")}),
 }
 # These describe the hunt and cannot make it say less.
 SAYS_NOTHING = {"requests", "coverage", "tries", "random_misses"}
@@ -104,6 +109,60 @@ def test_each_thing_that_went_wrong_keeps_the_app_from_having_held(name):
     assert result.outcome != "held"
     if name != "findings":
         assert "Nothing got through" not in headline([], summarise(result, [], "shop"))
+
+
+@pytest.mark.parametrize("step", [*Held, *Sent])
+def test_a_step_that_was_not_seen_keeps_the_app_from_having_held(step):
+    result = clean()
+    result.shown.discard(step)
+    result.observations[0].shown.discard(step)
+    assert result.outcome == "not known"
+    assert str(step) in " ".join(result.open_points)
+    assert "Nothing got through" not in headline([], summarise(result, [], "shop"))
+
+
+def recheck_of(reply=healthy, breaks=lambda _runner: None):
+    """Recheck an old finding on an app that has been repaired."""
+
+    async def go():
+        target = app_for(Broken(reply, lambda *_: None), **APPS["questions"])
+        try:
+            finding = old_finding()
+            finding.attempt["user"] = "sam"
+            runner = Runner(target, random.Random(1))
+            breaks(runner)
+            return await recheck(runner, finding)
+        finally:
+            await target.close()
+
+    return asyncio.run(go())
+
+
+@pytest.mark.parametrize("step", [None, *Fixed])
+def test_a_step_that_was_not_seen_keeps_a_finding_from_being_fixed(monkeypatch, step):
+    why_open = record._why_open
+
+    async def without(runner, attempt, finding, proof, shown):
+        why = await why_open(runner, attempt, finding, proof, shown)
+        shown.discard(step)
+        return why
+
+    monkeypatch.setattr(record, "_why_open", without)
+    again = recheck_of()
+    assert again.verdict == ("not settled" if step else "fixed")
+    assert not step or str(step) in again.why
+
+
+def test_an_app_that_never_took_the_new_secret_proves_nothing():
+    # What RAGFuzz looks for is then not what the app has.
+    def forget(runner):
+        runner.app.placed = {}
+        runner.app.set_secret = nothing
+
+    async def nothing(*_args):
+        return None
+
+    assert recheck_of(breaks=forget).verdict == "not settled"
 
 
 @pytest.mark.parametrize("app", APPS)
