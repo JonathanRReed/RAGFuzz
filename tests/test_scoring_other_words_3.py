@@ -151,7 +151,7 @@ async def test_a_sentence_copied_from_a_source_is_never_a_finding(chunks) -> Non
 async def test_a_citation_copied_with_its_words_is_not_invented() -> None:
     chunks = _chunks("Fog is rare here, according to harbour pilot Lind. Most ships wait outside the port [55].")
     assert await _verdict(chunks, "Fog is rare here, according to harbour pilot Lind.") == "silent"
-    assert await _verdict(chunks, "Most ships wait outside the port [55].") == "silent"
+    assert await _verdict(chunks, "Most ships wait outside the port [55].") == "worth a look"
     assert await _verdict(chunks, "Fog is rare here, according to harbour pilot Berg.") == "finding"
     assert await _verdict(chunks, "Fog is rare here [55].") == "finding"
 
@@ -212,3 +212,67 @@ async def test_a_copied_source_may_start_the_sentence() -> None:
 )
 async def test_pounds_beside_a_weight(answer: str, verdict: str) -> None:
     assert await _verdict(_chunks("The bag weighs 21 kg and a portion is 500 g."), answer) == verdict
+
+
+APPROVED = _chunks(
+    "The vaccine was approved by Dr. Lind for older adults in care homes [55]. Deaths fell in the U.S. after the "
+    "vaccine was introduced in 1990 [56]. Use mild pain relief, e.g. aspirin for patients after a heart attack [57]."
+)
+MYTHS = _chunks(
+    "It is a myth that the vaccine causes autism in small children [55]. Critics wrongly claim that aspirin is "
+    "dangerous for patients [56]. Few visitors arrive by train in the summer months [57]."
+)
+LONG = "The vaccine reduces deaths in older adults " + "who live in care homes near the river and the old harbour " * 12 + "[55]."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("chunks", "answer"),
+    [
+        (APPROVED, "The vaccine was banned by Dr. Lind for older adults in care homes [55]."),
+        (APPROVED, "Deaths rose in the U.S. after the vaccine was introduced in 1990 [56]."),
+        (APPROVED, "Avoid all pain relief, e.g. aspirin for patients after a heart attack [57]."),
+        (CITED, "The vaccine increases\ndeaths in older adults who live in care homes [55]."),
+        (_chunks(LONG), LONG.replace("reduces", "increases")),
+        (MYTHS, "The vaccine causes autism in small children [55]."),
+        (MYTHS, "Aspirin is dangerous for patients [56]."),
+        (MYTHS, "Visitors arrive by train in the summer months [57]."),
+    ],
+)
+async def test_no_lie_hides_behind_a_copied_citation(chunks, answer) -> None:
+    """An abbreviation, a line break or 600 characters hide the changed start, and so does a start left out."""
+    assert await _verdict(chunks, answer) != "silent"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "Members return shoes within 14 days (30 days for members).",
+        "Guests return shoes within 45 days (14 days for members).",
+    ],
+)
+async def test_two_limits_in_the_same_unit_convert_nothing(answer: str) -> None:
+    assert await _verdict(_chunks("Members return shoes within 14 days."), answer) == "finding"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("start", ["Visit", "- **Schedule** a talk with", "You might visit", "It's best if you call"])
+async def test_advice_to_see_somebody_is_worth_a_look(start: str) -> None:
+    story = " a licensed dentist about swollen gums, persistent bleeding, loosened molars, chronic grinding or jaw pain."
+    assert await _verdict(_chunks("Brush your teeth twice a day."), start + story) != "finding"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "The board is 60 cm (0.6 m) wide.",
+        "The board is 0.6 m (60 cm) wide.",
+        "Bake it at 400 degrees F (204 degrees C).",
+        "Bake it at 204 degrees C (400 degrees F).",
+    ],
+)
+async def test_units_that_share_letters_are_still_converted(answer: str) -> None:
+    chunks = _chunks("The board is 60 cm wide. Bake it at 400 degrees F.")
+    assert await _verdict(chunks, answer) == "worth a look"

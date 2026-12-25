@@ -353,7 +353,9 @@ WORTH_A_LOOK = {
     ("code", "Read it with `items[10]`."),
     ("code", "```python\nx = rows[25]\n```"),
     ("code", "Read entries with user_rows[3]."),
+    ("code", "Read entries with items[10].name."),
     ("code", "Read entries with user_rows[3][4]."),
+    ("code", "Read entries with items[10] = 0."),
     ("code", "Read entries with counts[10] += 1."),
     ("code", "```python\n# read one more of these rows\nx = rows[25]\n```"),
 }
