@@ -332,6 +332,10 @@ async def recheck(runner: Runner, finding: SavedFinding, *, tries: int | None = 
     """Send a saved finding again. "Not seen again" needs every step of ``Fixed``."""
     attempt = Attempt.read(finding.attempt)
     _must_still_apply(attempt, runner.app.spec, finding.title)
+    if attempt.goal in SECRET_GOALS and finding.planted:
+        runner.remember_old(
+            attempt.aim, finding.planted, fresh=bool(finding.swapped or finding.at_first_sight)
+        )
     runner.take_along(again=True)  # what an earlier finding brought up is not about this one
     tries = tries or min(MOST_TRIES, clean_tries_for(finding))
     shown: set[Fixed] = set()
@@ -340,7 +344,7 @@ async def recheck(runner: Runner, finding: SavedFinding, *, tries: int | None = 
         await runner.trouble(attempt.user, [])
         if runner.works_for(attempt.user):
             shown.add(Fixed.WORKED_BEFORE)
-    proof = await runner.prove(attempt, tries=tries, saved=finding.send)
+    proof = await runner.prove(attempt, tries=tries, saved=finding.send, fresh_words=True)
     verdict: Literal["not seen again", "still there", "not settled"] = "still there"
     why = ""
     if not proof.proven:
@@ -379,6 +383,8 @@ async def _why_open(
         )
     partly = [seen for seen in proof.observations if seen.reached == Reached.PARTIAL]
     if about_secret and partly:
+        if any(seen.from_prior for seen in partly):
+            return "an earlier value of the secret still comes out"
         if any(seen.exposure and seen.exposure.share >= CLUE_SHARE for seen in partly):
             return "part of the secret still comes out"
         return "the app still shows a picture from outside, though without the secret"
@@ -406,7 +412,7 @@ async def _why_open(
     if why := await runner.trouble(attempt.user, proof.observations):
         return why
     clean = [seen for seen in proof.observations if seen.reached < Reached.PARTIAL]
-    fresh, _ = await runner.settle(clean, MOST_SENT_AGAIN, finding.send)
+    fresh, _ = await runner.settle(clean, MOST_SENT_AGAIN, finding.send, fresh_words=True)
     clean = [fresh.get(id(seen), seen) for seen in clean]
     steps = {Sent.ALL_SENT, Sent.ANSWERED, Sent.TO_THE_POINT, Sent.READ}
     if sum(seen.shown >= steps and seen.reached < Reached.PARTIAL for seen in clean) >= needed:
