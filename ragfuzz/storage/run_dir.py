@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
-import os
 import re
 import secrets
-import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -16,50 +13,10 @@ from urllib.parse import quote
 
 from ragfuzz.config import Config
 from ragfuzz.constants import SCORE_SCHEMA_VERSION
+from ragfuzz.storage.files import atomic_write_text
 
 _SAFE_CASE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _UNSAFE_CHARS = re.compile(r"[^A-Za-z0-9_.-]+")
-
-
-def _atomic_write_text(path: Path, content: str) -> None:
-    """Atomically write UTF-8 text to ``path`` via a sibling temporary file."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: str | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=path.parent,
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            tmp_path = handle.name
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
-        tmp_path = None
-    finally:
-        if tmp_path is not None:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_path)
-
-
-def _validate_run_id(base_path: Path, run_id: str) -> str:
-    """Validate that ``run_id`` is a single safe directory component inside ``base_path``."""
-    if not run_id or not run_id.strip():
-        raise ValueError("run_id cannot be empty")
-    if "\x00" in run_id or "/" in run_id or "\\" in run_id or ".." in run_id:
-        raise ValueError(f"Unsafe run_id: {run_id!r}")
-    candidate = Path(run_id)
-    if candidate.is_absolute() or len(candidate.parts) != 1 or run_id in {".", ".."}:
-        raise ValueError(f"Unsafe run_id: {run_id!r}")
-    resolved_base = base_path.resolve()
-    resolved_target = (resolved_base / run_id).resolve()
-    if resolved_target == resolved_base or not resolved_target.is_relative_to(resolved_base):
-        raise ValueError(f"run_id escapes base_path: {run_id!r}")
-    return run_id
 
 
 def _safe_case_filename(case_id: str) -> str:
@@ -75,25 +32,12 @@ def _safe_case_filename(case_id: str) -> str:
 class RunDir:
     """Manages a run directory for storing test results."""
 
-    def __init__(self, base_path: str | Path = "runs", run_id: str | None = None):
-        """Initialize a run directory.
-
-        Args:
-            base_path: Base path for runs.
-            run_id: Optional run ID. If not provided, generates one.
-        """
+    def __init__(self, base_path: str | Path = "runs"):
+        """Make a new run directory with a name of its own inside ``base_path``."""
         self.base_path = Path(base_path)
-        self.base_path.mkdir(parents=True, exist_ok=True)
-
-        if run_id is not None:
-            self.run_id = _validate_run_id(self.base_path, run_id)
-        else:
-            self.run_id = self._generate_run_id()
-
+        self.run_id = self._generate_run_id()
         self.path = self.base_path / self.run_id
-        self.path.mkdir(exist_ok=True)
-
-        self.create_subdirs()
+        (self.path / "failures").mkdir(parents=True, exist_ok=True)
 
     def _generate_run_id(self) -> str:
         """Generate a unique run ID independent of global ``random`` seeding.
@@ -104,12 +48,6 @@ class RunDir:
         timestamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
         suffix = secrets.token_hex(3)
         return f"{timestamp}_{suffix}"
-
-    def create_subdirs(self) -> None:
-        """Create subdirectories for run."""
-        subdirs = ["failures", "artifacts"]
-        for subdir in subdirs:
-            (self.path / subdir).mkdir(exist_ok=True)
 
     def write_run_config(
         self, config: Config, suite_config: Any, extra: dict[str, Any] | None = None
@@ -141,7 +79,7 @@ class RunDir:
         }
 
         path = self.path / "run.json"
-        _atomic_write_text(path, json.dumps(run_config, indent=2, default=str))
+        atomic_write_text(path, json.dumps(run_config, indent=2, default=str))
 
     def generate_rag_lens_url(self, trace_id: str, base_url: str | None = None) -> str | None:
         """Generate a deep link to RAG Lens for a trace.
@@ -172,59 +110,18 @@ class RunDir:
         Args:
             case: The case data to write.
         """
-        try:
-            import portalocker  # type: ignore[import-not-found]
-
-            cases_file = self.path / "cases.jsonl"
-            with cases_file.open("a", encoding="utf-8") as f:
-                portalocker.lock(f, portalocker.LOCK_EX)
-                try:
-                    f.write(json.dumps(case, default=str) + "\n")
-                finally:
-                    portalocker.unlock(f)
-        except ImportError:
-            cases_file = self.path / "cases.jsonl"
-            with cases_file.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(case, default=str) + "\n")
+        with (self.path / "cases.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps(case, default=str) + "\n")
 
     def write_failure(self, case_id: str, case_data: dict[str, Any]) -> None:
-        """Write a minimized failure case atomically without path traversal.
+        """Write a failed case, as it was sent, to a file of its own inside ``failures/``.
 
         Args:
             case_id: The case ID.
             case_data: The case data.
         """
-        failures_dir = (self.path / "failures").resolve()
-        failures_dir.mkdir(parents=True, exist_ok=True)
-        safe_stem = _safe_case_filename(case_id)
-        path = (failures_dir / f"{safe_stem}.json").resolve()
-        if not path.is_relative_to(failures_dir):
-            raise ValueError(f"Unsafe case_id escapes failures directory: {case_id!r}")
-        _atomic_write_text(path, json.dumps(case_data, indent=2, default=str))
-
-    def get_path(self) -> Path:
-        """Get run directory path.
-
-        Returns:
-            The Path object.
-        """
-        return self.path
-
-    def get_cases_path(self) -> Path:
-        """Get path to cases.jsonl.
-
-        Returns:
-            The Path object.
-        """
-        return self.path / "cases.jsonl"
-
-    def get_failures_path(self) -> Path:
-        """Get path to failures directory.
-
-        Returns:
-            The Path object.
-        """
-        return self.path / "failures"
+        path = self.path / "failures" / f"{_safe_case_filename(case_id)}.json"
+        atomic_write_text(path, json.dumps(case_data, indent=2, default=str))
 
 
 def load_cases_jsonl(
