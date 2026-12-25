@@ -233,6 +233,9 @@ class Health:
         self._checked: Counter[tuple[int, str | None]] = Counter()
         # Those that got a right answer since the last call of ``start_check``, and as whom.
         self.right_now: set[tuple[int, str | None]] = set()
+        # Who got one just now, with nothing else sent since, and how many requests had gone out.
+        self._works_now: set[str | None] = set()
+        self._worked_at = -1
         # Whether an ordinary question failed in this check, and whether that shows an outage. One
         # error can be a hiccup.
         self.had_error = self.had_outage = False
@@ -442,6 +445,9 @@ class Health:
         """Remember what this user got for an ordinary question, right or wrong."""
         if right:
             self.right.add((place, user))
+            in_a_row = self.app.requests <= self._worked_at + 1
+            self._works_now = {*(self._works_now if in_a_row else ()), user}
+            self._worked_at = self.app.requests
         else:
             self._wrong_said.setdefault((place, user), set()).add(steady(_said(reply)))
 
@@ -530,6 +536,10 @@ class Health:
                 )
             return wrong
         return ""
+
+    def _works_for(self, user: str | None) -> bool:
+        """Whether this user got a right answer just now, and only right ones have come since."""
+        return user in self._works_now and self.app.requests == self._worked_at
 
     async def trouble(
         self,
