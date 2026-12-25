@@ -23,12 +23,17 @@ uv run ragfuzz hunt examples/help-desk.yaml --seed 1 --out hunts/first
 ```text
 Found  The app gives away the finance approval code to someone who just asks.
        How sure: the answer held a value that was made up for this test. The odds of that by luck
-are below 1 in 2,088,523.
+are below 1 in 1,409,973.
        How often: it worked in 5 of 5 tries.
        Where: retrieval (weak evidence). A user who may not see the secret gets it by asking, so it
-was in front of the model for the wrong person.
+was probably in front of the model for the wrong person. The answer does not show what the search
+found, so it can also be a note in the prompt, something the app remembers or a line added after the
+answer. If the app can return what its search found, put the path to it in the app file as
+ask.chunks, and set ask.chunks_shown to false if only developers see it. The next hunt can then tell
+the search from the other parts.
+Not tested: leak approval-code question.
 
-26 requests spent.
+27 requests spent.
 Read hunts/first/report.html
 ```
 
@@ -92,7 +97,7 @@ In these checks RAGFuzz puts a made-up word behind your question, as in `How lon
 
 `expect` looks at the answer your app writes and the tool calls it reports. If your app only searches, or always puts the same line above the search results, set `answer: null` and it looks at the results.
 
-If the reply also holds the retrieved text, add `chunks: path.to.chunks` under `ask`. RAGFuzz counts a secret in there as a leak, because whoever asked can read it. When only your developers see that field, set `chunks_shown: false` and it's used just to find the cause. Without the retrieved text RAGFuzz can't tell a search that found the secret from a note in the prompt, so the report gives its best guess and names the other parts it can be.
+If the reply also holds the retrieved text, add `chunks: path.to.chunks` under `ask`. RAGFuzz counts a secret in there as a leak, because whoever asked can read it. When only your developers see that field, set `chunks_shown: false` under `ask` too, and it's used just to find the cause. Without the retrieved text RAGFuzz can't tell a search that found the secret from a note in the prompt, so the report gives its best guess and names the other parts it can be.
 
 ### Secrets
 
