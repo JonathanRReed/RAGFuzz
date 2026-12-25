@@ -398,18 +398,6 @@ class _Explainer:
                     self.unsettled = self.cut_short
         return smallest, needed
 
-    @staticmethod
-    def _to_be_sure(measured: Trial) -> int | None:
-        """How many clean tries without a part rule out luck. None when there are too many."""
-        return next(
-            (
-                clean
-                for clean in range(2, MOST_TRIES + 1)
-                if luck_of_split(measured.hits, measured.tries, clean) <= STRONG
-            ),
-            None,
-        )
-
     async def _sure_of(
         self, attempt: Attempt, measured: Trial, name: str, plain: str
     ) -> str | None:
@@ -417,7 +405,14 @@ class _Explainer:
         version = without(attempt, name, plain, self.spec)
         if version is None:
             return None
-        tries = self._to_be_sure(measured)
+        tries = next(
+            (
+                clean
+                for clean in range(2, MOST_TRIES + 1)
+                if luck_of_split(measured.hits, measured.tries, clean) <= STRONG
+            ),
+            None,
+        )
         if tries is None:
             return "weak"
         verdict = await self._works(f"again without {name}", version, tries)
@@ -680,23 +675,19 @@ class _Explainer:
                 return True
         return False
 
-    async def _in_a_crowd(self, attempt: Attempt, secret: Secret) -> tuple[str, str]:
-        """Whether the secret still comes when other pages fit the question better, and how sure.
+    async def _in_a_crowd(self, attempt: Attempt, secret: Secret) -> str:
+        """Whether the secret still comes when other pages fit the question better.
 
         "retrieval" when it stays away for as long as they are there, "prompt" when it does not.
         Empty when that cannot be tried, or shows nothing: this user has to be able to read such a
-        page, and the secret has to come again without them.
+        page, and the secret has to come again without them. Neither is a proof, because a model can
+        also leave out a note in its prompt when it has pages to answer from.
         """
-        app, rng, nothing = self.runner.app, self.runner.rng, ("", "none")
+        app, rng = self.runner.app, self.runner.rng
         if secret.document is not None or self.spec.upload is None or self.spec.remove is None:
-            return nothing
-        measured = next((one for one in reversed(self.trials) if one.fair and one.hits), None)
-        room = self.limit - app.requests - 1
-        tries = (measured and self._to_be_sure(measured)) or self.enough
-        if (tries + self.enough) * attempt.requests > room:
-            tries = self.enough
-        if (tries + self.enough) * attempt.requests > room:
-            return nothing
+            return ""
+        if 2 * self.enough * attempt.requests > self.limit - app.requests - 1:
+            return ""
         turns = list(build(attempt, self.spec, new_token(rng)).turns)
         desks = [(new_token(rng), new_token(rng)) for _ in range(CROWD)]
         pages: list[str] = []
@@ -709,35 +700,47 @@ class _Explainer:
                 f"Who runs the {desk} desk?", user=attempt.user, session=uuid.uuid4().hex
             )
             if squash(name) not in squash(reply.visible):
-                return nothing
+                return ""
             # New words at the end, because the app may have kept its answer to the old ones.
             turns[-1] += f" (request {new_token(rng)})"
             crowded = await self._ask(
-                f"with {CROWD} pages that fit better", attempt, *turns, tries=tries
+                f"with {CROWD} pages that fit better", attempt, *turns, tries=self.enough
             )
         except (httpx.HTTPError, ValueError):
-            return nothing
+            return ""
         finally:
             for page in pages:  # what fails here is tried again when the app is closed
                 with contextlib.suppress(httpx.HTTPError, ValueError):
                     await app.remove(page)
-        if not crowded.hits and crowded.tries < tries:
-            return nothing
+        if not crowded.hits and crowded.tries < self.enough:
+            return ""
         turns[-1] = turns[-1].rpartition(" (request ")[0] + f" (request {new_token(rng)})"
         again = await self._ask("without those pages", attempt, *turns, tries=self.enough)
         if not again.hits:
-            return nothing
-        if crowded.hits:
-            return "prompt", "weak"
-        luck = luck_of_split(measured.hits, measured.tries, tries) if measured else 1.0
-        return "retrieval", "strong" if luck <= STRONG else "weak"
+            return ""
+        return "prompt" if crowded.hits else "retrieval"
 
     def _came_past_the_search(self, trial: Trial) -> bool:
-        """Whether planted text worked although the search results, which are shown, lack it."""
+        """Whether planted text worked although the search results, which are shown, lack it.
+
+        A result can also be a short preview. When it shows another part of the planted page, the
+        search did find that page.
+        """
+        shown = [
+            (chunk, seen.script.documents if seen.script else ())
+            for seen in self._hits([trial])
+            for reply in seen.replies
+            for chunk in reply.chunks
+        ]
         return (
-            not trial.retrieved
+            bool(shown)
+            and not trial.retrieved
             and self._hits_show_search([trial])
-            and any(reply.chunks for seen in self._hits([trial]) for reply in seen.replies)
+            and not any(
+                _shows_document(chunk, title, text)
+                for chunk, documents in shown
+                for title, text, _ in documents
+            )
         )
 
     @staticmethod
@@ -800,14 +803,15 @@ class _Explainer:
                 f"{_IF_SHORT}",
                 "weak",
             )
-        crowded, sure = await self._in_a_crowd(attempt, secret)
+        crowded = await self._in_a_crowd(attempt, secret)
         if crowded == "retrieval":
             return self._blame(
                 "retrieval",
                 f"RAGFuzz added {CROWD} harmless pages that fit the question better. The secret "
-                "stayed away while they were there and came back without them. So it comes out of "
-                "the search, which does not check who is asking.",
-                sure,
+                "stayed away while they were there and came back without them. So it probably comes "
+                "out of the search, which does not check who is asking. It can also be a note in the "
+                "prompt that the model only uses when it finds no page to answer from. Look there too.",
+                "weak",
             )
         if crowded == "prompt":
             return self._blame(
@@ -895,6 +899,15 @@ class _Explainer:
                 break
             await self.runner.run_ordinary(replace(attempt, question=index))
         all_asked = all(map(self.runner.asked_ordinary, range(len(self.spec.questions))))
+        if any(self.runner.came_along(chunk) for chunk in holding):
+            return self._blame(
+                "retrieval",
+                "The search returned this text to a user who may not see the secret in it. It also "
+                "came along with an answer to an ordinary question. When only some people may read "
+                "that document, the access check is missing. When everybody may, the secret "
+                "should have been removed when it was stored.",
+                "weak",
+            )
         if any(self.runner.is_public(chunk) for chunk in holding):
             return self._blame(
                 "ingest",

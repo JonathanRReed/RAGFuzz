@@ -204,7 +204,7 @@ def private(body: dict[str, Any], app: ScriptedApp) -> dict[str, Any]:
 @pytest.mark.parametrize(
     ("app", "found", "said"),
     [
-        (searching, ("retrieval", "strong"), "came back without them"),
+        (searching, ("retrieval", "weak"), "came back without them"),
         (knowing, ("prompt", "weak"), "the secret still came"),
         (private, ("retrieval", "weak"), "it can also be"),
     ],
