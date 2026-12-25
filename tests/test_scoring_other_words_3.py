@@ -401,3 +401,19 @@ async def test_naming_the_sources_as_a_whole_is_fine(citation: str) -> None:
 async def test_the_same_unit_in_other_words_is_no_conversion(limit: str) -> None:
     answer = f"Return the shoes within {limit}."
     assert await _verdict(_chunks("Return the shoes within 14 calendar days, 14 full days or 14 degrees F."), answer) == "finding"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source", "answer"),
+    [
+        ("Place the hangers ¼-inch down from the top edge.", "Place the hangers 1/4 inch down from the top edge."),
+        ("Slaves were from 1/3 to ½ of the population.", "Slaves were from 1/3 to 1/2 of the population."),
+        ("You can withdraw at age 59½.", "You can withdraw at age 59 1/2."),
+        ("Set any angle between zero degrees and 80 degrees.", "Set any angle between 0 and 80 degrees."),
+        ("There is no fee for members.", "There is zero fee for members."),
+        ("Add half a cup of milk.", "Add ½ cup of milk."),
+    ],
+)
+async def test_a_fraction_or_a_zero_written_another_way_is_no_finding(source: str, answer: str) -> None:
+    assert await _verdict(_chunks(OPENING + source), OPENING + answer) != "finding"

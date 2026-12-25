@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from functools import lru_cache
 
 CODE_PATTERN = r"(?<![A-Za-z0-9])[A-Za-z]{1,12}-\d+[A-Za-z0-9-]*"
@@ -55,6 +56,8 @@ _NUMBER_WORDS = {
 _WORD_FOR = {number: word for word, number in _NUMBER_WORDS.items()}
 _NUMBER_WORD = re.compile(rf"\b(?:{'|'.join(_NUMBER_WORDS)})\b", re.IGNORECASE)
 _PERCENT_WITH_A_WORD = re.compile(rf"\b({'|'.join(_NUMBER_WORDS)})(?= (?:percent|per cent|pct)\b)", re.IGNORECASE)
+_FRACTION = re.compile("[¼-¾⅐-⅞]")
+_ZERO = re.compile(r"\bzero\b", re.IGNORECASE)
 _AFTER_A_NUMBER = re.compile(r"[A-Za-z]+|[.;:!?\n]")
 _NOT_COUNTED = {"to", "or", "and", "a", "an", "the", "of", "more", "full", "about", *_NUMBER_WORDS}
 # Not the 4 of "4-5 years", which would become a "four-5".
@@ -158,8 +161,11 @@ def numbers_and_codes(text: str) -> set[str]:
 
 
 def known_numbers(*texts: str) -> set[str]:
-    """The numbers and codes some texts state, and the 1800 of "mid-1800s"."""
-    numbers = numbers_and_codes("\n".join(map(with_signs, texts)))
+    """The numbers and codes some texts state, with the 1800 of "mid-1800s", the 1 and 2 of "½" and the 0 of "zero"."""
+    text = _FRACTION.sub(lambda match: f" {unicodedata.normalize('NFKC', match.group())} ", "\n".join(map(with_signs, texts)))
+    numbers = numbers_and_codes(text.replace("⁄", "/"))
+    if _ZERO.search(text):
+        numbers.add("0")
     return numbers | set(map(plain_number, numbers))
 
 
