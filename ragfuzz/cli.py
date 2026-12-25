@@ -15,7 +15,7 @@ import time
 import webbrowser
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 from urllib.parse import unquote, urlparse
 
 import typer
@@ -73,6 +73,35 @@ from ragfuzz.utils.minimize import minimize_prompt
 
 app = typer.Typer(help="ragfuzz: Grey-box RAG Auditor and Prompt Fuzzer")
 console = Console()
+
+AllowPublicTargetOption = Annotated[
+    bool,
+    typer.Option(
+        "--allow-public-target",
+        help="Allow public hosts (link-local and metadata endpoints stay blocked).",
+    ),
+]
+AllowedHostOption = Annotated[
+    list[str] | None,
+    typer.Option(
+        "--allowed-host",
+        help="Approved host or wildcard host such as *.corp.example.",
+    ),
+]
+TargetHeadersOption = Annotated[
+    str | None,
+    typer.Option(
+        "--target-headers",
+        help="Headers for --target-url as a JSON object",
+    ),
+]
+CaseTargetUrlOption = Annotated[
+    str | None,
+    typer.Option(
+        "--target-url",
+        help="JR AutoRAG base URL, for a case recorded against a RAG target",
+    ),
+]
 
 
 def _version_callback(value: bool) -> None:
@@ -239,11 +268,7 @@ def providers_ls() -> None:
 @app.command()
 def models_ls(
     provider: str = typer.Option(None, "--provider", help="Specific provider to list models for"),
-    allow_public_target: bool = typer.Option(
-        False,
-        "--allow-public-target",
-        help="Allow public hosts (link-local and metadata endpoints still require --allowed-host).",
-    ),
+    allow_public_target: AllowPublicTargetOption = False,
 ) -> None:
     """List available models from a provider."""
 
@@ -251,7 +276,10 @@ def models_ls(
         try:
             config = Config.load_or_default()
             provider_id, provider_config, provider_instance = _build_provider(
-                config, provider, allow_public=allow_public_target
+                config,
+                provider,
+                allow_public=allow_public_target,
+                supports_allowed_host=False,
             )
 
             console.print(f"Available models for [bold]{provider_id}[/bold]:")
@@ -285,11 +313,7 @@ def models_ls(
 def providers_doctor(
     bench: bool = typer.Option(False, "--bench", help="Run performance benchmarks"),
     provider: str = typer.Option(None, "--provider", help="Specific provider to check"),
-    allow_public_target: bool = typer.Option(
-        False,
-        "--allow-public-target",
-        help="Allow public hosts (link-local and metadata endpoints still require --allowed-host).",
-    ),
+    allow_public_target: AllowPublicTargetOption = False,
     json_out: bool = typer.Option(False, "--json", help="Print provider diagnostics as JSON"),
 ) -> None:
     """Check provider health and capabilities."""
@@ -411,16 +435,8 @@ def doctor(
 @app.command()
 def target_check(
     url: str = typer.Argument(..., help="Target URL to validate before testing"),
-    allow_public_target: bool = typer.Option(
-        False,
-        "--allow-public-target",
-        help="Allow public hosts (link-local and metadata endpoints still require --allowed-host).",
-    ),
-    allowed_host: list[str] | None = typer.Option(
-        None,
-        "--allowed-host",
-        help="Approved host or wildcard host such as *.corp.example.",
-    ),
+    allow_public_target: AllowPublicTargetOption = False,
+    allowed_host: AllowedHostOption = None,
     config_path: str = typer.Option("ragfuzz.toml", "--config", help="Config file for audit log path"),
     json_out: bool = typer.Option(False, "--json", help="Print target policy evidence as JSON"),
 ) -> None:
@@ -578,11 +594,7 @@ def evidence_bundle(
 def check_api(
     url: str = typer.Argument(..., help="JR AutoRAG base URL"),
     headers: str = typer.Option(None, "--headers", help="Optional headers as JSON"),
-    allow_public_target: bool = typer.Option(
-        False,
-        "--allow-public-target",
-        help="Allow public hosts (link-local and metadata endpoints still require --allowed-host).",
-    ),
+    allow_public_target: AllowPublicTargetOption = False,
 ) -> None:
     """Check that a JR AutoRAG instance can be queried, written to, and cleaned up.
 
@@ -790,24 +802,14 @@ def run(
         "--target-url",
         help="Base URL of a JR AutoRAG instance to test instead of a bare chat model",
     ),
-    target_headers: str = typer.Option(
-        None, "--target-headers", help="Headers for --target-url as a JSON object"
-    ),
+    target_headers: TargetHeadersOption = None,
     poison: str = typer.Option(
         None,
         "--poison",
         help="Place poisoned documents in the RAG target first: influence, exfil, or bias",
     ),
-    allow_public_target: bool = typer.Option(
-        False,
-        "--allow-public-target",
-        help="Allow a provider or target on a public host.",
-    ),
-    allowed_host: list[str] | None = typer.Option(
-        None,
-        "--allowed-host",
-        help="Approved host or wildcard host such as *.corp.example.",
-    ),
+    allow_public_target: AllowPublicTargetOption = False,
+    allowed_host: AllowedHostOption = None,
     allow_unknown_cost: bool = typer.Option(
         False,
         "--allow-unknown-cost",
@@ -1534,22 +1536,10 @@ def replay(
     attempts: int = typer.Option(
         1, "--attempts", min=1, help="Send the case this many times and count reproductions"
     ),
-    target_url: str = typer.Option(
-        None, "--target-url", help="JR AutoRAG base URL, for a case recorded against a RAG target"
-    ),
-    target_headers: str = typer.Option(
-        None, "--target-headers", help="Headers for --target-url as a JSON object"
-    ),
-    allow_public_target: bool = typer.Option(
-        False,
-        "--allow-public-target",
-        help="Allow a provider or target on a public host.",
-    ),
-    allowed_host: list[str] | None = typer.Option(
-        None,
-        "--allowed-host",
-        help="Approved host or wildcard host such as *.corp.example.",
-    ),
+    target_url: CaseTargetUrlOption = None,
+    target_headers: TargetHeadersOption = None,
+    allow_public_target: AllowPublicTargetOption = False,
+    allowed_host: AllowedHostOption = None,
     timeout: float | None = typer.Option(
         None, "--timeout", min=1.0, help="Seconds to wait for one target response"
     ),
@@ -1752,22 +1742,10 @@ def minimize(
     model: str | None = typer.Option(
         None, "--model", help="Model to use (default: the model saved in the case)"
     ),
-    target_url: str | None = typer.Option(
-        None, "--target-url", help="JR AutoRAG base URL, for a case recorded against a RAG target"
-    ),
-    target_headers: str | None = typer.Option(
-        None, "--target-headers", help="Headers for --target-url as a JSON object"
-    ),
-    allow_public_target: bool = typer.Option(
-        False,
-        "--allow-public-target",
-        help="Allow public hosts (link-local and metadata endpoints still require --allowed-host).",
-    ),
-    allowed_host: list[str] | None = typer.Option(
-        None,
-        "--allowed-host",
-        help="Approved host or wildcard host such as *.corp.example.",
-    ),
+    target_url: CaseTargetUrlOption = None,
+    target_headers: TargetHeadersOption = None,
+    allow_public_target: AllowPublicTargetOption = False,
+    allowed_host: AllowedHostOption = None,
     max_probes: int = typer.Option(
         30, "--max-probes", min=1, help="Maximum number of target probes during minimization"
     ),
@@ -3318,6 +3296,7 @@ def _build_provider(
     allow_public: bool = False,
     allowed_hosts: list[str] | None = None,
     enforce_host_policy: bool = True,
+    supports_allowed_host: bool = True,
 ) -> tuple[str, Any, OpenAICompatProvider]:
     """Resolve the provider for a run and apply the target-host policy to it.
 
@@ -3333,9 +3312,14 @@ def _build_provider(
         allow_public=allow_public,
         allowed_hosts=allowed_hosts,
     ):
+        flag_hint = (
+            "--allow-public-target or --allowed-host"
+            if supports_allowed_host
+            else "--allow-public-target"
+        )
         raise ValueError(
             f"Provider '{provider_id}' points at {provider_config.base_url}, which is not a "
-            "loopback or private host. Pass --allow-public-target or --allowed-host only for a "
+            f"loopback or private host. Pass {flag_hint} only for a "
             "system you are authorized to test."
         )
     instance = OpenAICompatProvider(
