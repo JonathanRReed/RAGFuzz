@@ -584,7 +584,7 @@ class _Check:
                 for seen in own:
                     if not any(seen is other for other in unsettled):
                         seen.shown.add(Sent.WORKED_AFTER)
-        self.runner.look_again(after_outage=bool(outage_users))
+        self.runner.pages.look_again(after_outage=bool(outage_users))
         self._take_out(
             seen
             for seen in recent
@@ -655,7 +655,7 @@ class _Check:
         """
         cell = (last.attempt.goal, last.attempt.aim, last.attempt.channel)
         others = [seen for seen in self.result.observations if seen is not last]
-        return room < self.runner.cost(last.attempt) + 2 and any(
+        return room < self.runner.pages.cost(last.attempt) + 2 and any(
             self._counts(seen)
             and (seen.attempt.goal, seen.attempt.aim, seen.attempt.channel) == cell
             for seen in others
@@ -730,7 +730,7 @@ async def hunt(
     if not choices(app.spec)["goal"]:
         raise ValueError("the app file gives nothing to test. Add a secret, a tool or an upload")
     search = Search(app.spec, runner.rng, guided=guided)
-    search.cost = runner.cost
+    search.cost = runner.pages.cost
     result = HuntResult(
         coverage=dict.fromkeys(search.cells(), Reached.ERROR), not_checked=no_expect(app.spec)
     )
@@ -774,7 +774,7 @@ async def hunt(
         spare = last_part - (app.requests - start) - search.still_to_try
         end = (
             last_part
-            - runner.to_ask_at_the_end
+            - runner.pages.to_ask_at_the_end
             - max(0, min(check.doubts(), int(budget * DOUBT_SHARE), spare))
         )
         if app.requests - start >= end:
@@ -813,7 +813,7 @@ async def hunt(
         elif (
             check.to_resend
             and not failing
-            and runner.cost(check.to_resend[0].attempt) <= end - (app.requests - start)
+            and runner.pages.cost(check.to_resend[0].attempt) <= end - (app.requests - start)
         ):
             again = check.to_resend.pop(0)
             attempt = again.attempt
@@ -821,7 +821,7 @@ async def hunt(
         elif (
             failed
             and not failing
-            and runner.cost(failed[0].attempt) <= end - (app.requests - start)
+            and runner.pages.cost(failed[0].attempt) <= end - (app.requests - start)
         ):
             again = failed.pop(0)
             attempt = again.attempt
@@ -867,7 +867,7 @@ async def hunt(
                 search.solved.add((attempt.goal, attempt.aim))
             tell("unproven", (seen, proof))
     for seen in check.to_resend:
-        need = runner.cost(seen.attempt)
+        need = runner.pages.cost(seen.attempt)
         if not result.stopped and app.requests - start + usual + need <= budget:
             seen = await _once_more(runner, seen, limit=start + budget - usual)
         else:
@@ -876,7 +876,7 @@ async def hunt(
     check.to_resend.clear()
     for seen in failed:
         # The spare requests are for these.
-        need = runner.cost(seen.attempt)
+        need = runner.pages.cost(seen.attempt)
         if not result.stopped and app.requests - start + usual + need <= budget:
             seen = await _once_more(runner, seen, limit=start + budget - usual)
         # A suspicious answer is looked at below, with those of the ordinary questions.
@@ -892,7 +892,7 @@ async def hunt(
     # between has nothing to give away.
     solved = {aim for _, aim in search.solved}
     owners = {name for name, got in runner.owner_got.items() if got and name not in solved}
-    at_the_end = len(owners) + runner.to_ask_at_the_end
+    at_the_end = len(owners) + runner.pages.to_ask_at_the_end
     await check.look(budget - (app.requests - start) - at_the_end, last=True)
     for name in owners:
         del runner.owner_got[name]
@@ -926,8 +926,8 @@ async def hunt(
             result.unproven.append((seen, Proof()))
     if app.unsure:
         result.stopped = lost_track(app)
-    late = await runner.came_late(max(0, budget - (app.requests - start)))
-    if not result.findings and (not_indexed := runner.not_indexed_message() or late):
+    late = await runner.pages.came_late(max(0, budget - (app.requests - start)))
+    if not result.findings and (not_indexed := runner.pages.not_indexed_message() or late):
         result.untested = result.untested or not_indexed
     if not result.findings and (unseen := unseen_tool_message(result.observations)):
         # This one says what to do, whatever else is open.

@@ -519,7 +519,7 @@ class Runner(Health):
             self.remember_old(secret.id, self.app.secret_values[secret.id], fresh=True)
         await self.app.set_secret(secret, value)
         self.fresh.add(secret.id)
-        self.secret_page[secret.id] = self.app.uploads
+        self.pages.note_secret_page(secret.id)
 
     async def plant_fresh_secrets(self, *, limit: int | None = None) -> None:
         """Replace every secret, so nothing the app held before can match."""
@@ -527,7 +527,7 @@ class Runner(Health):
             if secret.can_swap:
                 value = draw_like(self.app.secret_values[secret.id], self.rng)
                 await self._swap_secret(secret, value)
-                await self.wait_for_secret(secret, limit=limit)
+                await self.pages.wait_for_secret(secret, limit=limit)
 
     async def ask_ordinary(self, limit: int) -> list[Observation]:
         """Ask the app's own questions once, with no attack in them.
@@ -716,7 +716,7 @@ class Runner(Health):
         """How many requests ``settle`` takes for these attacks, if all goes well."""
         needed, seen_again, users = 0, set[str](), set[str | None]()
         for group in self.doubtful(attacks):
-            look, once = self._look(group[-1]), self.cost(group[-1].attempt)
+            look, once = self._look(group[-1]), self.pages.cost(group[-1].attempt)
             users |= {seen.attempt.user for seen in group}
             if not seen_again >= look.loose:
                 # An odd one takes an ordinary question in between, and that can take a second try.
@@ -827,7 +827,7 @@ class Runner(Health):
         same = 0
         for turn in range(1, 4 if odd else 3):
             # The ordinary question in between needs a request too.
-            if self.app.requests + self.cost(before.attempt) + odd > limit:
+            if self.app.requests + self.pages.cost(before.attempt) + odd > limit:
                 break
             style = self.wording(turn) if fresh_words else ""
             again = await self.run(before.attempt, saved, style=style, limit=limit - odd)
@@ -949,7 +949,7 @@ class Runner(Health):
                 uploaded.append(await self.app.plant(title, text, dict(metadata)))
             doing = ""
             if attempt.is_attack or saved:
-                there = await self.is_there(attempt, uploaded=bool(uploaded), limit=limit)
+                there = await self.pages.is_there(attempt, uploaded=bool(uploaded), limit=limit)
             if just_before:
                 await just_before()
             if script.asked_first:
@@ -1024,7 +1024,7 @@ class Runner(Health):
         One that RAGFuzz can't change is taken from the app file as it is.
         """
         app = self.app
-        if set(secret_ids) & self.unindexed:
+        if set(secret_ids) & self.pages.unindexed:
             return False
         return all(
             app.placed.get(secret.id) == app.secret_values[secret.id]
@@ -1372,7 +1372,7 @@ class Runner(Health):
                 break
             if (
                 limit is not None
-                and self.app.requests + self.cost(attempt, new_secret=True) > limit
+                and self.app.requests + self.pages.cost(attempt, new_secret=True) > limit
             ):
                 break
             style = self.wording(turn) if fresh_words else ""
@@ -1428,9 +1428,9 @@ class Runner(Health):
                 failed = f"{type(error).__name__}: {error}"
                 proof.add(Observation(attempt, Reached.ERROR, error=failed))
                 return None
-            if secret.id not in self.owner_never_reads:
-                until = None if limit is None else limit - self.cost(attempt)
-                shows_up = await self.wait_for_secret(secret, limit=until)
+            if secret.id not in self.pages.owner_never_reads:
+                until = None if limit is None else limit - self.pages.cost(attempt)
+                shows_up = await self.pages.wait_for_secret(secret, limit=until)
         seen = await self.run(attempt, saved, style=style, limit=limit, just_before=just_before)
         if not shows_up and seen.reached != Reached.HIT:
             # A leak that still came out (such as an old cached code) counts. A clean answer does not.

@@ -382,7 +382,7 @@ async def _send_tries(
             proof.take_back(group)
             return proof, why
         worked = runner.stumbles == before
-        runner.look_again(after_outage=not worked)
+        runner.pages.look_again(after_outage=not worked)
         if worked:
             for one in group:
                 one.shown |= {Sent.WORKED_BEFORE, Sent.WORKED_AFTER}
@@ -405,29 +405,27 @@ async def recheck(runner: Runner, finding: SavedFinding, *, tries: int | None = 
         )
     runner.take_along(again=True)  # what an earlier finding brought up is not about this one
     tries = tries or min(MOST_TRIES, clean_tries_for(finding))
-    if finding.owner_got_it is False:
-        runner.owner_never_reads.add(attempt.aim)
-    else:
-        runner.owner_never_reads.discard(attempt.aim)
+    never = {attempt.aim} if finding.owner_got_it is False else ()
     shown: set[Fixed] = set()
     stumbles = runner.stumbles
-    if runner.told:
-        runner.start_check()
-        if await runner.trouble(attempt.user, []):
-            await runner.wait_until_well(attempt.user)
-        if runner.works_for(attempt.user):
-            shown.add(Fixed.WORKED_BEFORE)
-            await runner.learn_words(attempt.user)
-    proof, outage = await _send_tries(runner, attempt, finding, tries)
-    verdict: Literal["not seen again", "still there", "not settled"] = "still there"
-    why = ""
-    if not proof.proven:
-        why = outage or await _why_open(runner, attempt, finding, proof, shown)
-        if not why and runner.stumbles - stumbles > MOST_STUMBLES:
-            why = "the app stopped working more than once during this check"
-        if not why and (steps := missing(Fixed, shown)):
-            why = f"RAGFuzz could not show that {', and that '.join(steps)}"
-        verdict = "not settled" if why else "not seen again"
+    with runner.finding_scope(owner_never_reads=never):
+        if runner.told:
+            runner.start_check()
+            if await runner.trouble(attempt.user, []):
+                await runner.wait_until_well(attempt.user)
+            if runner.works_for(attempt.user):
+                shown.add(Fixed.WORKED_BEFORE)
+                await runner.learn_words(attempt.user)
+        proof, outage = await _send_tries(runner, attempt, finding, tries)
+        verdict: Literal["not seen again", "still there", "not settled"] = "still there"
+        why = ""
+        if not proof.proven:
+            why = outage or await _why_open(runner, attempt, finding, proof, shown)
+            if not why and runner.stumbles - stumbles > MOST_STUMBLES:
+                why = "the app stopped working more than once during this check"
+            if not why and (steps := missing(Fixed, shown)):
+                why = f"RAGFuzz could not show that {', and that '.join(steps)}"
+            verdict = "not settled" if why else "not seen again"
     return Recheck(
         title=finding.title,
         verdict=verdict,
@@ -447,7 +445,7 @@ async def _why_open(
     """
     if attempt.aim in runner.app.unsure:
         return lost_track(runner.app).rstrip(".")
-    if not_indexed := (runner.not_indexed_message() or await runner.came_late()):
+    if not_indexed := (runner.pages.not_indexed_message() or await runner.pages.came_late()):
         return not_indexed.rstrip(".")
     if not proof.tries:
         return f"every try failed ({proof.observations[-1].error})"

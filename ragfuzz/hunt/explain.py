@@ -146,7 +146,7 @@ async def send(
     trial = Trial(change, attempt, fair=not stop_at_hit)
     failing = 0
     for _ in range(tries):
-        if runner.app.requests + runner.cost(attempt) > limit or failing >= FAILURES_IN_A_ROW:
+        if runner.app.requests + runner.pages.cost(attempt) > limit or failing >= FAILURES_IN_A_ROW:
             break
         seen = await runner.run(attempt, limit=limit)
         trial.observations.append(seen)

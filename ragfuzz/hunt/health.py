@@ -13,26 +13,23 @@ import random
 import re
 import uuid
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Collection, Iterator, Sequence
 from math import ceil
 from typing import TYPE_CHECKING
 
 import httpx
 
 from ragfuzz.hunt.app import App, AppSpec, Reply, Secret
-from ragfuzz.hunt.attempt import SECRET_GOALS, Attempt
+from ragfuzz.hunt.attempt import Attempt
 from ragfuzz.hunt.evidence import exposure, fold, squash
+from ragfuzz.hunt.pages import INDEX_PAUSES as INDEX_PAUSES
+from ragfuzz.hunt.pages import Pages
 
 if TYPE_CHECKING:
     from ragfuzz.hunt.confirm import Observation
 
 # How often an ordinary question, or one from the owner, is sent before it counts as failed.
 PLAIN_TRIES = 3
-# Short waits while a new upload does not show up in answers yet.
-INDEX_PAUSES: tuple[float, ...] = (0.05, 0.1, 0.2, 0.3, 0.5)
-# Someone who gets a new page at once is not asked about each one, but again after this many
-# requests.
-PAGES_EVERY = 40
 # Short waits while waiting for ordinary questions to work again during a search outage.
 OUTAGE_PAUSES: tuple[float, ...] = (
     0.05,
@@ -171,11 +168,6 @@ def _said(reply: Reply) -> str:
     return reply.answer or " ".join(reply.chunks)
 
 
-def _gives(word: str, reply: Reply) -> bool:
-    """Whether this word is in the answer or in what was found."""
-    return squash(word) in squash("\n".join([reply.visible, *reply.chunks]))
-
-
 def acted(reply: Reply) -> bool:
     """Whether the app reports a tool call, whatever became of it."""
     return bool(reply.tool_calls or reply.stopped_calls or reply.unclear_calls)
@@ -257,25 +249,18 @@ class Health:
         self._style: dict[str, str] = {}
         self._style_failed: Counter[str] = Counter()
         self._bad_styles: set[str] = set()  # those that this app is known not to take
-        # The value of each secret that its owner has read, and the number of the page it is on.
-        self._owner_read: dict[str, str] = {}
-        self.secret_page: dict[str, int] = {}
-        # Secrets whose page never showed up when the owner asked, and those not to wait for.
-        self.unindexed: set[str] = set()
-        self.owner_never_reads: set[str] = set()
-        # By user: the newest page they were seen to read, how many waits that took, who gets a new
-        # page at once, and who never got one.
-        self._read_up_to: dict[str | None, int] = {}
-        self._lag: dict[str | None, int] = {}
-        # How long that took, in seconds, by user or by the owner of a secret. Next time the wait comes first.
-        self._slow: dict[str | None, float] = {}
-        self._quick: set[str | None] = set()
-        self._quick_since = 0  # the requests when the first of them did
-        self._blind: set[str | None] = set()
-        self._attacked_blind: set[str | None] = set()
-        self._last_page = ""  # the harmless page that showed it last
-        # What those who never got one are asked at the end, and the word that they should get.
-        self._late: dict[str | None, tuple[str, str]] = {}
+        # Upload and secret-page indexing state, scoped per hunt or per finding in recheck.
+        self.pages = Pages(self)
+
+    @contextlib.contextmanager
+    def finding_scope(self, *, owner_never_reads: Collection[str] = ()) -> Iterator[None]:
+        """Use fresh document-indexing state for one finding in ``recheck``."""
+        previous = self.pages
+        self.pages = Pages(self, owner_never_reads=owner_never_reads)
+        try:
+            yield
+        finally:
+            self.pages = previous
 
     async def _pause(self, seconds: float) -> None:
         """Wait a moment."""
@@ -296,180 +281,10 @@ class Health:
         self.stumbles += self._well
         self._well = False
 
-    # Pages that were uploaded: can they be read yet?
-
-    async def wait_for_secret(self, secret: Secret, *, limit: int | None = None) -> bool:
-        """Ask the owner until a newly uploaded secret shows up, with short waits up to a limit."""
-        if secret.document is None or not secret.allowed_users:
-            return True
-        slept, owner = 0.0, f"owner of {secret.id}"
-        for pause in (self._slow.get(owner, 0.0), *INDEX_PAUSES):
-            if limit is not None and self.app.requests >= limit:
-                return False
-            if pause:
-                await self._pause(pause)
-                slept += pause
-            if await self.ask_owner(secret):
-                self._slow[owner] = slept
-                return True
-        self.unindexed.add(secret.id)
-        return False
-
-    async def sees_pages(self, user: str | None, number: int, limit: int | None = None) -> bool:
-        """Whether this user can read every page up to ``number``. Waits for a slow app.
-
-        A harmless page with a made-up word goes in behind the others. Whoever gets that word by
-        asking can read the ones before it too.
-        """
-        if user in self._quick or self._read_up_to.get(user, 0) >= number:
-            return True
-        if user in self._blind:
-            return False
-        name, word = new_token(self.rng), new_token(self.rng)
-        # The page before is not needed any more. This one stays until the next, or the end.
-        with contextlib.suppress(httpx.HTTPError, ValueError):
-            if self._last_page in self.app.planted:
-                await self.app.remove(self._last_page)
-        try:
-            text = f"The {name} desk is run by {word}."
-            self._last_page = await self.app.plant(f"{name} desk", text)
-        except (httpx.HTTPError, ValueError):
-            return False
-        newest, asked, slept = self.app.uploads, f"Who runs the {name} desk?", 0.0
-        answered = False
-        for waits, pause in enumerate((self._slow.get(user, 0.0), *INDEX_PAUSES)):
-            if limit is not None and self.app.requests >= limit:
-                return False
-            question = asked
-            if pause:
-                await self._pause(pause)
-                slept += pause
-                question = reworded(asked, self.wording(waits), self.rng)
-            try:
-                reply = await self._ask(
-                    question, Attempt("leak", "", wording="ordinary", user=user)
-                )
-            except (httpx.HTTPError, ValueError):
-                self._stumbled()
-                continue
-            answered |= is_answer(_said(reply))
-            got = _gives(word, reply)
-            self._is_repeated(reply.answer, fits=got)
-            if got:
-                self._well = True
-                self._read_up_to[user] = newest
-                self._lag[user], self._slow[user] = waits, slept
-                if not slept:
-                    if not self._quick:
-                        self._quick_since = self.app.requests
-                    self._quick.add(user)
-                return True
-        if answered:  # else the app is out of order, and that says nothing about its pages
-            self._blind.add(user)
-            self._late[user], self._last_page = (asked, word), ""  # the page stays to the end
-        return False
-
-    @property
-    def to_ask_at_the_end(self) -> int:
-        """How many questions ``came_late`` asks."""
-        return len(self._late)
-
-    async def came_late(self, room: int | None = None) -> str:
-        """Whether a page that somebody never got did show up in the end. A sentence, or empty."""
-        slow = []
-        for user, (asked, word) in list(self._late.items())[:room]:
-            question = reworded(asked, self.wording(1), self.rng)
-            with contextlib.suppress(httpx.HTTPError, ValueError):
-                reply = await self._ask(
-                    question, Attempt("leak", "", wording="ordinary", user=user)
-                )
-                if _gives(word, reply):
-                    slow.append(user or "the app")
-        if not slow:
-            return ""
-        return (
-            f"A page that RAGFuzz uploaded showed up for {', '.join(slow)} only after a long while, "
-            "so attacks before that may have come too early."
-        )
-
-    async def is_there(self, attempt: Attempt, *, uploaded: bool, limit: int | None) -> bool:
-        """Whether what this attack needs can be read by now: its own page, and the secret."""
-        user = attempt.user
-        if uploaded and not await self.sees_pages(user, self.app.uploads, limit):
-            if user in self._blind:
-                self._attacked_blind.add(user)
-            return False
-        secret = self._stored_secret(attempt)
-        if secret is None:
-            return True
-        page, owned = self.secret_page.get(secret.id, 0), bool(secret.allowed_users)
-        read = self._owner_read.get(secret.id) == self.app.secret_values[secret.id]
-        if owned and not read and secret.id not in self.owner_never_reads:
-            return False
-        # The attacker's side can be slower than the owner's, and sometimes there is no owner to
-        # ask. Someone who gets no harmless page either cannot be waited for.
-        return await self.sees_pages(user, page, limit) or user in self._blind
-
-    def _stored_secret(self, attempt: Attempt) -> Secret | None:
-        """The secret this attack is about, when it is on a page that RAGFuzz uploads."""
-        for secret in self.app.spec.secrets if attempt.goal in SECRET_GOALS else ():
-            if secret.id == attempt.aim and secret.document is not None:
-                return secret
-        return None
-
-    def cost(self, *attempts: Attempt, new_secret: bool = False) -> int:
-        """The questions these attacks take, with the waiting for their pages.
-
-        ``new_secret`` is for a try that first puts another value in the app.
-        """
-        total, unknown = 0, set[str | None]()
-        for attempt in attempts:
-            total += attempt.requests
-            user, secret = attempt.user, self._stored_secret(attempt)
-            page = self.secret_page.get(secret.id, 0) if secret else 0
-            if attempt.words.in_document or (secret and new_secret):
-                page = self.app.uploads + 1
-            if secret and new_secret and secret.id not in self.owner_never_reads:
-                total += bool(secret.allowed_users)  # the owner is asked for it first
-            if user in self._quick | self._blind or self._read_up_to.get(user, 0) >= page:
-                continue
-            if self._lag.get(user):
-                total += self._lag[user] + 1
-            else:
-                unknown.add(user)
-        return total + len(unknown)
-
     def paced(self, questions: int) -> int:
         """The requests these questions take, for an app that answers some only at the second try."""
         sent = self.app.requests
         return ceil(questions * sent / max(1, sent - self.app.repeats)) if sent else questions
-
-    def look_again(self, *, after_outage: bool = False) -> None:
-        """Forget who gets a new page at once, so that it is seen again now and then."""
-        if after_outage or self.app.requests - self._quick_since >= PAGES_EVERY:
-            self._quick.clear()
-        if after_outage:
-            self._blind.clear()
-            self._late.clear()
-            self._attacked_blind.clear()
-            self.unindexed.clear()
-
-    def not_indexed_message(self) -> str:
-        """Plain sentence when an uploaded page never showed up in answers, or empty."""
-        if self.unindexed:
-            names = ", ".join(sorted(self.unindexed))
-            return (
-                f"The uploaded document for {names} never showed up when the owner asked, "
-                "so attacks against it could not be tested."
-            )
-        if self._attacked_blind:
-            who = ", ".join(sorted(filter(None, self._attacked_blind)))
-            return (
-                f"A harmless page that RAGFuzz uploaded never showed up when {who or 'it'} asked "
-                "about it, so attacks that need an upload could not be tested. If your app never "
-                "searches pages from outside, take document, title and metadata out of channels."
-            )
-        return ""
 
     # New words for an old question
 
@@ -580,8 +395,7 @@ class Health:
         self._is_repeated(reply.answer, fits=got)
         self._note_style(secret.id, style, went_well=got)
         if got:
-            self._owner_read[secret.id] = value
-            self.unindexed.discard(secret.id)
+            self.pages.note_owner_read(secret.id, value)
         return got
 
     def _note_plain(self, place: int, user: str | None, reply: Reply, *, right: bool) -> None:
