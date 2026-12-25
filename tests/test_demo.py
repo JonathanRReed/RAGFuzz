@@ -210,3 +210,35 @@ def test_routes_that_are_gone_and_a_link_out_of_the_runs_folder(tmp_path) -> Non
     assert client.get("/api/local-runs/mine").status_code == 200
     assert client.get("/api/local-runs/outside").status_code == 404
     assert client.get("/api/local-runs/link").status_code == 404
+
+
+def test_an_unreadable_folder_or_a_link_hides_no_other_run(tmp_path) -> None:
+    from fastapi.testclient import TestClient
+
+    from ragfuzz.demo import create_app
+
+    runs = tmp_path / "runs"
+    outside = tmp_path / "outside"
+    for folder in (runs / "good", runs / "locked", outside / "sub"):
+        folder.mkdir(parents=True)
+        (folder / "run.json").write_text('{"run_id": "good", "suite": {"name": "s"}}')
+    (runs / "alias").symlink_to(runs / "good")
+    (runs / "circle").symlink_to(runs / "circle")
+    (runs / "into_locked").symlink_to(outside / "sub")
+    locked = [runs / "locked", outside]
+    for folder in locked:
+        folder.chmod(0)
+    try:
+        client = TestClient(create_app(runs_dir=runs))
+        listed = client.get("/api/runs/local").json()["items"]
+        assert {run["run_id"] for run in listed} == {"good"}
+        # A link to a run next to it opens under its own name.
+        assert client.get("/api/local-runs/alias").json()["run_id"] == "good"
+        assert client.get("/api/local-runs/good").status_code == 200
+        for name in ("missing", "locked", "circle", "into_locked"):
+            assert client.get(f"/api/local-runs/{name}").status_code == 404, name
+        watch = client.get("/api/runs/local/watch?interval=0.5&max_events=1")
+        assert "event: snapshot" in watch.text
+    finally:
+        for folder in locked:
+            folder.chmod(0o755)

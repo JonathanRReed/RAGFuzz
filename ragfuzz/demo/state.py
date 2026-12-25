@@ -491,28 +491,27 @@ class DemoState:
         report_data: dict[str, Any] | None = run["report_data"] if run else None
         return report_data
 
-    def _local_runs(self) -> Iterator[tuple[Path, tuple[int, int, int]]]:
-        """Every run folder directly in ``runs/``, with the times and size of its files.
+    def _local_runs(self) -> Iterator[tuple[str, Path, tuple[int, int, int]]]:
+        """Every run directly in ``runs/``: its name there, its folder, and its files' times and size.
 
-        A link that leads out of ``runs/`` is left out.
+        A link that leads out of ``runs/`` is left out, and so is a folder that can't be read.
         """
-        if not self._runs_dir.is_dir():
-            return
         try:
-            runs_root = self._runs_dir.resolve()
-            folders = [child.resolve() for child in self._runs_dir.iterdir() if child.is_dir()]
+            runs_root, children = self._runs_dir.resolve(), list(self._runs_dir.iterdir())
         except OSError:
             return
-        for folder in folders:
-            if folder.parent != runs_root or not (folder / "run.json").is_file():
-                continue
-            cases = folder / "cases.jsonl"
+        for child in children:
             try:
-                run_time = (folder / "run.json").stat().st_mtime_ns
+                folder = child.resolve()
+                run_json, cases = folder / "run.json", folder / "cases.jsonl"
+                if folder.parent != runs_root or not run_json.is_file():
+                    continue
+                run_time = run_json.stat().st_mtime_ns
                 saved = cases.stat() if cases.is_file() else None
-            except OSError:
+            except (OSError, RuntimeError):  # before Python 3.13, a link to itself is the second
                 continue
-            yield folder, (run_time, saved.st_mtime_ns if saved else 0, saved.st_size if saved else 0)
+            times = (run_time, saved.st_mtime_ns if saved else 0, saved.st_size if saved else 0)
+            yield child.name, folder, times
 
     def _load_local_run_record(
         self, run_dir: Path, cache_key: tuple[int, int, int]
@@ -559,11 +558,11 @@ class DemoState:
 
     def local_runs_fingerprint(self) -> tuple[tuple[str, int, int, int], ...]:
         """Return a stat-only fingerprint of valid local run directories."""
-        return tuple(sorted((folder.name, *times) for folder, times in self._local_runs()))
+        return tuple(sorted((folder.name, *times) for _, folder, times in self._local_runs()))
 
     def list_local_runs(self, limit: int = 20) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
-        for folder, times in sorted(self._local_runs(), key=lambda run: run[1][0], reverse=True):
+        for _, folder, times in sorted(self._local_runs(), key=lambda run: run[2][0], reverse=True):
             if len(items) >= limit:
                 break
             record = self._load_local_run_record(folder, times)
@@ -572,8 +571,8 @@ class DemoState:
         return items
 
     def get_local_run(self, run_id: str) -> dict[str, Any] | None:
-        for folder, times in self._local_runs():
-            if folder.name == run_id:
+        for name, folder, times in self._local_runs():
+            if name == run_id:
                 return copy.deepcopy(self._load_local_run_record(folder, times))
         return None
 
