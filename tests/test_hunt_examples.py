@@ -57,3 +57,8 @@ def test_the_help_desk_leaks_and_the_repaired_one_does_not(tmp_path):
     for seed in ("1", "2", "3"):
         again = ask(["hunt", "APP", "--seed", seed, "--out", str(tmp_path / seed)], fixed=True)
         assert again.exit_code == 0, again.output
+        assert "--budget" not in again.output
+    # With too few requests it says how many to try.
+    short = ask(["hunt", "APP", "--budget", "12", "--out", str(tmp_path / "short")], fixed=True)
+    assert short.exit_code == 1, short.output
+    assert "This hunt had 12 requests. Try --budget 60." in short.output

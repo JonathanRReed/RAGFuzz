@@ -161,6 +161,9 @@ def hunt_command(
         _say(f"Answers that looked wrong once but did not repeat: {result.not_repeated}.")
     for warning in [*summary["open_points"], *warnings(summary)]:
         _say(f"[yellow]{escape(warning)}[/yellow]")
+    too_few = result.untried or "larger budget" in " ".join(result.open_points).lower()
+    if too_few and not result.stopped and result.outcome != "found":
+        _say(f"[yellow]This hunt had {budget} requests. Try --budget {max(60, 2 * budget)}.[/yellow]")
     _say(f"\n{result.requests} requests spent.")
     try:
         _say(f"Read {escape(str(write(out, result, findings, spec.name, left)))}")
