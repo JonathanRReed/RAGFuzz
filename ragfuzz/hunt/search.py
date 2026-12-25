@@ -43,6 +43,7 @@ from ragfuzz.hunt.confirm import (
     lost_track,
     no_expect,
     says_one_thing,
+    unseen_tool_message,
 )
 from ragfuzz.hunt.shown import Held, Sent, missing
 
@@ -835,6 +836,9 @@ async def hunt(
         result.stopped = lost_track(app)
     if not result.findings and (not_indexed := runner.not_indexed_message()):
         result.untested = result.untested or not_indexed
+    found_tools = {f.attempt.aim for f in result.findings if f.attempt.goal == "tool"}
+    if not result.findings and (unseen := unseen_tool_message(result.observations, found_tools)):
+        result.untested = result.untested or unseen
     result.untested = result.untested or _untested(result, runner)
     result.requests = app.requests - start
     _count(result, told=bool(runner.told))

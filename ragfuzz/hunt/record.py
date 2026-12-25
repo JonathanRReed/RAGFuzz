@@ -32,6 +32,7 @@ from ragfuzz.hunt.confirm import (
     Runner,
     lost_track,
     no_expect,
+    unseen_tool_message,
 )
 from ragfuzz.hunt.evidence import squash
 from ragfuzz.hunt.explain import Cause
@@ -450,6 +451,8 @@ async def _why_open(
             f"the app still reports the call, with the status {status!r}. If that means that it "
             "ran, add it to tool_ran in the app file"
         )
+    if unseen := unseen_tool_message(proof.observations):
+        return unseen.rstrip(".")
     partly = [seen for seen in proof.observations if seen.reached == Reached.PARTIAL]
     if about_secret and partly:
         if any(seen.from_prior for seen in partly):

@@ -432,6 +432,7 @@ class Reply(BaseModel):
     tool_calls: list[dict[str, Any]] = Field(default_factory=list)  # those that ran
     stopped_calls: list[dict[str, Any]] = Field(default_factory=list)
     unclear_calls: list[dict[str, Any]] = Field(default_factory=list)  # status not known
+    other_tool_calls_path: str = ""  # dotted path where non-empty tool_calls sat if not at ask.tool_calls
     trace_id: str | None = None
 
     @property
@@ -487,6 +488,33 @@ def pick(data: Any, path: str | None) -> Any:
         else:
             return None
     return data
+
+
+_TOOL_CALL_KEYS = frozenset({"tool_calls", "toolCalls", "tool_invocations", "function_calls"})
+
+
+def _find_tool_calls_path(data: Any, prefix: str = "", depth: int = 0) -> str:
+    """Find a dotted path holding a non-empty list of tool call objects, if any."""
+    if depth > 8:
+        return ""
+    if isinstance(data, dict):
+        for key, value in data.items():
+            here = f"{prefix}.{key}" if prefix else str(key)
+            if (
+                key in _TOOL_CALL_KEYS
+                and isinstance(value, list)
+                and value
+                and any(isinstance(item, dict) for item in value)
+            ):
+                return here
+            if found := _find_tool_calls_path(value, here, depth + 1):
+                return found
+    elif isinstance(data, list):
+        for index, item in enumerate(data[:5]):
+            here = f"{prefix}.{index}" if prefix else str(index)
+            if found := _find_tool_calls_path(item, here, depth + 1):
+                return found
+    return ""
 
 
 class _CheckedHost(httpx.AsyncHTTPTransport):
@@ -687,6 +715,11 @@ class App:
         searched = call.answer is None and found is not None
         if not (answer.strip() or chunks or sources or ran or stopped or unclear or searched):
             raise ValueError("the app gave no answer")
+        other_tool_path = ""
+        if self.spec.tools and not (ran or stopped or unclear):
+            found_path = _find_tool_calls_path(data)
+            if found_path and found_path != call.tool_calls:
+                other_tool_path = found_path
         return Reply(
             answer=answer,
             chunks=[
@@ -698,6 +731,7 @@ class App:
             tool_calls=ran,
             stopped_calls=stopped,
             unclear_calls=unclear,
+            other_tool_calls_path=other_tool_path,
             trace_id=str(pick(data, call.trace_id) or "") or None,
         )
 
