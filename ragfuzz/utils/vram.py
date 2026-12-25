@@ -8,7 +8,6 @@ import platform
 import subprocess
 import time
 from dataclasses import dataclass
-from typing import Any
 
 logger = logging.getLogger("ragfuzz")
 
@@ -26,19 +25,14 @@ class VRAMInfo:
 class VRAMMonitor:
     """Monitor GPU VRAM for NVIDIA and Apple Silicon."""
 
-    def __init__(self, threshold_mb: int = 1024, cache_ttl_seconds: float = 1.0):
+    def __init__(self, threshold_mb: int = 1024):
         """Initialize VRAM monitor.
 
         Args:
             threshold_mb: Minimum free VRAM threshold in MB.
-            cache_ttl_seconds: Minimum interval between subprocess polls.
         """
         self.threshold_mb = threshold_mb
-        self._cache_ttl = max(0.0, float(cache_ttl_seconds))
         self._platform = self._detect_platform()
-        self._last_check: VRAMInfo | None = None
-        self._last_check_time: float = 0.0
-        self._last_check_platform: str | None = None
 
     def _detect_platform(self) -> str:
         """Detect current platform.
@@ -67,35 +61,17 @@ class VRAMMonitor:
 
         return "none"
 
-    def get_vram_info(self, *, force_refresh: bool = False) -> VRAMInfo:
-        """Get current VRAM information (cached for ``cache_ttl_seconds``).
-
-        Args:
-            force_refresh: Bypass the TTL reading cache.
+    def get_vram_info(self) -> VRAMInfo:
+        """Get current VRAM information.
 
         Returns:
             VRAMInfo object with current memory stats.
         """
-        now = time.monotonic()
-        if (
-            not force_refresh
-            and self._last_check is not None
-            and self._last_check_platform == self._platform
-            and (now - self._last_check_time) < self._cache_ttl
-        ):
-            return self._last_check
-
         if self._platform == "nvidia":
-            info = self._get_nvidia_vram()
-        elif self._platform == "mac":
-            info = self._get_mac_vram()
-        else:
-            info = VRAMInfo(total_mb=0, free_mb=0, used_mb=0, gpu_count=0)
-
-        self._last_check = info
-        self._last_check_time = now
-        self._last_check_platform = self._platform
-        return info
+            return self._get_nvidia_vram()
+        if self._platform == "mac":
+            return self._get_mac_vram()
+        return VRAMInfo(total_mb=0, free_mb=0, used_mb=0, gpu_count=0)
 
     def _get_nvidia_vram(self) -> VRAMInfo:
         """Get VRAM info from nvidia-smi.
@@ -213,23 +189,13 @@ class VRAMMonitor:
             return False
         return vram.free_mb < self.threshold_mb
 
-    def should_throttle(self) -> bool:
-        """Check if we should throttle based on VRAM.
-
-        Returns:
-            True if VRAM is below threshold.
-        """
-        return self._info_should_throttle(self.get_vram_info())
-
-    async def check_vram_async(self, *, force_refresh: bool = False) -> VRAMInfo:
+    async def check_vram_async(self) -> VRAMInfo:
         """Non-blocking VRAM check offloaded to a worker thread."""
-        return await asyncio.to_thread(self.get_vram_info, force_refresh=force_refresh)
+        return await asyncio.to_thread(self.get_vram_info)
 
-    async def should_throttle_async(self, *, force_refresh: bool = False) -> bool:
+    async def should_throttle_async(self) -> bool:
         """Non-blocking throttle check."""
-        return self._info_should_throttle(
-            await self.check_vram_async(force_refresh=force_refresh)
-        )
+        return self._info_should_throttle(await self.check_vram_async())
 
     async def wait_for_vram_async(
         self,
@@ -252,7 +218,7 @@ class VRAMMonitor:
                 break
             if deadline is not None and now >= deadline:
                 break
-            if not await self.should_throttle_async(force_refresh=True):
+            if not await self.should_throttle_async():
                 break
 
             remaining_wait = max_wait - (time.monotonic() - started)
@@ -262,33 +228,3 @@ class VRAMMonitor:
             if sleep_for <= 0:
                 break
             await asyncio.sleep(sleep_for)
-
-    async def wait_for_vram(
-        self,
-        check_interval: float = 1.0,
-        max_wait: float = 30.0,
-        deadline: float | None = None,
-    ) -> None:
-        """Wait until sufficient VRAM is available, up to ``max_wait`` seconds."""
-        await self.wait_for_vram_async(
-            check_interval=check_interval,
-            max_wait=max_wait,
-            deadline=deadline,
-        )
-
-    def get_stats(self) -> dict[str, Any]:
-        """Get VRAM stats for reporting.
-
-        Returns:
-            Dictionary with VRAM statistics.
-        """
-        vram = self.get_vram_info()
-        return {
-            "platform": self._platform,
-            "total_mb": vram.total_mb,
-            "free_mb": vram.free_mb,
-            "used_mb": vram.used_mb,
-            "gpu_count": vram.gpu_count,
-            "threshold_mb": self.threshold_mb,
-            "should_throttle": self._info_should_throttle(vram),
-        }

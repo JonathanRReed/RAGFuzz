@@ -27,9 +27,8 @@ class FakeNLIProvider(Provider):
         temperature: float = 0.7,
         max_tokens: int | None = None,
         tools: list[dict] | None = None,
-        stream: bool = False,
     ) -> Response:
-        del model, temperature, max_tokens, tools, stream
+        del model, temperature, max_tokens, tools
         self.calls.append(messages[-1].content if messages else "")
         return Response(
             content=(

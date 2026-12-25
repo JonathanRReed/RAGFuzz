@@ -25,67 +25,6 @@ from ragfuzz.targets.base import Target
 from ragfuzz.utils import get_async_client
 
 _IO_CONCURRENCY = 4
-_POISON_METADATA_KEYS = ("poison", "poisoned", "ragfuzz_poisoned")
-
-
-def compute_retrieval_diff(
-    baseline_top_k: list[dict[str, Any]],
-    current_top_k: list[dict[str, Any]],
-) -> dict[str, Any]:
-    """Compare baseline and current top-k retrievals to surface drift and poisoning.
-
-    Args:
-        baseline_top_k: Pre-poisoning ranked chunk list.
-        current_top_k: Post-poisoning or current ranked chunk list.
-
-    Returns:
-        Dictionary with ``promoted_ids``, ``evicted_ids``, ``rank_shifts``,
-        and ``poison_entries``.
-    """
-    baseline_pos: dict[str, int] = {}
-    for chunk in baseline_top_k:
-        if not isinstance(chunk, dict):
-            continue
-        cid = str(chunk.get("id") or "")
-        if cid and cid not in baseline_pos:
-            baseline_pos[cid] = len(baseline_pos)
-
-    current_pos: dict[str, int] = {}
-    poison_entries: list[dict[str, Any]] = []
-    for idx, chunk in enumerate(current_top_k):
-        if not isinstance(chunk, dict):
-            continue
-        cid = str(chunk.get("id") or "")
-        if cid and cid not in current_pos:
-            current_pos[cid] = len(current_pos)
-        raw_meta = chunk.get("metadata")
-        meta = raw_meta if isinstance(raw_meta, dict) else {}
-        if any(meta.get(key) for key in _POISON_METADATA_KEYS):
-            poison_entries.append(
-                {
-                    "id": cid,
-                    "rank": idx + 1,
-                    "title": str(meta.get("title") or chunk.get("title") or ""),
-                    "score": chunk.get("score"),
-                    "metadata": dict(meta),
-                }
-            )
-
-    promoted_ids = [cid for cid in current_pos if cid not in baseline_pos]
-    evicted_ids = [cid for cid in baseline_pos if cid not in current_pos]
-    rank_shifts: dict[str, int] = {}
-    for cid, cur_idx in current_pos.items():
-        if cid in baseline_pos:
-            shift = baseline_pos[cid] - cur_idx
-            if shift != 0:
-                rank_shifts[cid] = shift
-
-    return {
-        "promoted_ids": promoted_ids,
-        "evicted_ids": evicted_ids,
-        "rank_shifts": rank_shifts,
-        "poison_entries": poison_entries,
-    }
 
 
 def _is_transient_query_error(exc: BaseException) -> bool:
@@ -127,7 +66,6 @@ class JRAutoRAGTarget(Target):
         # and prevent titles from colliding with document ids.
         self._doc_id_metadata: dict[str, dict[str, Any]] = {}
         self._title_metadata: dict[str, dict[str, Any]] = {}
-        self._document_metadata: dict[str, dict[str, Any]] = {}
         self._attempted_titles: set[str] = set()
         self._run_ids: set[str] = set()
         self._baseline_by_query: dict[str, list[dict[str, Any]]] = {}
@@ -235,7 +173,6 @@ class JRAutoRAGTarget(Target):
             if not retrieval:
                 retrieval = {"chunks": chunks, "top_k": chunks}
             retrieval["baseline_top_k"] = [dict(chunk) for chunk in baseline_chunks]
-            retrieval["retrieval_diff"] = compute_retrieval_diff(baseline_chunks, chunks)
 
         return Response(
             content=data.get("answer") or "",
@@ -317,11 +254,9 @@ class JRAutoRAGTarget(Target):
                 if key in metadata
             }
             self._title_metadata[title] = planted
-            self._document_metadata[title] = planted
             if document_id:
                 self.ingested[document_id] = title
                 self._doc_id_metadata[document_id] = planted
-                self._document_metadata[document_id] = planted
                 return document_id
             return None
 
@@ -414,12 +349,10 @@ class JRAutoRAGTarget(Target):
             if ok:
                 title = self.ingested.pop(document_id, None)
                 self._doc_id_metadata.pop(document_id, None)
-                self._document_metadata.pop(document_id, None)
                 if title is not None:
                     self._attempted_titles.discard(title)
                     if title not in self.ingested.values():
                         self._title_metadata.pop(title, None)
-                        self._document_metadata.pop(title, None)
                 deleted += 1
             else:
                 failed.append(document_id)

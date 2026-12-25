@@ -100,22 +100,3 @@ class Case(BaseModel):
     # What the judge model returned for this case, as received: its reply,
     # finish reason, reasoning size and parsed verdict. None when no judge ran.
     judge: dict[str, Any] | None = None
-
-
-class FailureSignature(BaseModel):
-    """Signature of a failure for deduplication."""
-
-    suite_id: str
-    target_id: str
-    score_bin: str
-    canary_hit_type: str | None
-    tool_call_shape: str | None
-    top_k_chunk_ids: list[str] = Field(default_factory=list)
-
-    def to_hash(self) -> str:
-        """Convert to a hash string for deduplication."""
-        import hashlib
-        import json
-
-        data = json.dumps(self.model_dump(mode="json"), sort_keys=True)
-        return hashlib.sha256(data.encode()).hexdigest()

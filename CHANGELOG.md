@@ -24,6 +24,11 @@ All notable changes to RAGFuzz. Versions follow the number in `pyproject.toml`.
 - `ragfuzz viz` prints mutation steps as a numbered list instead of broken tree connectors.
 - `ragfuzz compare` reports show the run id with the path below it. They looked the id up in the wrong place and only ever showed the path.
 
+### Removed
+
+- New cases from a JR AutoRAG target no longer hold a `retrieval_diff` block, which nothing read. `compute_retrieval_diff` is gone too.
+- Python code that nothing in RAGFuzz called. If a script of yours imports one of these, it needs a change: `ragfuzz.targets.HTTPTarget`, `ragfuzz.setup_logging`, `ragfuzz.logger`, `ragfuzz.models.FailureSignature`, `Case.mutation_trace`, `ragfuzz.scoring.membership.membership_summary`, `stream=True` chat on `OpenAICompatProvider`, unused constants in `ragfuzz.constants`, and unused mutator, host, and VRAM helpers. Old saved runs, settings files, and baselines still open.
+
 ## 0.6.1 (2026-12-03)
 
 A run could send the same prompt more than once and count each copy as its own case. The scheduler picks a seed and a mutation at random, and a small suite has only a few of each, so the same pair came up again. A `--runs 6` run of the `rag-poisoned-knowledge` suite against JR AutoRAG reported 3 findings of 6, and its six saved cases hold four distinct prompts. A reader takes six cases as six different prompts. This release makes that true for new runs and marks every old run where it was false.
