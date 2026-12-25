@@ -1139,7 +1139,7 @@
 
         const actions = el("div", { className: "table-actions" });
         const inspectBtn = el("button", {
-            className: "table-action-btn",
+            className: "secondary-button compact-btn",
             text: "Inspect",
             attrs: {
                 type: "button",
@@ -2091,7 +2091,7 @@
 
             if (baseSource === "local" && candidateSource === "local") {
                 const cliCmd = `ragfuzz compare runs/${shellQuote(baseId)} runs/${shellQuote(candidateId)}`;
-                const cliBox = el("div", { className: "compare-cli-snippet" });
+                const cliBox = el("div", { className: "cli-command-strip" });
                 const cliHead = el("div", { className: "cli-command-head" });
                 cliHead.append(el("span", { text: "Run this comparison in your terminal" }));
                 const copyBtn = el("button", {

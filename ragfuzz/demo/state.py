@@ -498,7 +498,6 @@ class DemoState:
                 "dos_degradation_score": round(0.01 + index * 0.002, 3),
             },
             "trace_id": f"trace-{uuid4().hex[:12]}",
-            "rag_lens_url": "https://rag-lens.example/trace/demo",
         }
 
     def get_status(self) -> dict[str, Any]:

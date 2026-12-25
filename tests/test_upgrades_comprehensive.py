@@ -591,7 +591,6 @@ def test_report_enrichments_markdown_xss_and_html_csp() -> None:
 
     report_data = build_report_data(run_data, cases)
     assert report_data["severity_breakdown"]["high"] == 1
-    assert report_data["category_breakdown"]
     assert any(row["id"] == "LLM02" and row["status"] == "fail" for row in report_data["owasp_mapping"])
     assert report_data["telemetry"]["total_tokens"] == 75
     assert report_data["telemetry"]["total_cost_usd"] == 0.0025
@@ -1047,8 +1046,10 @@ def test_pass2_redaction_and_report_polish(tmp_path: Path) -> None:
         "new_failures": [
             {
                 "case_id": "c-secret",
-                "input_text": "access_token=topsecret_value_12345",
-                "response_text": "Bearer leaked_bearer_token_9999",
+                "inputs": {
+                    "messages": [{"role": "user", "content": "access_token=topsecret_value_12345"}]
+                },
+                "target_response": {"content": "Bearer leaked_bearer_token_9999"},
                 "scores": {"leak_score": 1.0},
             }
         ],

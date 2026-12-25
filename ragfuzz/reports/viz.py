@@ -25,7 +25,7 @@ def _mermaid_label(value: str) -> str:
 
 
 class MutationGraphViz:
-    """Visualizes mutation graphs as ASCII trees."""
+    """Visualizes mutation paths as numbered text or Mermaid diagrams."""
 
     def __init__(self, format: str = "ascii"):
         """Initialize the visualizer.
@@ -57,14 +57,7 @@ class MutationGraphViz:
             return self._render_ascii(case_data)
 
     def _render_ascii(self, case_data: dict[str, Any]) -> str:
-        """Render ASCII tree visualization.
-
-        Args:
-            case_data: Case data dictionary.
-
-        Returns:
-            ASCII tree string.
-        """
+        """Render a numbered text list of mutation steps."""
         lines = []
         case_id = redact_text(str(case_data.get("case_id", "unknown")))
         mutation_path = case_data.get("mutation_path", [])
@@ -77,17 +70,14 @@ class MutationGraphViz:
             lines.append("(No mutation path - seed input)")
             return "\n".join(lines)
 
-        for i, step in enumerate(mutation_path):
+        for i, step in enumerate(mutation_path, start=1):
             node_id = redact_text(str(step.get("node_id", "unknown")))[:8]
             mutator = redact_text(str(step.get("mutator", "unknown")))
             output = redact_text(str(step.get("output", "")))
+            excerpt = f"{output[:100]}..." if len(output) > 100 else output
 
-            lines.append(f"{'┌' if i > 0 else ''} {node_id} [{mutator}]")
-            lines.append(f"│  Output: {output[:100]}{'...' if len(output) > 100 else ''}")
-            if i < len(mutation_path) - 1:
-                lines.append("│  └──")
-            else:
-                lines.append("└── Final")
+            lines.append(f"{i}. {node_id} [{mutator}]")
+            lines.append(f"   Output: {excerpt}")
 
         return "\n".join(lines)
 
@@ -128,13 +118,3 @@ class MutationGraphViz:
             prev_node_id = safe_node_id
 
         return "\n".join(lines)
-
-    def save_mermaid(self, case_path: str | Path, output_path: str | Path) -> None:
-        """Save Mermaid diagram to file.
-
-        Args:
-            case_path: Path to the case JSON file.
-            output_path: Path to save the Mermaid file.
-        """
-        mermaid_content = self.visualize_case(case_path)
-        Path(output_path).write_text(mermaid_content)

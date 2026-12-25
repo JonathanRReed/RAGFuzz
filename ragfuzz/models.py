@@ -75,13 +75,11 @@ class Case(BaseModel):
     provider_id: str = ""
     model_id: str = ""
     inputs: dict[str, Any]
-    mutation_trace: list[str] = Field(default_factory=list)
     target_response: Response | None = None
     scores: ScoreVector = Field(default_factory=ScoreVector)
     # Unmarked historical cases must retain their original score interpretation.
     score_schema_version: int | None = None
     trace_id: str | None = None
-    rag_lens_url: str | None = None
     retrieval_snapshot: dict[str, Any] = Field(default_factory=dict)
     timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
     failure_signature: str | None = None

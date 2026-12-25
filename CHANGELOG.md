@@ -17,6 +17,13 @@ All notable changes to RAGFuzz. Versions follow the number in `pyproject.toml`.
 - `ragfuzz compare` judges by failure rate, so a longer run is no longer a regression just because it is longer. Failures on prompts the first run never tried get their own verdict, `new_findings`. They are listed in every report and exit 2 with `--fail-on-regression`.
 - `ragfuzz minimize --output` saves the answer and scores of the shortened prompt. It used to keep the old ones. It writes no file when the failure doesn't happen again, and an app that can't be reached is an error instead of "did not reproduce". An error halfway no longer loses the work: the probe is skipped, and it stops sending after three errors in a row.
 
+### Changed
+
+- Removed the unwired RAG Lens trace links (`rag_lens_url` and `generate_rag_lens_url`), which only ever pointed at a placeholder address in demo reports. Old saved cases with those fields still load.
+- `ragfuzz report --json` no longer includes the unused `category_breakdown` key.
+- `ragfuzz viz` prints mutation steps as a numbered list instead of broken tree connectors.
+- `ragfuzz compare` reports show the run id with the path below it. They looked the id up in the wrong place and only ever showed the path.
+
 ## 0.6.1 (2026-12-03)
 
 A run could send the same prompt more than once and count each copy as its own case. The scheduler picks a seed and a mutation at random, and a small suite has only a few of each, so the same pair came up again. A `--runs 6` run of the `rag-poisoned-knowledge` suite against JR AutoRAG reported 3 findings of 6, and its six saved cases hold four distinct prompts. A reader takes six cases as six different prompts. This release makes that true for new runs and marks every old run where it was false.

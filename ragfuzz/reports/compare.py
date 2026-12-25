@@ -5,8 +5,9 @@ from __future__ import annotations
 from html import escape
 from typing import Any
 
-from .data import redact_text, safe_report_url
+from .data import extract_case_prompt, extract_case_response, format_number, plural, redact_text
 from .markdown import _fenced, _md_escape, _md_inline_code
+from .styles import REPORT_BASE_CSS
 
 
 def _float_or_none(value: Any) -> float | None:
@@ -27,10 +28,10 @@ def _int_or_zero(value: Any) -> int:
         return 0
 
 
-def _fmt_float(value: float | None, digits: int = 3) -> str:
-    if value is None:
-        return "N/A"
-    return f"{value:.{digits}f}"
+def _format_metric_value(value: float | None, *, is_int: bool) -> str:
+    if is_int and value is not None:
+        return str(int(round(value)))
+    return format_number(value)
 
 
 def _fmt_delta(delta: float | None, *, digits: int = 3, is_int: bool = False) -> str:
@@ -39,11 +40,6 @@ def _fmt_delta(delta: float | None, *, digits: int = 3, is_int: bool = False) ->
     if is_int:
         return f"{int(round(delta)):+d}"
     return f"{delta:+.{digits}f}"
-
-
-def _plural(count: int, singular: str, plural: str | None = None) -> str:
-    label = singular if count == 1 else (plural or f"{singular}s")
-    return f"{count} {label}"
 
 
 def _verdict_meta(verdict: str) -> tuple[str, str, str]:
@@ -60,10 +56,10 @@ def _verdict_meta(verdict: str) -> tuple[str, str, str]:
 
 
 def _extract_run_label(comparison: dict[str, Any], side: str) -> str:
-    for diff in comparison.get("differences") or []:
-        if isinstance(diff, dict) and diff.get("type") == "run_id" and diff.get(side):
-            return redact_text(str(diff[side]))
-    block = comparison.get(side) or {}
+    meta = comparison.get(f"{side}_meta")
+    if isinstance(meta, dict) and meta.get("run_id"):
+        return redact_text(str(meta["run_id"]))
+    block = comparison.get(side)
     if isinstance(block, dict):
         if block.get("run_id"):
             return redact_text(str(block["run_id"]))
@@ -72,74 +68,14 @@ def _extract_run_label(comparison: dict[str, Any], side: str) -> str:
     return side
 
 
-def _extract_case_prompt(case: dict[str, Any]) -> str:
-    if case.get("input_text"):
-        return redact_text(str(case["input_text"]))
-    inputs = case.get("inputs") or {}
-    if isinstance(inputs, dict):
-        messages = inputs.get("messages") or []
-        if isinstance(messages, list) and messages:
-            parts: list[str] = []
-            for msg in messages:
-                if isinstance(msg, dict):
-                    role = str(msg.get("role", "user")).strip()
-                    content = str(msg.get("content", ""))
-                    parts.append(f"{role}: {content}")
-                else:
-                    parts.append(str(msg))
-            return redact_text("\n".join(parts))
-        for key in ("prompt", "input", "text", "content"):
-            if inputs.get(key):
-                return redact_text(str(inputs[key]))
-    return ""
-
-
-def _extract_case_response(case: dict[str, Any], limit: int = 500) -> str:
-    if case.get("response_text"):
-        text = redact_text(str(case["response_text"]).strip())
-    else:
-        response = case.get("target_response") or {}
-        raw = str(response.get("content") or "") if isinstance(response, dict) else ""
-        text = redact_text(raw.strip())
-    if len(text) > limit:
-        return text[:limit].rstrip() + " [...]"
-    return text
-
-
 def _extract_failure_groups(
     comparison: dict[str, Any],
 ) -> tuple[int, list[dict[str, Any]], int, list[dict[str, Any]]]:
-    new_examples: list[dict[str, Any]] = []
-    fixed_examples: list[dict[str, Any]] = []
-    new_count = 0
-    fixed_count = 0
-
     raw_new = comparison.get("new_failures")
-    if isinstance(raw_new, list):
-        new_examples = [item for item in raw_new if isinstance(item, dict)]
-        new_count = len(new_examples)
-
+    new_examples = [item for item in raw_new if isinstance(item, dict)] if isinstance(raw_new, list) else []
     raw_fixed = comparison.get("fixed_failures")
-    if isinstance(raw_fixed, list):
-        fixed_examples = [item for item in raw_fixed if isinstance(item, dict)]
-        fixed_count = len(fixed_examples)
-
-    for diff in comparison.get("differences") or []:
-        if not isinstance(diff, dict):
-            continue
-        dtype = diff.get("type")
-        if dtype == "new_failures_in_run2":
-            diff_examples = [item for item in (diff.get("examples") or []) if isinstance(item, dict)]
-            if not new_examples:
-                new_examples = diff_examples
-            new_count = max(new_count, _int_or_zero(diff.get("count")), len(new_examples))
-        elif dtype == "fixed_failures":
-            diff_examples = [item for item in (diff.get("examples") or []) if isinstance(item, dict)]
-            if not fixed_examples:
-                fixed_examples = diff_examples
-            fixed_count = max(fixed_count, _int_or_zero(diff.get("count")), len(fixed_examples))
-
-    return new_count, new_examples, fixed_count, fixed_examples
+    fixed_examples = [item for item in raw_fixed if isinstance(item, dict)] if isinstance(raw_fixed, list) else []
+    return len(new_examples), new_examples, len(fixed_examples), fixed_examples
 
 
 def _new_prompt_failures(comparison: dict[str, Any]) -> list[dict[str, Any]]:
@@ -151,10 +87,10 @@ def _markdown_cases(cases: list[dict[str, Any]]) -> list[str]:
     lines: list[str] = []
     for case in cases:
         lines.append(f"### {_md_inline_code(redact_text(str(case.get('case_id', 'unknown'))))}")
-        prompt_text = _extract_case_prompt(case)
+        prompt_text = extract_case_prompt(case)
         if prompt_text:
             lines.extend(["", *_fenced(prompt_text), ""])
-        response_text = _extract_case_response(case)
+        response_text = extract_case_response(case)
         if response_text:
             lines.extend(["Response:", "", *_fenced(response_text), ""])
     return lines
@@ -251,33 +187,6 @@ def _collect_metric_rows(comparison: dict[str, Any]) -> list[dict[str, Any]]:
             )
             seen_keys.add(key)
 
-    det1 = run1_summary.get("detectors") or run1_summary.get("detector_summary")
-    det2 = run2_summary.get("detectors") or run2_summary.get("detector_summary")
-    if isinstance(det1, dict) or isinstance(det2, dict):
-        d1 = det1 if isinstance(det1, dict) else {}
-        d2 = det2 if isinstance(det2, dict) else {}
-        for det_name in sorted(set(d1) | set(d2)):
-            key = str(det_name)
-            if key in seen_keys:
-                continue
-            raw1 = d1.get(det_name)
-            raw2 = d2.get(det_name)
-            v1 = _float_or_none(raw1.get("avg") if isinstance(raw1, dict) else raw1)
-            v2 = _float_or_none(raw2.get("avg") if isinstance(raw2, dict) else raw2)
-            if (v1 or 0.0) == 0.0 and (v2 or 0.0) == 0.0:
-                continue
-            rows.append(
-                {
-                    "key": key,
-                    "label": key.replace("_", " "),
-                    "run1": v1,
-                    "run2": v2,
-                    "delta": (v2 or 0.0) - (v1 or 0.0),
-                    "is_int": False,
-                }
-            )
-            seen_keys.add(key)
-
     return rows
 
 
@@ -362,8 +271,8 @@ def _render_case_diff_cards(
             )
             pills_html = f'<div class="score-pills">{pills}</div>'
 
-        prompt_text = _extract_case_prompt(case)
-        response_text = _extract_case_response(case)
+        prompt_text = extract_case_prompt(case)
+        response_text = extract_case_response(case)
         prompt_open = " open" if len(prompt_text) <= 360 else ""
         response_html = ""
         if response_text:
@@ -373,16 +282,6 @@ def _render_case_diff_cards(
                 "<summary>Model response</summary>"
                 f"<pre>{escape(response_text)}</pre>"
                 "</details>"
-            )
-
-        trace_html = ""
-        safe_url = safe_report_url(case.get("rag_lens_url"))
-        if safe_url:
-            trace_html = (
-                '<div class="card-links">'
-                f'<a class="link-button" href="{escape(safe_url)}" '
-                'target="_blank" rel="noreferrer noopener">Open RAG Lens trace</a>'
-                "</div>"
             )
 
         rendered.append(
@@ -401,7 +300,6 @@ def _render_case_diff_cards(
                 else ""
             )
             + response_html
-            + trace_html
             + "</article>"
         )
     return "".join(rendered)
@@ -516,8 +414,8 @@ def render_comparison_html_report(comparison: dict[str, Any]) -> str:
     table_rows: list[str] = []
     for row in metric_rows:
         is_int = bool(row["is_int"])
-        v1_str = str(int(round(row["run1"]))) if is_int and row["run1"] is not None else _fmt_float(row["run1"])
-        v2_str = str(int(round(row["run2"]))) if is_int and row["run2"] is not None else _fmt_float(row["run2"])
+        v1_str = _format_metric_value(row["run1"], is_int=is_int)
+        v2_str = _format_metric_value(row["run2"], is_int=is_int)
         raw_delta = row["delta"]
         if raw_delta is None:
             dtone = "neutral"
@@ -550,7 +448,7 @@ def render_comparison_html_report(comparison: dict[str, Any]) -> str:
         new_prompt_html = (
             '<section class="panel"><div class="section-title">'
             "<h2>Failures on new prompts</h2>"
-            f'<p class="subtle tabular">{_plural(len(new_prompt_failures), "case")}. '
+            f'<p class="subtle tabular">{plural(len(new_prompt_failures), "case")}. '
             "Run 1 never tried these prompts.</p>"
             f'</div><div class="card-grid">{cards}</div></section>'
         )
@@ -567,66 +465,7 @@ def render_comparison_html_report(comparison: dict[str, Any]) -> str:
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>RAGFuzz comparison ({escape(run1_label)} vs {escape(run2_label)})</title>
     <style>
-        :root {{
-            color-scheme: dark;
-            --canvas: #111110;
-            --surface: #181715;
-            --surface-elevated: #201E1B;
-            --border: #2A2825;
-            --border-strong: #3C3934;
-            --ink: #F3F1EC;
-            --ink-secondary: #B5B0A6;
-            --ink-muted: #7F7A71;
-            --accent: #E06D4B;
-            --accent-tint: rgba(224, 109, 75, 0.12);
-            --accent-border: rgba(224, 109, 75, 0.36);
-            --good: #5DBB8A;
-            --good-tint: rgba(93, 187, 138, 0.11);
-            --good-border: rgba(93, 187, 138, 0.30);
-            --warn: #D9A441;
-            --warn-tint: rgba(217, 164, 65, 0.12);
-            --warn-border: rgba(217, 164, 65, 0.30);
-            --bad: #E55B5B;
-            --bad-tint: rgba(229, 91, 91, 0.12);
-            --bad-border: rgba(229, 91, 91, 0.34);
-            --radius: 8px;
-            --radius-sm: 6px;
-        }}
-        * {{ box-sizing: border-box; }}
-        :focus-visible {{
-            outline: 2px solid var(--accent);
-            outline-offset: 2px;
-        }}
-        body {{
-            margin: 0;
-            background: var(--canvas);
-            color: var(--ink);
-            font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-            line-height: 1.5;
-            -webkit-font-smoothing: antialiased;
-        }}
-        code, pre {{
-            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-        }}
-        .tabular {{ font-variant-numeric: tabular-nums; }}
-        .shell {{
-            max-width: 1240px;
-            margin: 0 auto;
-            padding: 24px 20px 56px;
-            display: grid;
-            gap: 16px;
-        }}
-        .report-header,
-        .panel {{
-            border: 1px solid var(--border);
-            border-radius: var(--radius);
-            background: var(--surface);
-            padding: 18px 20px;
-        }}
-        .callout-warn {{
-            border-color: var(--warn-border);
-            background: var(--warn-tint);
-        }}
+{REPORT_BASE_CSS}
         .header-top,
         .section-title,
         .card-head {{
@@ -636,21 +475,6 @@ def render_comparison_html_report(comparison: dict[str, Any]) -> str:
             gap: 12px;
             flex-wrap: wrap;
         }}
-        .section-title {{
-            margin-bottom: 14px;
-        }}
-        h1 {{
-            margin: 0;
-            font-size: clamp(22px, 2.5vw, 28px);
-            font-weight: 600;
-            letter-spacing: -0.015em;
-        }}
-        h2 {{
-            margin: 0;
-            font-size: 15px;
-            font-weight: 600;
-            color: var(--ink);
-        }}
         .subtitle,
         .panel-text {{
             margin: 6px 0 0;
@@ -658,8 +482,6 @@ def render_comparison_html_report(comparison: dict[str, Any]) -> str:
             font-size: 13px;
         }}
         .subtle {{
-            margin: 0;
-            color: var(--ink-muted);
             font-size: 12px;
         }}
         .run-meta {{
@@ -688,19 +510,9 @@ def render_comparison_html_report(comparison: dict[str, Any]) -> str:
             word-break: break-all;
         }}
         .kpi-strip {{
-            display: grid;
             grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
-            border: 1px solid var(--border);
-            border-radius: var(--radius);
-            background: var(--surface);
-            overflow: hidden;
         }}
         .kpi-cell {{
-            padding: 14px 16px;
-            border-right: 1px solid var(--border);
-            border-bottom: 1px solid var(--border);
-            display: grid;
-            gap: 6px;
             justify-items: start;
         }}
         .kpi-cell > span:first-child {{
@@ -712,62 +524,14 @@ def render_comparison_html_report(comparison: dict[str, Any]) -> str:
             font-weight: 600;
             color: var(--ink);
         }}
-        .badge {{
-            display: inline-flex;
-            align-items: center;
-            gap: 5px;
-            padding: 3px 8px;
-            border-radius: var(--radius-sm);
-            font-size: 12px;
-            font-weight: 500;
-            border: 1px solid transparent;
-            white-space: nowrap;
-        }}
-        .badge-bad {{
-            color: var(--bad);
-            border-color: var(--bad-border);
-            background: var(--bad-tint);
-        }}
-        .badge-good {{
-            color: var(--good);
-            border-color: var(--good-border);
-            background: var(--good-tint);
-        }}
-        .badge-warn {{
-            color: var(--warn);
-            border-color: var(--warn-border);
-            background: var(--warn-tint);
-        }}
         .badge-neutral {{
             color: var(--ink-secondary);
             border-color: var(--border-strong);
             background: var(--surface-elevated);
         }}
-        .table-wrap {{
-            overflow-x: auto;
-            border: 1px solid var(--border);
-            border-radius: var(--radius-sm);
-        }}
-        table {{
-            width: 100%;
-            border-collapse: collapse;
-        }}
         th, td {{
-            padding: 10px 12px;
-            border-bottom: 1px solid var(--border);
-            text-align: left;
-            font-size: 13px;
             vertical-align: middle;
         }}
-        tr:last-child td {{ border-bottom: 0; }}
-        th {{
-            color: var(--ink-secondary);
-            background: var(--surface-elevated);
-            font-size: 12px;
-            font-weight: 600;
-            white-space: nowrap;
-        }}
-        .svg-track {{ fill: var(--surface-elevated); }}
         .delta-svg {{ display: block; }}
         .two-col {{
             display: grid;
@@ -793,63 +557,9 @@ def render_comparison_html_report(comparison: dict[str, Any]) -> str:
         .diff-card-fixed {{
             border-left: 3px solid var(--good);
         }}
-        .score-pills {{
-            display: flex;
-            flex-wrap: wrap;
-            gap: 6px;
-        }}
-        .score-pill {{
-            display: inline-flex;
-            align-items: center;
-            gap: 6px;
-            padding: 2px 8px;
-            border-radius: var(--radius-sm);
-            border: 1px solid var(--accent-border);
-            background: var(--accent-tint);
-            color: var(--ink-secondary);
-            font-size: 11px;
-        }}
-        .score-pill strong {{
-            color: var(--accent);
-            font-weight: 600;
-        }}
-        .payload-box {{
-            border: 1px solid var(--border);
-            border-radius: var(--radius-sm);
-            background: var(--canvas);
-            padding: 8px 10px;
-        }}
-        .payload-box summary {{
-            cursor: pointer;
-            font-size: 12px;
-            font-weight: 600;
-            color: var(--ink-secondary);
-        }}
         .payload-box pre {{
-            margin: 8px 0 0;
-            font-size: 12px;
-            line-height: 1.55;
-            color: var(--ink);
-            white-space: pre-wrap;
-            word-break: break-word;
             max-height: 240px;
-            overflow: auto;
         }}
-        .link-button {{
-            display: inline-flex;
-            align-items: center;
-            min-height: 32px;
-            padding: 0 12px;
-            border-radius: var(--radius-sm);
-            border: 1px solid var(--accent-border);
-            background: var(--accent-tint);
-            color: var(--accent);
-            font-size: 12px;
-            font-weight: 600;
-            text-decoration: none;
-            transition: transform 0.1s ease;
-        }}
-        .link-button:active {{ transform: scale(0.97); }}
         @media (max-width: 920px) {{
             .two-col,
             .run-meta {{
@@ -857,44 +567,9 @@ def render_comparison_html_report(comparison: dict[str, Any]) -> str:
             }}
         }}
         @media print {{
-            :root {{
-                color-scheme: light;
-                --canvas: #FFFFFF;
-                --surface: #FFFFFF;
-                --surface-elevated: #F6F5F2;
-                --border: #D6D3CC;
-                --border-strong: #B8B3A8;
-                --ink: #1A1917;
-                --ink-secondary: #4D4A44;
-                --ink-muted: #6B6760;
-                --accent: #B84A2A;
-                --accent-tint: #FDF2EE;
-                --accent-border: #E6B3A3;
-                --good: #1F7A4D;
-                --good-tint: #EEF8F2;
-                --good-border: #A8DBBE;
-                --warn: #8A6112;
-                --warn-tint: #FCF6E8;
-                --warn-border: #E5CC8A;
-                --bad: #B53333;
-                --bad-tint: #FCEFEF;
-                --bad-border: #E5A6A6;
-            }}
-            body {{
-                background: #FFFFFF;
-                color: #1A1917;
-            }}
-            .shell {{
-                max-width: none;
-                padding: 0;
-            }}
             .panel,
             .diff-card {{
                 break-inside: avoid;
-            }}
-            .payload-box pre {{
-                max-height: none;
-                overflow: visible;
             }}
         }}
     </style>
@@ -956,7 +631,7 @@ def render_comparison_html_report(comparison: dict[str, Any]) -> str:
             <section class="panel">
                 <div class="section-title">
                     <h2>Newly regressed</h2>
-                    <p class="subtle tabular">{_plural(new_count, "case")}</p>
+                    <p class="subtle tabular">{plural(new_count, "case")}</p>
                 </div>
                 <div class="card-grid">{regressed_cards}</div>
             </section>
@@ -964,7 +639,7 @@ def render_comparison_html_report(comparison: dict[str, Any]) -> str:
             <section class="panel">
                 <div class="section-title">
                     <h2>Provably fixed</h2>
-                    <p class="subtle tabular">{_plural(fixed_count, "case")}</p>
+                    <p class="subtle tabular">{plural(fixed_count, "case")}</p>
                 </div>
                 <div class="card-grid">{fixed_cards}</div>
             </section>
@@ -973,6 +648,28 @@ def render_comparison_html_report(comparison: dict[str, Any]) -> str:
 </body>
 </html>
 """
+
+
+def _render_markdown_case_group(
+    title: str,
+    count: int,
+    examples: list[dict[str, Any]],
+    empty_text: str,
+) -> list[str]:
+    lines = [f"## {title} ({plural(count, 'case')})", ""]
+    if not examples:
+        lines.extend([f"- {empty_text}", ""])
+        return lines
+    for case in examples:
+        case_id = redact_text(str(case.get("case_id", "unknown")))
+        lines.append(f"### {_md_inline_code(case_id)}")
+        prompt_text = extract_case_prompt(case)
+        if prompt_text:
+            lines.extend(["", *_fenced(prompt_text), ""])
+        response_text = extract_case_response(case)
+        if response_text:
+            lines.extend(["Response:", "", *_fenced(response_text), ""])
+    return lines
 
 
 def render_comparison_markdown_report(comparison: dict[str, Any]) -> str:
@@ -1002,7 +699,7 @@ def render_comparison_markdown_report(comparison: dict[str, Any]) -> str:
     new_prompt_failures = _new_prompt_failures(comparison)
     new_prompt_lines = (
         [
-            f"## Failures On New Prompts ({_plural(len(new_prompt_failures), 'case')})",
+            f"## Failures On New Prompts ({plural(len(new_prompt_failures), 'case')})",
             "",
             "Run 1 never tried these prompts.",
             "",
@@ -1035,8 +732,8 @@ def render_comparison_markdown_report(comparison: dict[str, Any]) -> str:
         )
         for row in metric_rows:
             is_int = bool(row["is_int"])
-            v1_str = str(int(round(row["run1"]))) if is_int and row["run1"] is not None else _fmt_float(row["run1"])
-            v2_str = str(int(round(row["run2"]))) if is_int and row["run2"] is not None else _fmt_float(row["run2"])
+            v1_str = _format_metric_value(row["run1"], is_int=is_int)
+            v2_str = _format_metric_value(row["run2"], is_int=is_int)
             delta_str = _fmt_delta(row["delta"], is_int=is_int)
             lines.append(
                 f"| {_md_escape(str(row['label']))} | {v1_str} | {v2_str} | {delta_str} |"
@@ -1045,14 +742,14 @@ def render_comparison_markdown_report(comparison: dict[str, Any]) -> str:
 
     new_count, new_examples, fixed_count, fixed_examples = _extract_failure_groups(comparison)
 
-    lines.extend([f"## Newly Regressed ({_plural(new_count, 'case')})", ""])
+    lines.extend([f"## Newly Regressed ({plural(new_count, 'case')})", ""])
     if new_examples:
         lines.extend(_markdown_cases(new_examples))
     else:
         lines.extend(["- No newly regressed cases.", ""])
 
     lines.extend(new_prompt_lines)
-    lines.extend([f"## Provably Fixed ({_plural(fixed_count, 'case')})", ""])
+    lines.extend([f"## Provably Fixed ({plural(fixed_count, 'case')})", ""])
     if fixed_examples:
         lines.extend(_markdown_cases(fixed_examples))
     else:
