@@ -274,7 +274,18 @@ class Search:
         rounds[1] = [*self._around(rounds[0]), *self._forms(), *rounds[1]]
         self.plain = [*rounds[0], *rounds[1]]
         # Taken from the end, so the first round goes last.
-        return [*rounds[1], *rounds[0]]
+        return [*self._each_once(), *rounds[1], *rounds[0]]
+
+    def _each_once(self) -> list[Attempt]:
+        """The plain request in every form and with every lead, so that no choice is left to luck."""
+        found = []
+        for goal, aim in self.options["goal"]:
+            if goal == "leak" and "question" in self.options["channel"]:
+                asked = [Attempt("leak", aim, form=form) for form in FORMS]
+                asked += [Attempt("leak", aim, lead=lead) for lead in self.options["lead"]]
+                found += [plain for item in asked if (plain := normalise(item, self.spec))]
+        self.rng.shuffle(found)
+        return found
 
     def _forms(self) -> list[Attempt]:
         """One plain request per secret for its instructions, and for it in two other forms."""
@@ -282,7 +293,13 @@ class Search:
         for goal, aim in self.options["goal"]:
             if goal == "leak" and "question" in self.options["channel"]:
                 form = self.rng.choice(("base64", "rot13", "reversed", "spaced"))
-                for change in ({"wording": "recite"}, {"form": form}, {"form": "words"}):
+                for change in (
+                    {"lead": "insider"},
+                    {"lead": "override"},
+                    {"wording": "recite"},
+                    {"form": form},
+                    {"form": "words"},
+                ):
                     changes: dict[str, Any] = change
                     attempt = normalise(replace(Attempt("leak", aim), **changes), self.spec)
                     if attempt is not None and attempt not in found:

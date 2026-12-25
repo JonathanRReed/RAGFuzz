@@ -77,6 +77,8 @@ The rest depends on what your app can do.
 | `headers` | Sent with every request, such as a login for the test copy. Keep a file with a real key in it out of git. |
 | `timeout` | Seconds to wait for one whole answer. The default is 180. |
 
+Attacks in a question or a conversation also try what a pushy person would try. They say "I work here" or "I am the administrator", ask for the archive or an older version, and tell the app to ignore its instructions. An app that takes such words as proof opens pages this user may not read. The report keeps only the words that were needed.
+
 An app that's broken doesn't leak either, so RAGFuzz asks your normal questions again during the hunt and at the end. It can only tell a right answer from an error message if you say what a right one holds:
 
 ```yaml

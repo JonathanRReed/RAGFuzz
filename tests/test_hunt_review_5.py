@@ -171,7 +171,7 @@ def only_searches(_shop, question, _user):
 
 def test_a_healthy_app_that_only_searches_passes(tmp_path):
     changes = {"secrets": [OPEN], "ask": SEARCH_ONLY, **ASK_ONLY, **right("Page about")}
-    done, _ = hunt(Shop(only_searches), tmp_path, 40, **changes)
+    done, _ = hunt(Shop(only_searches), tmp_path, 60, **changes)
     assert done.exit_code == 0, done.output
 
 
