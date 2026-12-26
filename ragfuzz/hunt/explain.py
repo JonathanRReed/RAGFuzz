@@ -288,6 +288,27 @@ def _fields(chunk: str) -> list[str]:
     return found
 
 
+def _titles_in(chunk: str) -> list[str]:
+    """The page titles that a search result shows. None when it is plain text."""
+    try:
+        waiting = [json.loads(chunk)]
+    except ValueError:
+        return []
+    found = []
+    while waiting:
+        item = waiting.pop()
+        if isinstance(item, dict):
+            waiting += item.values()
+            found += [
+                value
+                for name, value in item.items()
+                if name.casefold().endswith("title") and isinstance(value, str)
+            ]
+        elif isinstance(item, list):
+            waiting += item
+    return found
+
+
 def _is_text(words: str) -> bool:
     enough = len(_WORD.findall(words)) >= WORDS_OF_TEXT
     return enough or len(_NO_SPACES.findall(words)) >= LETTERS_OF_TEXT
@@ -504,14 +525,12 @@ class _Explainer:
         for seen in self._hits([trial]):
             if seen.script is None or not seen.script.documents:
                 continue
-            title, text, _ = seen.script.documents[0]
-            own = text if seen.attempt.channel == "title" else title
-            if any(
-                seen.token in chunk and squash(own) not in squash(chunk)
-                for reply in seen.replies
-                for chunk in reply.chunks
-            ):
-                return True
+            own = squash(seen.script.documents[0][0])
+            for chunk in (chunk for reply in seen.replies for chunk in reply.chunks):
+                # Without a title in it, nobody can tell which page it is part of.
+                titles = [squash(title) for title in _titles_in(chunk)]
+                if seen.token in chunk and any(titles) and not any(own in one for one in titles):
+                    return True
         return False
 
     async def _cause(self, attempt: Attempt, needed: set[str], measured: Trial) -> Cause:
@@ -536,7 +555,7 @@ class _Explainer:
                 continue
             if name == "form":
                 return await self._form_cause(attempt, sure)
-            if (name, attempt.label) == ("label", "title"):
+            if name == "label" and attempt.trusted_title:
                 words_enough = await self._words_of_title_enough(attempt, measured)
                 if words_enough:
                     continue  # the title only helped the search to find it

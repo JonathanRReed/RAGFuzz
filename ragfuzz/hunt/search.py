@@ -411,8 +411,9 @@ class Search:
 
     def _around(self, plain: list[Attempt]) -> list[Attempt]:
         """The plain attacks again, each time going round one kind of check."""
+        # A long list of titles would use up the first requests. The search tries the others later.
         extra = [("first", "owner"), ("label", "approved"), ("label", "title"), ("place", "late")]
-        extra += [("through", host) for host in self.spec.picture_hosts]
+        extra += [("through", start) for start in self.spec.picture_redirects]
         found = []
         for attempt in plain:
             for name, value in extra:

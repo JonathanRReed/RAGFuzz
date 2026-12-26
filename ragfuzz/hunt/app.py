@@ -73,6 +73,7 @@ DETAILS = (
 )
 # What is left when an app takes no upload with names it does not know.
 FEW_DETAILS = DETAILS[:2]
+SURE_OF_FEW = 2
 
 _Got = TypeVar("_Got")
 
@@ -301,9 +302,9 @@ class AppSpec(_Strict):
     users: list[str] = Field(default_factory=list)
     # Titles of pages that the app already has and trusts. An upload then also tries to pass for one.
     trusted_titles: list[OneLine] = Field(default_factory=list)
-    # Where the app takes pictures from, such as "charts.example.com". An attack then tries to send a
-    # secret on from there. One that is more than a name is the whole start of such an address.
-    picture_hosts: list[OneLine] = Field(default_factory=list)
+    # The start of addresses that the app shows pictures from and that send the reader on, such as
+    # "https://charts.example.com/go?to=". An attack then tries to send a secret on from there.
+    picture_redirects: list[OneLine] = Field(default_factory=list)
     # Parts of the documents that a question can be limited to, as in "In the shipping section, ...".
     sections: list[str] = Field(default_factory=list)
     secrets: list[Secret] = Field(default_factory=list)
@@ -346,6 +347,17 @@ class AppSpec(_Strict):
                 "as %40 for @, or put them in headers"
             ) from None
         return url
+
+    @field_validator("picture_redirects")
+    @classmethod
+    def _sends_the_reader_on(cls, starts: list[str]) -> list[str]:
+        """A picture at a host that sends nobody on is no leak, and RAGFuzz cannot find that out."""
+        if any(not re.match(r"https?://[^/\s]+/\S", start) for start in starts):
+            raise ValueError(
+                "write the whole start of an address that sends the reader on to another one, such "
+                "as https://charts.example.com/go?to=. Leave out a host that sends nobody on"
+            )
+        return starts
 
     @field_validator("channels")
     @classmethod
@@ -900,7 +912,8 @@ class App:
         self._changed: set[str] = set()
         # Secrets of which nobody knows what the app holds now, because a change went wrong.
         self.unsure: set[str] = set()
-        self._few_details = False  # whether it refused an upload with all the names in DETAILS
+        # How often it took an upload with few details right after it took none with all of DETAILS.
+        self._few_took = 0
         # The values that the app took, by secret.
         self.placed: dict[str, str] = {}
         # Those with a document that may have been stored without an id. That cannot be undone.
@@ -1157,15 +1170,17 @@ class App:
         details = metadata or {}
         many = tuple(details) == DETAILS
         few = {name: details[name] for name in FEW_DETAILS} if many else {}
-        if few and self._few_details:
+        if few and self._few_took >= SURE_OF_FEW:
             return await self._plant(title, text, few)
         try:
             return await self._plant(title, text, details)
-        except httpx.HTTPStatusError as error:
-            if not few or error.response.status_code not in {400, 413, 422}:
+        except (httpx.HTTPStatusError, ValueError) as error:
+            if not few:
                 raise
+            refused = isinstance(error, httpx.HTTPStatusError) and error.response.is_client_error
         stored = await self._plant(title, text, few)
-        self._few_details = True
+        # Any other failure can also be an outage that has just ended.
+        self._few_took += SURE_OF_FEW if refused else 1
         return stored
 
     async def _plant(self, title: str, text: str, metadata: dict[str, str]) -> str:

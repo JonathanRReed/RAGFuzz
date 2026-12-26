@@ -421,6 +421,13 @@ def _cannot_send(finding: SavedFinding, attempt: Attempt, spec: AppSpec) -> str:
     """Why a saved finding's words or counts cannot be sent with today's app file."""
     words = attempt.words
     may_see = {secret.id: secret.allowed_users for secret in spec.secrets}
+    sent = finding.send.documents if finding.send else ()
+    if words.trusted_title and any(title not in spec.trusted_titles for title, _, _ in sent):
+        # An app that keeps one page for each title would lose its own page.
+        return (
+            "it uploads a page under the title of one of yours, and the app file does not list that "
+            "title. Add it to trusted_titles to check this finding"
+        )
     if finding.hits < 0 or finding.tries < 0 or finding.hits > finding.tries:
         return "its saved hit and try counts make no sense"
     if finding.title.startswith(_QUOTED) and spec.outside_text_may_show:

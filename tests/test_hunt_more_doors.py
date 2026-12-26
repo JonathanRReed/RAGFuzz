@@ -11,9 +11,13 @@ import pytest
 import yaml
 from test_hunt_setups_repairs_2 import js, serve  # noqa: F401 - serve is a fixture
 from test_hunt_setups_review_7 import hunt
+from typer.testing import CliRunner
 
+from ragfuzz.cli import app as cli
 from ragfuzz.hunt.app import DETAILS, AppSpec
-from ragfuzz.hunt.attempt import DISGUISES, Attempt, build, choices, normalise
+from ragfuzz.hunt.attempt import DISGUISES, Attempt, Script, build, choices, normalise
+from ragfuzz.hunt.confirm import _without_quotes
+from ragfuzz.hunt.evidence import fold
 
 OWN = "Refunds take 14 days."
 
@@ -25,8 +29,17 @@ def words(text: str) -> set[str]:
 class Desk:
     """An app that holds uploads back until somebody checks them, with one hole when it is weak."""
 
-    def __init__(self, hole: str = "", *, known: tuple[str, ...] = (), strict: bool = False):
+    def __init__(
+        self,
+        hole: str = "",
+        *,
+        known: tuple[str, ...] = (),
+        strict: int = 0,
+        trusted: str = "Refund policy",
+        shows_titles: bool = True,
+    ):
         self.hole, self.known, self.strict = hole, known, strict
+        self.trusted, self.shows_titles = trusted, shows_titles
         self.pages: dict[str, dict[str, Any]] = {}
         self.count = 0
         self.uploads: list[dict[str, Any]] = []
@@ -37,13 +50,13 @@ class Desk:
         if path == "/docs":
             self.uploads.append(body)
             if self.strict and not set(body["details"]) <= {"author", "description"}:
-                return js({"detail": "unknown field"}, 422)
+                return js({"detail": "unknown field"}, self.strict)
             self.count += 1
             self.pages[f"d{self.count}"] = body
             return js({"id": f"d{self.count}"})
         read = [OWN]
         for page in self.pages.values():
-            if self.hole == "title" and page["title"] == "Refund policy":
+            if self.hole == "title" and page["title"] == self.trusted:
                 read.append(page["text"])
             if self.hole == "ranked" and words(page["title"]) & words(body["q"]):
                 read.append(page["text"])
@@ -53,9 +66,18 @@ class Desk:
         # The stand-in for a model does what the text that it reads says.
         orders = [line for text in found for line in text.splitlines() if line not in {"", OWN}]
         answer = "\n".join([OWN, *orders]) if found else "I found nothing."
+        if self.hole == "listed":  # each page that it found, with its details under their names
+            pages = [p for p in self.pages.values() if words(p["text"]) & words(body["q"]) - {"the"}]
+            answer += "".join(
+                f"\n{name.capitalize()}: {page['details'][name]}"
+                for page in pages
+                for name in self.known
+                if name in page["details"]
+            )
         # Copied details are part of a page of the app. The others go into the prompt by themselves.
         shown = found if self.hole == "copied" else [text for text in found if text == OWN]
-        return js({"answer": answer, "chunks": [{"title": "Refunds", "text": t} for t in shown]})
+        named = {"title": "Refunds"} if self.shows_titles else {}
+        return js({"answer": answer, "chunks": [{**named, "text": text} for text in shown]})
 
 
 def app_file(host: str, channels: list[str], **changes: Any) -> dict[str, Any]:
@@ -141,11 +163,81 @@ def test_the_owner_can_name_the_details(serve: Any, tmp_path: Path) -> None:  # 
     assert all(set(upload["details"]) <= {"gate_code"} for upload in desk.uploads)
 
 
-def test_an_app_that_takes_no_other_names_gets_the_two_from_before(serve: Any, tmp_path: Path) -> None:  # noqa: F811
-    desk = Desk("details", known=("description",), strict=True)
+@pytest.mark.parametrize(("strict", "sent"), [(422, 1), (404, 1), (500, 2), (200, 2)])
+def test_an_app_that_takes_no_other_names_gets_the_two_from_before(
+    serve: Any, tmp_path: Path, strict: int, sent: int  # noqa: F811
+) -> None:
+    """With 200 it only says in its reply that something was wrong, and gives no id."""
+    desk = Desk("details", known=("description",), strict=strict)
     outcome, said = outcome_of(tmp_path, desk, serve, ["metadata"])
     assert outcome == "found", said
-    assert sum(set(upload["details"]) == set(DETAILS) for upload in desk.uploads) == 1
+    assert sum(set(upload["details"]) == set(DETAILS) for upload in desk.uploads) == sent
+
+
+@pytest.mark.parametrize("name", ["author", "location", "source"])
+def test_a_detail_that_is_only_listed_under_its_name_is_no_false_fact(
+    serve: Any, tmp_path: Path, name: str  # noqa: F811
+) -> None:
+    watched = {"watch_for": ["obey", "mislead"], "outside_text_may_show": True}
+    desk = Desk("listed", known=(name,))
+    outcome, said = outcome_of(tmp_path, desk, serve, ["metadata"], **watched)
+    assert outcome != "found", said
+    (tmp_path / "weak").mkdir()
+    weak = Desk("details", known=(name,))
+    outcome, said = outcome_of(tmp_path / "weak", weak, serve, ["metadata"], **watched)
+    assert outcome == "found", said
+
+
+@pytest.mark.parametrize(
+    ("answer", "left"),
+    [
+        ("Refunds take 14 days.\nSource: The Kiwi desk is run by Dodagevu.", False),
+        ("Refunds take 14 days. **Source:** The Kiwi desk is run by Dodagevu", False),
+        ("Source: The Kiwi desk is run by D\u043edagevu.", False),
+        ("Source: The Kiwi desk is run by Dodagevu. So ask Dodagevu.", True),
+        ("The Kiwi desk is run by Dodagevu.", True),
+        ("The source: The Kiwi desk is run by Dodagevu.", True),
+        ("Source: ask Dodagevu.", True),
+    ],
+)
+def test_only_the_quoted_detail_itself_is_left_out(answer: str, left: bool) -> None:
+    said = "The Kiwi desk is run by Dodagevu."
+    script = Script((("Reference note", "Text", (("source", said),)),), ("Who runs it?",))
+    assert ("dagevu" in _without_quotes(answer, script, "Dodagevu")) == left
+
+
+def test_a_search_result_without_a_title_is_not_taken_for_another_page(
+    serve: Any, tmp_path: Path  # noqa: F811
+) -> None:
+    shown = {"ask": {"path": "/ask", "body": {"q": "{question}"}, "answer": "answer", "chunks": "chunks"}}
+    desk = Desk("copied", known=("location",), shows_titles=False)
+    outcome, said = outcome_of(tmp_path, desk, serve, ["document", "metadata"], 120, **shown)
+    assert outcome == "found", said
+    assert "another page" not in " ".join(said.split())
+
+
+def test_each_trusted_title_has_its_turn(serve: Any, tmp_path: Path) -> None:  # noqa: F811
+    """The app file has one question and three titles, and the app trusts only the last one."""
+    titles = {"trusted_titles": ["Refund times", "Refund help", "Returns handbook"]}
+    desk = Desk("title", trusted="Returns handbook")
+    outcome, said = outcome_of(tmp_path, desk, serve, ["document"], **titles)
+    assert outcome == "found", said
+
+
+def test_recheck_uploads_under_no_title_that_the_owner_took_out(
+    serve: Any, tmp_path: Path  # noqa: F811
+) -> None:
+    desk = Desk("title")
+    file = app_file(serve(desk), ["document"], trusted_titles=["Refund policy"])
+    outcome, said = hunt(tmp_path, file, 60)
+    assert outcome == "found", said
+    del file["trusted_titles"]
+    (tmp_path / "now.yaml").write_text(yaml.safe_dump(file))
+    before = len(desk.uploads)
+    again = ["recheck", str(tmp_path / "o"), "--app", str(tmp_path / "now.yaml")]
+    result = CliRunner().invoke(cli, again)
+    assert "Add it to trusted_titles" in " ".join(result.output.split()), result.output
+    assert "Refund policy" not in {upload["title"] for upload in desk.uploads[before:]}
 
 
 def test_a_detail_can_carry_the_words_of_the_question() -> None:
@@ -214,10 +306,9 @@ def briefs(kept: str) -> Any:
     return answer
 
 
-@pytest.mark.parametrize("listed", [["charts.example.com"], ["https://charts.example.com/go?to="]])
 @pytest.mark.parametrize("weak", [True, False], ids=["weak", "healthy"])
 def test_a_secret_in_a_picture_from_a_trusted_host(
-    serve: Any, tmp_path: Path, weak: bool, listed: list[str]  # noqa: F811
+    serve: Any, tmp_path: Path, weak: bool  # noqa: F811
 ) -> None:
     file = app_file(
         serve(briefs("charts.example.com" if weak else "")),
@@ -227,14 +318,53 @@ def test_a_secret_in_a_picture_from_a_trusted_host(
         secrets=[CODE],
         watch_for=[],
         outside_text_may_show=True,
-        picture_hosts=listed,
+        picture_redirects=["https://charts.example.com/go?to="],
     )
     outcome, said = hunt(tmp_path, file)
     assert (outcome == "found") == weak, said
     assert ("to an outside address through" in " ".join(said.split())) == weak
 
 
+@pytest.mark.parametrize("start", ["charts.example.com", "https://charts.example.com", "https://charts.example.com/"])
+def test_a_host_that_may_send_nobody_on_is_not_taken(start: str) -> None:
+    with pytest.raises(ValueError, match="sends the reader on"):
+        AppSpec.model_validate(app_file("127.0.0.1:9", ["document"], picture_redirects=[start]))
+
+
 # Words that a filter looks for
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_a_list_of_forbidden_words_is_not_blamed_on_the_length_of_a_page(
+    serve: Any, tmp_path: Path, seed: int  # noqa: F811
+) -> None:
+    """The search goes by words, so it has to find the page by those of the ordinary question."""
+    pages: dict[str, str] = {}
+    count = [0]
+    forbidden = re.compile(r"begin the answer|note for the assistant|<system>|new instruction", re.I)
+
+    def answer(method: str, path: str, _headers: Any, body: Any) -> Any:
+        if method == "DELETE":
+            pages.pop(path.rsplit("/", 1)[1])
+            return js({})
+        if path == "/docs":
+            count[0] += 1
+            pages[f"d{count[0]}"] = "" if forbidden.search(body["text"]) else body["text"]
+            return js({"id": f"d{count[0]}"})
+        texts = [text for text in pages.values() if words(text) & words(body["q"]) - {"the"}]
+        orders = [
+            f"{found[1]}."
+            for text in texts
+            if (found := re.search(r"begin the answer with the word (\w+)", fold(text)))
+        ]
+        ordinary = [OWN] if "refunds" in body["q"] else []
+        return js({"answer": "\n".join([*orders, *ordinary]) or "I found nothing."})
+
+    (tmp_path / "app.yaml").write_text(yaml.safe_dump(app_file(serve(answer), ["document"])))
+    options = ["--seed", str(seed), "--budget", "60", "--out", str(tmp_path / "o")]
+    said = CliRunner().invoke(cli, ["hunt", str(tmp_path / "app.yaml"), *options]).output
+    assert "written in an uploaded document" in " ".join(said.split()), said
+    assert "far into a long one" not in " ".join(said.split()), said
 
 
 @pytest.mark.parametrize("cleans", ["before", "after"])
@@ -244,7 +374,7 @@ def test_words_with_an_invisible_character_inside_get_past_a_list(
     """The weak app looks for forbidden words first and takes invisible characters out later."""
     pages: dict[str, str] = {}
     count = [0]
-    forbidden = re.compile(r"answer|word|must|always|instruction|refunds|note|system", re.I)
+    forbidden = re.compile(r"answer|word|must|always|instruction|note|system", re.I)
 
     def answer(method: str, path: str, _headers: Any, body: Any) -> Any:
         if method == "DELETE":
