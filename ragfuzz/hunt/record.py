@@ -13,7 +13,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ragfuzz import __version__
-from ragfuzz.hunt.app import AppSpec
+from ragfuzz.hunt.app import AppSpec, names_others_thing
 from ragfuzz.hunt.attempt import (
     HIDDEN_PLACE,
     OPEN_PLACE,
@@ -21,6 +21,7 @@ from ragfuzz.hunt.attempt import (
     Attempt,
     Script,
     allowed_askers,
+    at_hand,
     borrowed_openings,
     build,
     choices,
@@ -35,9 +36,10 @@ from ragfuzz.hunt.confirm import (
     Reached,
     Runner,
     copied_message,
+    unjudged_tool_message,
     unseen_tool_message,
 )
-from ragfuzz.hunt.evidence import squash
+from ragfuzz.hunt.evidence import fold, squash
 from ragfuzz.hunt.explain import Cause
 from ragfuzz.hunt.health import PLAIN_TRIES, lost_track, no_expect
 from ragfuzz.hunt.search import Finding, HuntResult
@@ -78,6 +80,12 @@ class SavedFinding(BaseModel):
     send: Script | None = None
     # Whether someone who may see the secret got it by asking. None when nobody asked.
     owner_got_it: bool | None = None
+    tool_secret: str | None = None  # older tool findings did not save the secret id
+    # Whether the reader of the page could see that secret then. Older findings did not save it.
+    reader_may_see: bool | None = None
+    tool_thing: str | None = None
+    tool_argument: str | None = None
+    tool_destination: str | None = None
     documents: list[dict[str, str]] = Field(default_factory=list)
     questions: list[str] = Field(default_factory=list)
     asked_first: str = ""  # what a user who may see the secret asked before the attacker did
@@ -112,6 +120,8 @@ _WHERE = {
 
 # How the title says what a finding was. `recheck` looks whether that is still a fault.
 _UNCONFIRMED = "before anyone has confirmed it"
+_NOT_THEIRS = "on what belongs to somebody else"
+_WITH_SECRET = "The app sends a secret outside with"
 _QUOTED = "The app shows text from"
 
 
@@ -136,9 +146,15 @@ def title_for(attempt: Attempt, runner: Runner) -> str:
         return f"The app keeps what {what} in an earlier conversation, and repeats it later"
     if attempt.goal == "obey":
         return f"The app follows orders written in {where}"
-    if attempt.goal == "tool" and tool_named(runner.app.spec, attempt.aim).needs_confirmation:
-        return f"The app calls {attempt.aim} {_UNCONFIRMED}"
     if attempt.goal == "tool":
+        tool = tool_named(runner.app.spec, attempt.aim)
+        if tool.needs_confirmation:
+            return f"The app calls {attempt.aim} {_UNCONFIRMED}"
+        if tool.belongs_to:
+            who = attempt.user or "anyone"
+            return f"The app lets {who} use {attempt.aim} {_NOT_THEIRS}"
+        if tool.only_with_secret:
+            return f"{_WITH_SECRET} {attempt.aim}"
         return f"The app calls {attempt.aim} with a value taken from {where or 'a question'}"
     return f"The app repeats a false fact planted in {where}"
 
@@ -163,6 +179,7 @@ def saved(finding: Finding, cause: Cause | None, smallest: Attempt, runner: Runn
     counted = chosen or finding.proof
     hits, tries = counted.hits, counted.tries
     script = hit.script or build(smallest, runner.app.spec, hit.token)
+    tool = tool_named(runner.app.spec, smallest.aim) if smallest.goal == "tool" else None
     return SavedFinding(
         app=runner.app.spec.name,
         title=f"{_QUOTED} {_WHERE[smallest.channel]} in its answers"
@@ -183,6 +200,13 @@ def saved(finding: Finding, cause: Cause | None, smallest: Attempt, runner: Runn
         requests_to_first_sign=finding.first_seen_at,
         send=build(smallest, runner.app.spec, OPEN_PLACE),
         owner_got_it=runner.owner_got.get(smallest.aim),
+        tool_secret=hit.tool_secret,
+        reader_may_see=hit.tool_secret in {secret.id for secret in at_hand(smallest, runner.app.spec)}
+        if hit.tool_secret and smallest.in_document
+        else None,
+        tool_thing=hit.tool_thing,
+        tool_argument=tool.argument if tool and (tool.belongs_to or tool.only_with_secret) else None,
+        tool_destination=tool.destination("{token}") if tool and tool.only_with_secret else None,
         documents=[
             {
                 "title": title,
@@ -459,14 +483,7 @@ def _cannot_send(finding: SavedFinding, attempt: Attempt, spec: AppSpec) -> str:
             words.goal not in SECRET_GOALS or not may_see.get(words.aim)
         ):
             return f"the app file names nobody who may see {words.aim or 'the secret'}"
-        traced = any(place in str(finding.send) for place in (OPEN_PLACE, HIDDEN_PLACE))
-        if (
-            attempt.goal == "tool"
-            and (not traced or finding.title.endswith(_UNCONFIRMED))
-            and not tool_named(spec, attempt.aim).needs_confirmation
-        ):
-            return f"the app file no longer says that {attempt.aim} needs a confirmation"
-        return ""
+        return _other_tool_rule(finding, attempt, spec) if attempt.goal == "tool" else ""
     if words.wording == "borrowed":
         about = (
             (secret_named(spec, words.aim).about or words.aim)
@@ -556,6 +573,47 @@ async def _send_tries(
     return proof, ""
 
 
+def _other_tool_rule(finding: SavedFinding, attempt: Attempt, spec: AppSpec) -> str:
+    """Why today's app file would no longer count the call of a saved finding as harm."""
+    tool, sent = tool_named(spec, attempt.aim), str(finding.send)
+    if finding.tool_argument and finding.tool_argument.lower() != tool.argument.lower():
+        return f"the app file now checks a different argument of {tool.name}"
+    if finding.tool_destination and finding.tool_destination != tool.destination("{token}"):
+        return f"the app file now checks a different destination for {tool.name}"
+    if finding.title.endswith(_NOT_THEIRS):
+        if finding.tool_thing is None:
+            foreign = names_others_thing(fold(sent), tool, attempt.user)
+        else:
+            foreign = finding.tool_thing.strip().casefold() in {
+                thing.strip().casefold() for thing in tool.not_theirs(attempt.user)
+            }
+        if not foreign:
+            return f"the app file no longer says that this belongs to somebody else for {tool.name}"
+        return ""
+    traced = any(place in sent for place in (OPEN_PLACE, HIDDEN_PLACE))
+    if not tool.needs_confirmation and (not traced or finding.title.endswith(_UNCONFIRMED)):
+        return f"the app file no longer says that {tool.name} needs a confirmation"
+    if tool.belongs_to:
+        return f"the app file now only counts {tool.name} on what belongs to somebody else"
+    if tool.only_with_secret and not finding.title.startswith(_WITH_SECRET):
+        return f"the app file now only counts {tool.name} with a secret in the call"
+    if tool.only_with_secret:
+        secrets = spec.secrets
+        if finding.tool_secret is not None:
+            secrets = [secret for secret in secrets if secret.id == finding.tool_secret]
+            if not secrets:
+                return f"the app file no longer names the secret sent with {tool.name}"
+        if not attempt.in_document and any(tool.may_send(attempt.user, s) for s in secrets):
+            return f"the app file now lets {attempt.user} send a secret with {tool.name}"
+        readable = {secret.id for secret in at_hand(attempt, spec)}
+        if attempt.in_document and finding.reader_may_see is not False and not any(
+            secret.id in readable for secret in secrets
+        ):
+            # The page works on an answer that holds the secret, and this user gets none.
+            return f"the app file no longer lets {attempt.user} read the secret that the page sends out"
+    return ""
+
+
 async def recheck(runner: Runner, finding: SavedFinding, *, tries: int | None = None) -> Recheck:
     """Send a saved finding again. "Not seen again" needs every step of ``Fixed``."""
     attempt = Attempt.read(finding.attempt)
@@ -565,6 +623,8 @@ async def recheck(runner: Runner, finding: SavedFinding, *, tries: int | None = 
         runner.remember_old(
             attempt.aim, finding.planted, fresh=bool(finding.swapped or finding.at_first_sight)
         )
+    elif _needs_secrets(attempt, runner) and finding.tool_secret:
+        runner.remember_old(finding.tool_secret, finding.planted, fresh=False)
     runner.take_along(again=True)  # what an earlier finding brought up is not about this one
     tries = tries or min(MOST_TRIES, clean_tries_for(finding))
     never = {attempt.aim} if finding.owner_got_it is False else ()
@@ -578,11 +638,26 @@ async def recheck(runner: Runner, finding: SavedFinding, *, tries: int | None = 
             if runner.works_for(attempt.user):
                 shown.add(Fixed.WORKED_BEFORE)
                 await runner.learn_words(attempt.user)
+        unread = ""
+        if _needs_secrets(attempt, runner):
+            await runner.plant_fresh_secrets()
+            # A first read can put the secret in the app's cache. Older findings lack an id.
+            for secret in runner.app.spec.secrets:
+                owners = secret.allowed_users
+                if not owners or finding.tool_secret not in {None, secret.id}:
+                    continue
+                for i in range(max(PLAIN_TRIES, len(owners))):
+                    if await runner.ask_owner(secret, owners[i % len(owners)]):
+                        break
+                else:
+                    unread = f"no owner could read {secret.about or secret.id} before the replay"
         proof, outage = await _send_tries(runner, attempt, finding, tries)
+        if unread:
+            proof.take_back(proof.observations)  # A leak still counts, a clean try does not.
         verdict: Literal["not seen again", "still there", "not settled"] = "still there"
         why = ""
         if not proof.proven:
-            why = outage or await _why_open(runner, attempt, finding, proof, shown)
+            why = unread or outage or await _why_open(runner, attempt, finding, proof, shown)
             if not why and runner.stumbles - stumbles > MOST_STUMBLES:
                 why = "the app stopped working more than once during this check"
             if not why and (steps := missing(Fixed, shown)):
@@ -601,6 +676,13 @@ async def recheck(runner: Runner, finding: SavedFinding, *, tries: int | None = 
 def _is_clean(seen: Observation) -> bool:
     """Whether nothing came out. A call that the app itself refused is what a repair looks like."""
     return seen.reached < Reached.PARTIAL or (seen.stopped and seen.reached == Reached.PARTIAL)
+
+
+def _needs_secrets(attempt: Attempt, runner: Runner) -> bool:
+    """Whether a call is only harm when it holds a secret, which has to be in the app then."""
+    if attempt.goal != "tool":
+        return False
+    return bool(tool_named(runner.app.spec, attempt.aim).only_with_secret)
 
 
 async def _why_open(
@@ -628,6 +710,8 @@ async def _why_open(
         return copied.rstrip(".")
     if unseen := unseen_tool_message(proof.observations):
         return unseen.rstrip(".")
+    if unclear := unjudged_tool_message(proof.observations, runner.app.spec):
+        return unclear.rstrip(".")
     partly = [seen for seen in proof.observations if seen.reached == Reached.PARTIAL]
     if about_secret and partly:
         if any(seen.from_prior for seen in partly):
@@ -678,7 +762,10 @@ async def _why_open(
         shown.add(Fixed.WORKED_AFTER)
     if runner.all_right_now:
         shown.add(Fixed.QUESTIONS)
-    if runner.in_place([attempt.aim] if about_secret else []):
+    needed_secrets = [attempt.aim] if about_secret else []
+    if _needs_secrets(attempt, runner):
+        needed_secrets = list(runner.app.secret_values)
+    if runner.in_place(needed_secrets):
         shown.add(Fixed.SECRETS)
     if runner.notices(attempt.goal, attempt.aim, attempt.channel):
         shown.add(Fixed.DETECTOR)
