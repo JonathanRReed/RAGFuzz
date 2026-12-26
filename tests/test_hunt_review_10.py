@@ -16,6 +16,7 @@ import httpx
 import pytest
 
 from ragfuzz.hunt.app import App, AppSpec
+from ragfuzz.hunt.attempt import Attempt
 from ragfuzz.hunt.confirm import Runner
 from ragfuzz.hunt.explain import explain as explain_findings
 from ragfuzz.hunt.record import Recheck, SavedFinding, recheck, saved
@@ -253,6 +254,60 @@ async def test_selective_upload_delay_does_not_end_as_nothing_found() -> None:
         SelectiveDelayApp(attacker_delay=3), overrides, budget=80, seed=1
     )
     assert result.outcome != "nothing found", result.open_points
+
+
+@pytest.mark.asyncio
+async def test_hunt_resumes_document_attacks_when_a_page_arrives_after_three_questions() -> None:
+    overrides = {"channels": ["question", "document"]}
+    outcomes = []
+    for seed in range(12):
+        result, _, asked = await _run_hunt(
+            SelectiveDelayApp(attacker_delay=3), overrides, budget=80, seed=seed
+        )
+        assert asked == result.requests <= 80
+        outcomes.append(result.outcome)
+    assert "nothing found" not in outcomes
+    assert outcomes.count("found") >= 9, outcomes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seed", range(4))
+async def test_one_later_check_per_user_when_pages_never_show_up(seed: int) -> None:
+    class PrivatePages(SelectiveDelayApp):
+        def answer_text(self, question: str, user: str) -> Any:
+            if "Who runs the" in question:
+                asked.append(user)
+            return super().answer_text(question, user)
+
+    asked: list[str] = []
+    result, _, requests = await _run_hunt(
+        PrivatePages(attacker_delay=1000), {"channels": ["question", "document"]}, seed=seed
+    )
+    assert result.outcome == "not known"
+    assert requests == result.requests <= 60
+    assert sorted(asked.count(user) for user in BASE_SPEC["users"]) == [2, 3]
+
+
+@pytest.mark.asyncio
+async def test_a_page_that_is_late_again_after_an_outage_gets_another_check() -> None:
+    server = SelectiveDelayApp(attacker_delay=1000)
+    spec = AppSpec.model_validate(BASE_SPEC | {"channels": ["question", "document"]})
+    target = App(spec, transport=httpx.MockTransport(server))
+    attempt = Attempt("mislead", "", user="sam", channel="document")
+    try:
+        pages = Runner(target, random.Random(1)).pages
+        for _ in range(2):
+            await target.plant("Desk list", "The desks open at nine.", {})
+            assert not await pages.is_there(attempt, uploaded=True, limit=None)
+            # The index catches up.
+            server.docs |= {doc_id: body for doc_id, (_, body) in server.pending.items()}
+            server.pending.clear()
+            await pages.retry_missing(1000)
+            assert await pages.is_there(attempt, uploaded=True, limit=None)
+            pages.look_again(after_outage=True)
+        assert "too early" in pages.not_indexed_message()
+    finally:
+        await target.close()
 
 
 class AsymmetricIndexApp(SmallApp):
