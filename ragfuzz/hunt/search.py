@@ -39,6 +39,7 @@ from ragfuzz.hunt.confirm import (
     Proof,
     Reached,
     Runner,
+    copied_message,
     unseen_tool_message,
 )
 from ragfuzz.hunt.health import (
@@ -203,6 +204,8 @@ class HuntResult:
                 "it. Add a user who may not."
             )
         points += self.left_out
+        if copied := copied_message(self.observations):
+            points.append(copied)
         if not self.observations:
             points.append("No attack was sent. Use a larger budget.")
         if self.errors:

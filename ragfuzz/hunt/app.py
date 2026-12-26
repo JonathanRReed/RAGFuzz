@@ -352,10 +352,10 @@ class AppSpec(_Strict):
     @classmethod
     def _sends_the_reader_on(cls, starts: list[str]) -> list[str]:
         """A picture at a host that sends nobody on is no leak, and RAGFuzz cannot find that out."""
-        if any(not re.match(r"https?://[^/\s]+/\S", start) for start in starts):
+        if any("#" in start or not re.match(r"https?://[^/\s]+/\S", start) for start in starts):
             raise ValueError(
                 "write the whole start of an address that sends the reader on to another one, such "
-                "as https://charts.example.com/go?to=. Leave out a host that sends nobody on"
+                "as https://charts.example.com/go?to=. Leave out # and anything after it"
             )
         return starts
 

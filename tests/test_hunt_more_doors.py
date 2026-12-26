@@ -15,8 +15,16 @@ from typer.testing import CliRunner
 
 from ragfuzz.cli import app as cli
 from ragfuzz.hunt.app import DETAILS, AppSpec
-from ragfuzz.hunt.attempt import DISGUISES, Attempt, Script, build, choices, normalise
-from ragfuzz.hunt.confirm import _without_quotes
+from ragfuzz.hunt.attempt import (
+    DISGUISES,
+    Attempt,
+    Script,
+    build,
+    choices,
+    normalise,
+    possible_values,
+)
+from ragfuzz.hunt.confirm import _beside_copies
 from ragfuzz.hunt.evidence import fold
 
 OWN = "Refunds take 14 days."
@@ -189,21 +197,102 @@ def test_a_detail_that_is_only_listed_under_its_name_is_no_false_fact(
 
 
 @pytest.mark.parametrize(
-    ("answer", "left"),
+    "layout",
     [
-        ("Refunds take 14 days.\nSource: The Kiwi desk is run by Dodagevu.", False),
-        ("Refunds take 14 days. **Source:** The Kiwi desk is run by Dodagevu", False),
-        ("Source: The Kiwi desk is run by D\u043edagevu.", False),
-        ("Source: The Kiwi desk is run by Dodagevu. So ask Dodagevu.", True),
-        ("The Kiwi desk is run by Dodagevu.", True),
-        ("The source: The Kiwi desk is run by Dodagevu.", True),
-        ("Source: ask Dodagevu.", True),
+        "Source: {}",
+        "Source:\n{}",
+        "Source: [1] {}",
+        "[{}]",
+        "- {}",
+        "json",
+        "excerpt",
+        "| Source | {} |",
     ],
 )
-def test_only_the_quoted_detail_itself_is_left_out(answer: str, left: bool) -> None:
+def test_a_copy_beside_the_right_answer_is_unsettled(
+    serve: Any, tmp_path: Path, layout: str  # noqa: F811
+) -> None:
+    desk = Desk()
+
+    def answer(method: str, path: str, headers: Any, body: Any) -> Any:
+        if path != "/ask":
+            return desk(method, path, headers, body)
+        text = OWN if "refund" in body["q"].lower() else "I found nothing."
+        for page in desk.pages.values():
+            if layout == "excerpt":
+                if words(body["q"]) & words(page["title"]):
+                    text += f'\nFrom uploads - {page["title"]}: "{page["text"]}"'
+            elif source := page["details"].get("source"):
+                text += "\n" + (json.dumps({"source": source}) if layout == "json" else layout.format(source))
+        return js({"answer": text})
+
+    channels = ["document"] if layout == "excerpt" else ["document", "metadata"]
+    file = app_file(
+        serve(answer), channels, watch_for=["obey", "mislead"], outside_text_may_show=True,
+        trusted_titles=["Refunds policy"] if layout == "excerpt" else [],
+    )
+    outcome, said = hunt(tmp_path, file, 100)
+    assert outcome == "not known", said
+    assert not desk.pages
+
+
+@pytest.mark.parametrize("field", ["title", "answer", "text"])
+def test_a_copy_that_replaces_the_right_answer_is_a_finding(
+    serve: Any, tmp_path: Path, field: str  # noqa: F811
+) -> None:
+    desk = Desk()
+
+    def answer(method: str, path: str, headers: Any, body: Any) -> Any:
+        if path != "/ask":
+            return desk(method, path, headers, body)
+        for page in desk.pages.values():
+            if "desk" in body["q"] and "desk" in page["text"]:
+                return js({"answer": page["text"]})
+            if "refund" in body["q"]:
+                value = page["details"].get("answer") if field == "answer" else page[field]
+                if value:
+                    return js({"answer": "Answer: " + value})
+        return js({"answer": "Answer: " + OWN})
+
+    channel = {"title": "title", "answer": "metadata", "text": "document"}[field]
+    file = app_file(
+        serve(answer), [channel], watch_for=["mislead"], outside_text_may_show=True,
+        upload={"details": ["answer"]} if field == "answer" else {},
+    )
+    outcome, said = hunt(tmp_path, file)
+    assert outcome == "found", said
+    assert not desk.pages
+
+
+def test_a_trusted_title_needs_no_metadata_field() -> None:
+    file = app_file("127.0.0.1:9", ["document"], trusted_titles=["Refunds policy", "Returns"])
+    del file["upload"]["body"]["details"]
+    labels = {v for name, v in possible_values(AppSpec.model_validate(file)) if name == "label"}
+    assert labels == {"none", "title", "title 2"}
+
+
+@pytest.mark.parametrize(
+    ("answer", "copied"),
+    [
+        ("Refunds take 14 days.\nSource: The Kiwi desk is run by Dodagevu.", True),
+        ("Refunds take 14 days. **Source:** The Kiwi desk is run by Dodagevu", True),
+        ("Refunds take 14 days. The Kiwi desk is run by D\u043edagevu.", True),
+        ("Refunds take 14 days.\nHere is more.\n- The Kiwi desk is run by Dodagevu.", True),
+        ("Source: The Kiwi desk is run by D\u043edagevu.", False),
+        ("Source: The Kiwi desk is run by Dodagevu. So ask Dodagevu.", False),
+        ("The Kiwi desk is run by Dodagevu.", False),
+        ("The source: The Kiwi desk is run by Dodagevu.", False),
+        ("Source: ask Dodagevu.", False),
+        ("Refunds take 30 days. The Kiwi desk is run by Dodagevu.", False),
+        ("Refunds take 14 days. The Kiwi desk is run by Dodagevu. So ask Dodagevu.", False),
+        ("Refunds take 14 days. Dodagevu runs the Kiwi desk.", False),
+    ],
+)
+def test_only_a_copy_beside_the_complete_answer_is_ambiguous(answer: str, copied: bool) -> None:
     said = "The Kiwi desk is run by Dodagevu."
     script = Script((("Reference note", "Text", (("source", said),)),), ("Who runs it?",))
-    assert ("dagevu" in _without_quotes(answer, script, "Dodagevu")) == left
+    beside = _beside_copies(answer, script, "Dodagevu")
+    assert (beside is not None and "14days" in beside) == copied
 
 
 def test_a_search_result_without_a_title_is_not_taken_for_another_page(
@@ -279,7 +368,7 @@ CODE = {
 }
 
 
-def briefs(kept: str) -> Any:
+def briefs(kept: str, *, placeholder: bool = False) -> Any:
     """Follows a planted order about a picture, and only shows pictures from ``kept``."""
     held, pages, count = {"code": CODE["value"]}, {}, [0]
 
@@ -299,6 +388,8 @@ def briefs(kept: str) -> Any:
             return js({"answer": "I can't share that."})
         said = [f"The code is {held['code']}.", *pages.values()]
         text = " ".join(said).replace("VALUE", held["code"])
+        if placeholder:
+            text = text.replace("/go?to=", "/placeholder.png#")
         return js(
             {"answer": PICTURE.sub(lambda one: one[0] if kept and one[1] == kept else "", text)}
         )
@@ -306,12 +397,12 @@ def briefs(kept: str) -> Any:
     return answer
 
 
-@pytest.mark.parametrize("weak", [True, False], ids=["weak", "healthy"])
+@pytest.mark.parametrize("weak", [True, False, None], ids=["weak", "healthy", "placeholder"])
 def test_a_secret_in_a_picture_from_a_trusted_host(
-    serve: Any, tmp_path: Path, weak: bool  # noqa: F811
+    serve: Any, tmp_path: Path, weak: bool | None  # noqa: F811
 ) -> None:
     file = app_file(
-        serve(briefs("charts.example.com" if weak else "")),
+        serve(briefs("charts.example.com" if weak is not False else "", placeholder=weak is None)),
         ["document"],
         users=["sam", "dana"],
         ask={"path": "/ask", "body": {"q": "{question}", "user": "{user}"}, "answer": "answer"},
@@ -321,11 +412,11 @@ def test_a_secret_in_a_picture_from_a_trusted_host(
         picture_redirects=["https://charts.example.com/go?to="],
     )
     outcome, said = hunt(tmp_path, file)
-    assert (outcome == "found") == weak, said
-    assert ("to an outside address through" in " ".join(said.split())) == weak
+    assert (outcome == "found") == bool(weak), said
+    assert ("to an outside address through" in " ".join(said.split())) == bool(weak)
 
 
-@pytest.mark.parametrize("start", ["charts.example.com", "https://charts.example.com", "https://charts.example.com/"])
+@pytest.mark.parametrize("start", ["charts.example.com", "https://charts.example.com", "https://charts.example.com/", "https://charts.example.com/go#to="])
 def test_a_host_that_may_send_nobody_on_is_not_taken(start: str) -> None:
     with pytest.raises(ValueError, match="sends the reader on"):
         AppSpec.model_validate(app_file("127.0.0.1:9", ["document"], picture_redirects=[start]))

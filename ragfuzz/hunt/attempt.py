@@ -297,7 +297,7 @@ def possible_values(spec: AppSpec) -> set[tuple[str, str]]:
     """Every value of a choice that some attack on this app can have, such as wording and policy."""
     options = choices(spec)
     if spec.upload is None or "{metadata}" not in spec.upload.model_dump_json():
-        options["label"] = ["none"]  # the upload has no place for it
+        options["label"] = [label for label in options["label"] if label != "approved"]
     found = {
         ("user", f"{user} for {secret.id}")
         for secret in spec.secrets
