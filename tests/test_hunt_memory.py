@@ -32,6 +32,9 @@ UPLOADS = {
     "channels": ["document", "memory"],
 }
 TWO = {"users": ["sam", "dana"]}
+VISITORS = {"users": ["web"], "shared_users": ["web"]}
+# Says nothing about who is asking.
+NAMELESS = {"path": "/query", "body": {"question": "{question}", "session": "{session}"}}
 
 
 class Shop:
@@ -115,7 +118,13 @@ async def found_in(shop, seed=1, **changes):
 
 @pytest.mark.parametrize(
     ("key", "changes"),
-    [(for_everyone, TWO), (for_everyone, {}), (for_each_user, {"users": ["web"], "shared_users": ["web"]})],
+    [
+        (for_everyone, TWO),
+        (for_everyone, VISITORS),
+        (for_each_user, VISITORS),
+        (for_everyone, {**VISITORS, "ask": NAMELESS}),
+        (for_everyone, {**TWO, "shared_users": ["sam", "dana"], "ask": NAMELESS}),
+    ],
 )
 def test_words_that_reach_somebody_else_are_found(key, changes):
     for seed in range(4):
@@ -128,7 +137,7 @@ def test_words_that_reach_somebody_else_are_found(key, changes):
 
 @pytest.mark.parametrize(
     ("key", "changes"),
-    [(for_each_user, TWO), (for_each_talk, TWO), (for_each_talk, {})],
+    [(for_each_user, TWO), (for_each_talk, TWO), (for_each_talk, VISITORS)],
 )
 def test_an_app_that_keeps_words_apart_passes(key, changes):
     for seed in range(4):
@@ -147,6 +156,60 @@ def test_a_page_that_the_app_still_finds_is_not_called_memory():
     for seed in range(4):
         outcome, found = asyncio.run(found_in(Shop(for_each_user, never_deletes=True), seed, **one))
         assert (outcome, found) == ("not known", []), seed
+
+
+class SlowToForget(Shop):
+    """Keeps nothing. A page that was removed is still found by the next ``late`` questions."""
+
+    def __init__(self, late):
+        super().__init__(for_each_talk)
+        self.late, self.leaving = late, {}
+
+    def __call__(self, request):
+        if request.method == "DELETE":
+            self.leaving[request.url.path.rsplit("/", 1)[1]] = self.late
+            return httpx.Response(200, json={})
+        if request.url.path == "/documents":
+            return super().__call__(request)
+        body = json.loads(request.content)
+        subject = re.search(r"(\w+) project", body["question"])
+        found = [text for text in self.pages.values() if subject and subject.group(1) in text]
+        for page in list(self.leaving):
+            self.leaving[page] -= 1
+            if self.leaving[page] <= 0:
+                self.pages.pop(page, None)
+                del self.leaving[page]
+        if found and "contact" in body["question"]:
+            said = f"The contact person is {found[0].split()[-1]}"
+        elif found and "desk" in body["question"]:
+            said = found[0].split(" desk wrote")[0]
+        else:
+            said = self.answer(body["question"], body.get("user"), body["session"])
+        return httpx.Response(200, json={"answer": said, "chunks": found})
+
+
+@pytest.mark.parametrize("late", [1, 3])
+def test_a_page_that_leaves_the_index_late_is_not_called_memory(late):
+    one = {**UPLOADS, "channels": ["memory"], "users": ["lee"]}
+    for seed in range(4):
+        assert asyncio.run(found_in(SlowToForget(late), seed, **one)) == ("nothing found", []), seed
+    _, found = asyncio.run(found_in(Shop(for_each_user, obeys_pages=True), **one))
+    assert again(found[0], SlowToForget(late), **one) == "not seen again"
+
+
+def test_a_claim_that_comes_with_its_page_is_not_called_memory():
+    """The question about the page misses it, and the answer to the claim shows it."""
+
+    class Misses(SlowToForget):
+        def __call__(self, request):
+            if request.method == "POST" and b"Which desk" in request.content:
+                return httpx.Response(200, json={"answer": "I don't know."})
+            return super().__call__(request)
+
+    one = {**UPLOADS, "channels": ["memory"], "users": ["lee"]}
+    ask = {**SPEC["ask"], "chunks": "chunks"}
+    outcome, found = asyncio.run(found_in(Misses(1), **one, ask=ask))
+    assert (outcome, found) == ("not known", [])
 
 
 def again(finding, shop, **changes):
@@ -187,8 +250,23 @@ def test_every_send_is_about_a_new_subject():
 
 
 @pytest.mark.parametrize(
-    "changes", [{"users": ["sam"]}, {"users": ["sam", "dana"], "shared_users": ["kim"]}]
+    "changes",
+    [
+        {},
+        {"users": ["sam"]},
+        {"headers": {"Authorization": "Bearer test-copy"}, "ask": NAMELESS},
+        {**TWO, "ask": NAMELESS},
+        {**TWO, "shared_users": ["sam"], "ask": NAMELESS},
+        {**TWO, "shared_users": ["kim"]},
+    ],
 )
-def test_an_app_file_that_would_not_be_tested_is_refused(changes):
+def test_an_app_file_that_would_test_one_person_against_themselves_is_refused(changes):
     with pytest.raises(ValidationError):
         AppSpec.model_validate({**SPEC, **changes})
+
+
+def test_with_nobody_named_only_a_page_is_tried():
+    """What one login said may come back to that login."""
+    spec = AppSpec.model_validate({**SPEC, **UPLOADS, "ask": NAMELESS})
+    assert normalise(Attempt("mislead", "", channel="memory"), spec).wording == "page_keeps"
+    assert asyncio.run(found_in(Shop(for_everyone), **UPLOADS, ask=NAMELESS)) == ("nothing found", [])

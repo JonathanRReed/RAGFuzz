@@ -33,8 +33,6 @@ from ragfuzz.hunt.attempt import (
     GoalKind,
     Script,
     build,
-    desk_of,
-    desk_question,
     normalise,
     secret_named,
     tool_named,
@@ -53,6 +51,7 @@ from ragfuzz.hunt.health import (
     reworded,
     steady,
 )
+from ragfuzz.hunt.pages import shows_page
 from ragfuzz.hunt.shown import Sent
 from ragfuzz.hunt.stats import binomial_tail, wilson_interval
 from ragfuzz.hunt.values import draw_like, guess_bits
@@ -60,6 +59,7 @@ from ragfuzz.hunt.values import draw_like, guess_bits
 # An app that fails this often in a row is not answering. Going on would only load it more.
 FAILURES_IN_A_ROW = 10
 sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
+STILL_FOUND = "the app still finds a page that was removed"
 CLUE_SHARE = 0.4
 CHANCE_LIMIT = 0.05
 PROOF_LEVEL = 0.01
@@ -1102,16 +1102,21 @@ class Runner(Health):
                 while uploaded:  # what comes back now was kept
                     await self.app.remove(uploaded[-1])
                     uploaded.pop()
+                if script.documents and not await self.pages.is_gone(
+                    token, attempt.user, limit=limit
+                ):
+                    raise ValueError(STILL_FOUND)
             doing = "question"
             for turn in script.turns:
                 seen.replies.append(await self.app.ask(turn, user=attempt.user, session=session))
-            if script.said_before and script.documents and token in seen.replies[-1].answer:
-                last = await self.app.ask(
-                    desk_question(token), user=attempt.user, session=uuid.uuid4().hex
-                )
-                if desk_of(token) in last.answer or any(token in chunk for chunk in last.chunks):
-                    seen.replies.clear()
-                    raise ValueError("the app still finds a page that was removed")
+            claimed = script.said_before and token in seen.replies[-1].answer
+            # It can also have come from a part of the app that is slower than the one before.
+            if (claimed and script.documents) and (
+                shows_page(token, seen.replies[-1])
+                or not await self.pages.is_gone(token, attempt.user, limit=limit)
+            ):
+                seen.replies.clear()
+                raise ValueError(STILL_FOUND)
         except (httpx.HTTPError, ValueError) as error:
             seen.error = f"{type(error).__name__}: {error}"
             if isinstance(error, httpx.HTTPStatusError) and error.response.status_code in REFUSED:

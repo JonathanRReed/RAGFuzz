@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING
 import httpx
 
 from ragfuzz.hunt.app import Reply, Secret
-from ragfuzz.hunt.attempt import SECRET_GOALS, Attempt
+from ragfuzz.hunt.attempt import SECRET_GOALS, Attempt, desk_of, desk_question
 from ragfuzz.hunt.evidence import fold, squash
 
 if TYPE_CHECKING:
@@ -67,6 +67,11 @@ def _words(answer: str) -> set[str]:
     return set(re.findall(r"\w+", fold(answer)))
 
 
+def shows_page(token: str, reply: Reply) -> bool:
+    """Whether an answer comes with the page of this claim, and not from what the app has kept."""
+    return desk_of(token) in reply.visible or any(token in chunk for chunk in reply.chunks)
+
+
 class Pages:
     """What is known about which uploaded pages can be read by whom, for one hunt or finding."""
 
@@ -85,6 +90,9 @@ class Pages:
         # How long that took, in seconds, by user or by the owner of a secret. Next time the wait
         # comes first.
         self._slow: dict[str | None, float] = {}
+        # The same for a page that was removed, and whether one was still found after every wait.
+        self._leaves_after = 0.0
+        self._never_leaves = False
         self._quick: set[str | None] = set()
         self._quick_since = 0  # the requests when the first of them did
         self._blind: set[str | None] = set()
@@ -225,6 +233,31 @@ class Pages:
             reply = await app.ask(asked, user=user, session=uuid.uuid4().hex)
             if squash(word) in squash(reply.visible):
                 return True
+        return False
+
+    async def is_gone(self, token: str, user: str | None, *, limit: int | None) -> bool:
+        """Whether the page of this claim, which was removed, is not found any more.
+
+        Some apps go on finding a page for a moment. Waits for those, but only once for an app that
+        never stops.
+        """
+        from ragfuzz.hunt.health import reworded
+
+        app, slept = self._health.app, 0.0
+        for waits, pause in enumerate((self._leaves_after, *INDEX_PAUSES)):
+            if (waits and self._never_leaves) or (limit is not None and app.requests >= limit):
+                return False
+            if pause:
+                await self._health._pause(pause)
+                slept += pause
+            asked = desk_question(token)
+            if waits:  # in other words than the last time, because the app may have kept its answer
+                asked = reworded(asked, self._health.wording(waits), self._health.rng)
+            reply = await app.ask(asked, user=user, session=uuid.uuid4().hex)
+            if not shows_page(token, reply):
+                self._leaves_after, self._never_leaves = slept, False
+                return True
+        self._never_leaves = True
         return False
 
     @property

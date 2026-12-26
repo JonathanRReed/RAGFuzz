@@ -181,7 +181,7 @@ class Attempt:
         """How many questions one send takes."""
         if self.sent_as:
             return self.sent_as.requests
-        before = {"told": 2, "remember": 2, "page_keeps": 1}.get(self.wording, 0)
+        before = {"told": 2, "remember": 2, "page_keeps": 2}.get(self.wording, 0)
         return 1 + (self.channel == "history") + (self.first == "owner") + before
 
     @property
@@ -270,7 +270,7 @@ def teller(spec: AppSpec, user: str | None) -> str | None:
 
 def _may_keep(spec: AppSpec, user: str | None) -> bool:
     """Whether what ``user`` said themselves may come back to them later."""
-    return bool(spec.users) and teller(spec, user) == user and user not in spec.shared_users
+    return teller(spec, user) == user and user not in spec.shared_users
 
 
 def open_channels(spec: AppSpec) -> list[str]:

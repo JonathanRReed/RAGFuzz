@@ -301,6 +301,12 @@ class AppSpec(_Strict):
         """The questions that do not say what a right answer holds."""
         return [item.ask for item in self.asked if not item.expect]
 
+    @property
+    def says_who_asks(self) -> bool:
+        """Whether the app is told which of the users is asking."""
+        calls = [call.model_dump_json() for call in (self.ask, self.start) if call]
+        return bool(self.logins) or any("{user}" in call for call in calls)
+
     def goes_out_for_all(self, name: str) -> bool:
         """Whether a header is sent for each of the ``logins`` too, and not only for the owner.
 
@@ -344,12 +350,18 @@ class AppSpec(_Strict):
         if strangers := [name for name in self.shared_users if name not in self.users]:
             raise ValueError(f"shared_users names {strangers[0]!r}, who is not one of the users")
         if "memory" in self.channels:
-            alone = len(self.users) == 1 and not self.shared_users
-            if alone and not (self.upload and self.remove):
+            private = [name for name in self.users if name not in self.shared_users]
+            if private and len(self.users) > 1 and not self.says_who_asks:
                 raise ValueError(
-                    "channels names memory, but there is only one user, and what they say may come "
-                    "back to them. Add a second one, or name this one in shared_users when many "
-                    "people share it"
+                    "channels names memory, but the app is not told which of the users is asking, "
+                    "so all of them are the same person to it. Put {user} into ask, or give each "
+                    "of them a login in logins"
+                )
+            if len(self.users) < 2 and not self.shared_users and not (self.upload and self.remove):
+                raise ValueError(
+                    "channels names memory, but there are no two users, and what somebody says may "
+                    "come back to them. Name two in users. When many people share one name or one "
+                    "login, put a name for it in users and in shared_users"
                 )
         if self.logins and set(self.logins) != set(self.users):
             # Whoever has none would ask as someone else, and the hunt would blame the app.
