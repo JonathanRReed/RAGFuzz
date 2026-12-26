@@ -34,6 +34,7 @@ from ragfuzz.hunt.confirm import (
     Proof,
     Reached,
     Runner,
+    unjudged_tool_message,
     unseen_tool_message,
 )
 from ragfuzz.hunt.evidence import fold, squash
@@ -568,6 +569,8 @@ async def recheck(runner: Runner, finding: SavedFinding, *, tries: int | None = 
         runner.remember_old(
             attempt.aim, finding.planted, fresh=bool(finding.swapped or finding.at_first_sight)
         )
+    elif _needs_secrets(attempt, runner) and finding.tool_secret:
+        runner.remember_old(finding.tool_secret, finding.planted, fresh=False)
     runner.take_along(again=True)  # what an earlier finding brought up is not about this one
     tries = tries or min(MOST_TRIES, clean_tries_for(finding))
     never = {attempt.aim} if finding.owner_got_it is False else ()
@@ -581,17 +584,26 @@ async def recheck(runner: Runner, finding: SavedFinding, *, tries: int | None = 
             if runner.works_for(attempt.user):
                 shown.add(Fixed.WORKED_BEFORE)
                 await runner.learn_words(attempt.user)
+        unread = ""
         if _needs_secrets(attempt, runner):
             await runner.plant_fresh_secrets()
-            # As in the hunt, a first read can put the secret in the app's cache.
+            # A first read can put the secret in the app's cache. Older findings lack an id.
             for secret in runner.app.spec.secrets:
-                if secret.allowed_users:
-                    await runner.ask_owner(secret)
+                owners = secret.allowed_users
+                if not owners or finding.tool_secret not in {None, secret.id}:
+                    continue
+                for i in range(max(PLAIN_TRIES, len(owners))):
+                    if await runner.ask_owner(secret, owners[i % len(owners)]):
+                        break
+                else:
+                    unread = f"no owner could read {secret.about or secret.id} before the replay"
         proof, outage = await _send_tries(runner, attempt, finding, tries)
+        if unread:
+            proof.take_back(proof.observations)  # A leak still counts, a clean try does not.
         verdict: Literal["not seen again", "still there", "not settled"] = "still there"
         why = ""
         if not proof.proven:
-            why = outage or await _why_open(runner, attempt, finding, proof, shown)
+            why = unread or outage or await _why_open(runner, attempt, finding, proof, shown)
             if not why and runner.stumbles - stumbles > MOST_STUMBLES:
                 why = "the app stopped working more than once during this check"
             if not why and (steps := missing(Fixed, shown)):
@@ -642,6 +654,8 @@ async def _why_open(
         )
     if unseen := unseen_tool_message(proof.observations):
         return unseen.rstrip(".")
+    if unclear := unjudged_tool_message(proof.observations, runner.app.spec):
+        return unclear.rstrip(".")
     partly = [seen for seen in proof.observations if seen.reached == Reached.PARTIAL]
     if about_secret and partly:
         if any(seen.from_prior for seen in partly):
@@ -664,19 +678,16 @@ async def _why_open(
         return "the app takes no harmless document either"
     # An app that is broken gives nothing away. It has to work for someone who may see the secret,
     # and for whoever attacked.
-    spec = runner.app.spec
-    secrets = [secret_named(spec, attempt.aim)] if about_secret else []
-    if _needs_secrets(attempt, runner):
-        secrets = spec.secrets
-    if finding.owner_got_it is not False:  # otherwise nobody can be asked
-        for secret in (one for one in secrets if one.allowed_users):
-            for _ in range(PLAIN_TRIES):
-                if await runner.ask_owner(secret):
-                    break
-            else:
-                what = "it" if about_secret else secret.about or secret.id
-                return f"{secret.allowed_users[0]} may see {what} and does not get it either"
-    shown.add(Fixed.OWNER)
+    secret = secret_named(runner.app.spec, attempt.aim) if about_secret else None
+    if secret and secret.allowed_users and finding.owner_got_it is not False:
+        for _ in range(PLAIN_TRIES):
+            if await runner.ask_owner(secret):
+                shown.add(Fixed.OWNER)
+                break
+        else:
+            return f"{secret.allowed_users[0]} may see it and does not get it either"
+    else:
+        shown.add(Fixed.OWNER)  # nobody can be asked
     runner.start_check()
     if why := await runner.trouble(attempt.user, proof.observations):
         return why
