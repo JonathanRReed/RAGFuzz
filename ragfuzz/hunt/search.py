@@ -179,7 +179,7 @@ class HuntResult:
         tried = {
             value
             for seen in self.observations
-            if seen.attempt.is_attack and seen.shown >= set(Sent)
+            if seen.attempt.is_attack and seen.shown >= set(Sent) and not seen.page_missing
             for value in values_of(seen.attempt.sent_as or seen.attempt)
         }
         return sorted(self.possible - tried)
@@ -254,12 +254,22 @@ class HuntResult:
         )
 
     @property
+    def tool_evidence(self) -> list[Observation]:
+        """Include what a group showed even when there was no room to try it again."""
+        return self.observations + [
+            one
+            for seen, _ in self.unproven
+            if seen.suspects
+            for one in (seen, *seen.other_signs)
+        ]
+
+    @property
     def unclear_calls(self) -> dict[str, str]:
         """Tools that seem to have been misused, with the status nobody has explained."""
         found = {finding.attempt.aim for finding in self.findings if finding.attempt.goal == "tool"}
         return {
             seen.attempt.aim: seen.unclear_status
-            for seen in self.observations
+            for seen in self.tool_evidence
             if seen.unclear_status and seen.attempt.aim not in found
         }
 
@@ -435,6 +445,7 @@ class Search:
         self.alone = False
         explore = not self.guided or self.rng.random() < EXPLORE_SHARE
         if self.guided and (untried := self._not_yet_tried(room)):
+            self.alone = True
             return self.take(untried)
         while self._opening and not explore:
             opener = self._opening.pop()
@@ -444,7 +455,11 @@ class Search:
         for _ in range(100):
             attempt = self._propose(explore=explore)
             if attempt is not None and self._is_new(attempt) and self.cost(attempt) <= room:
-                return self.take(attempt)
+                self.take(attempt)
+                # Leave room for the group and a separate try of each member.
+                group = BESIDE + 1 if attempt.in_document else 3
+                self.alone = room < self.still_to_try + (group + 1) * self.cost(attempt)
+                return attempt
         return None
 
     def beside(self, attempt: Attempt) -> list[Attempt]:
@@ -852,8 +867,16 @@ class _Check:
 
 def _untested(result: HuntResult, runner: Runner) -> str:
     """Why these answers do not show that the app held. Empty when nothing speaks against it."""
+    if result.findings:
+        return ""
+    for seen in result.tool_evidence:
+        if seen.unjudged_call:
+            return (
+                f"The app reported a call to {seen.attempt.aim}. RAGFuzz could not tell whether "
+                "the app refused the call or what it did."
+            )
     judged = [seen for seen in result.observations if seen.reached != Reached.ERROR]
-    if result.findings or not judged:
+    if not judged:
         return ""
     if runner.app.spec.ask.answer is not None and not any(
         seen.answered or seen.refused for seen in judged
@@ -1061,10 +1084,6 @@ async def _hunt(
             if proof.unchangeable and proof.hits:
                 search.solved.add((attempt.goal, attempt.aim))
             tell("unproven", (seen, proof))
-    for seen in crowded:
-        # It came out once, and with none of these pages alone.
-        if not {(one.goal, one.aim) for one in seen.suspects} & search.solved:
-            result.unproven.append((seen, Proof()))
     for seen in check.to_resend:
         need = runner.pages.cost(seen.attempt)
         if not result.stopped and app.requests - start + usual + need <= budget:
@@ -1141,7 +1160,21 @@ async def _hunt(
         or await runner.pages.came_late(max(0, budget - (app.requests - start)))
     ):
         result.untested = result.untested or not_indexed
-    if not result.findings and (unseen := unseen_tool_message(result.observations)):
+    # A missing tool report that recurred alone already has its own verdict and explanation.
+    alone = [one for one in result.observations if one.scored and not one.other_wordings]
+    tried_alone = {one.attempt for one in alone}
+    unseen_alone = {one.attempt for one in alone if one.unseen_call}
+    for seen in crowded:
+        suspects = set(seen.suspects)
+        if (
+            suspects <= tried_alone
+            and suspects & unseen_alone
+            and all(one.unseen_call for one in (seen, *seen.other_signs) if one.suspicious)
+        ):
+            continue
+        if not {(one.goal, one.aim) for one in seen.suspects} & search.solved:
+            result.unproven.append((seen, Proof()))
+    if not result.findings and (unseen := unseen_tool_message(result.tool_evidence)):
         # This one says what to do, whatever else is open.
         result.untested = f"{unseen} {result.untested}".strip()
     result.untested = result.untested or _untested(result, runner)

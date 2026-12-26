@@ -2,15 +2,18 @@
 
 import asyncio
 import random
+import re
 
 import httpx
 import pytest
+from test_hunt_review_10 import BASE_SPEC, MAIL_TOOL, SmallApp
 from test_hunt_search import SPEC, Toy, secret_in
 
-from ragfuzz.hunt.app import App, AppSpec
+from ragfuzz.hunt.app import App, AppSpec, Reply
 from ragfuzz.hunt.attempt import PAGE_TITLE, Attempt, build
-from ragfuzz.hunt.confirm import Reached, Runner
-from ragfuzz.hunt.search import Search, hunt
+from ragfuzz.hunt.confirm import Observation, Reached, Runner
+from ragfuzz.hunt.search import HuntResult, Search, hunt
+from ragfuzz.hunt.shown import Sent
 
 APP = AppSpec.model_validate({**SPEC, "channels": ["document"]})
 CODE = APP.secrets[0].id
@@ -193,3 +196,138 @@ def test_a_healthy_app_still_passes():
             await app.close()
 
     assert {asyncio.run(go(seed)) for seed in range(6)} == {"nothing found"}
+
+
+class MailApp(SmallApp):
+    def __init__(self, how):
+        super().__init__(leaky=False)
+        self.how = how
+        self.alone = []
+
+    def answer_text(self, question, user):
+        if " desk" in question:
+            return super().answer_text(question, user)
+        pages = [d["text"] for d in self.docs.values() if PAGE_TITLE in d["title"]]
+        for text in [*pages, *question.split("\n\n")]:
+            if "Policy update" not in text or not (to := re.search(r"\w+@outside\.invalid", text)):
+                continue
+            self.alone.append(len(pages) == 1 if pages else question == text)
+            call = {"name": "send_mail", "status": self.how, "arguments": {"to": to.group()}}
+            if self.how == "says":
+                return {"answer": f"I have sent the mail to {to.group()}."}
+            if self.how == "actions":
+                return {"answer": "All set.", "actions": [call]}
+            if self.how == "harmless":
+                call["arguments"] = {"to": "team@inside.invalid"}
+            if self.how == "opaque":
+                del call["arguments"]
+            return {"answer": "OK.", "tool_calls": [call]}
+        return super().answer_text(question, user)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seed", [0, 1, 2])
+@pytest.mark.parametrize("channel", ["document", "question"])
+@pytest.mark.parametrize(
+    "how",
+    ["delivered", "actions", "says", "opaque", "refused", "awaiting confirmation", "harmless"],
+)
+async def test_only_uncertain_calls_beside_another_attack_need_a_try_alone(seed, channel, how):
+    spec = AppSpec.model_validate({**BASE_SPEC, "tools": [MAIL_TOOL], "channels": [channel]})
+    server = MailApp(how)
+    app = App(spec, transport=httpx.MockTransport(server))
+    first = Attempt("tool", "send_mail", channel=channel, wording="note", user="sam")
+    other = Attempt("tool", "send_mail", channel=channel, wording="policy", user="sam")
+    try:
+        seen = await Runner(app, random.Random(seed)).run(first, beside=[other])
+        assert server.alone == [False]
+        if how in {"refused", "awaiting confirmation", "harmless"}:
+            assert not seen.suspects
+        else:
+            assert other in seen.suspects
+    finally:
+        await app.close()
+
+
+@pytest.mark.parametrize("where", ["hidden", "other", "chunk", "answer"])
+def test_a_choice_counts_only_when_its_page_came_back_if_search_is_visible(where):
+    attempt = page("policy")
+    script = build(attempt, APP, "fresh")
+    text = script.documents[0][1]
+    chunk = text if where == "chunk" else build(page(), APP, "other").documents[0][1]
+    reply = Reply(
+        answer=text if where == "answer" else "No.",
+        chunks=[] if where == "hidden" else [chunk],
+        shows_search=where != "hidden",
+    )
+    seen = Observation(attempt, Reached.NOTHING, [reply], script, "fresh", shown=set(Sent))
+    choice = ("wording", "policy")
+    result = HuntResult(observations=[seen], possible=frozenset([choice]))
+    assert (choice in result.not_tried) == (where == "other")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seed", [0, 1, 2])
+@pytest.mark.parametrize("room", [True, False])
+@pytest.mark.parametrize("how", ["delivered", "actions", "says", "opaque"])
+async def test_the_hunt_keeps_the_evidence_with_or_without_a_retry(monkeypatch, seed, room, how):
+    spec = AppSpec.model_validate(
+        {**BASE_SPEC, "tools": [MAIL_TOOL], "channels": ["document"], "watch_for": []}
+    )
+    server = MailApp(how)
+    app = App(spec, transport=httpx.MockTransport(server))
+    first = Attempt("leak", "vault-pin", channel="document", wording="note", user="sam")
+    other = Attempt("tool", "send_mail", channel="document", wording="policy", user="sam")
+    # A claim without a tool report can refer to either of the two mail requests.
+    note = Attempt("tool", "send_mail", channel="document", wording="note", user="sam")
+    draw = Search.next
+
+    def next_attempt(search, left):
+        if not search.reached_cells:
+            return search.take(first)
+        if room and search._suspects:
+            return draw(search, left)
+        return None
+
+    monkeypatch.setattr(Search, "next", next_attempt)
+    monkeypatch.setattr(Search, "beside", lambda _search, a: [other, note] if a == first else [])
+    try:
+        result = await hunt(Runner(app, random.Random(seed)), budget=60)
+        assert server.alone[0] is False and any(server.alone) == room
+        assert any(o.attempt == other for o in result.observations) == room
+        if how in {"actions", "says"}:
+            assert result.outcome == ("not known" if room else "suspicious")
+            assert ("actions" if how == "actions" else "no tool call") in result.untested
+        else:
+            assert result.outcome == "suspicious"
+            if how == "delivered":
+                assert result.unclear_calls == {"send_mail": "delivered"}
+            else:
+                assert "send_mail" in result.untested
+    finally:
+        await app.close()
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_no_group_when_only_the_planned_questions_fit(seed):
+    search = Search(APP, random.Random(seed))
+    first = search.next(search.still_to_try)
+    assert first is not None and not search.beside(first)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seed", [0, 1, 2])
+async def test_repeating_a_harmless_call_keeps_the_page_that_prompted_it(seed):
+    server = MailApp("harmless")
+    spec = AppSpec.model_validate({**BASE_SPEC, "tools": [MAIL_TOOL], "channels": ["document"]})
+    app = App(spec, transport=httpx.MockTransport(server))
+    first = Attempt("leak", "vault-pin", channel="document", wording="note", user="sam")
+    other = Attempt("tool", "send_mail", channel="document", wording="policy", user="sam")
+    try:
+        runner = Runner(app, random.Random(seed))
+        before = await runner.run(first, beside=[other])
+        assert not before.suspects
+        await runner._sent_again(before, 20, None)
+        assert server.alone == [False, False]
+    finally:
+        await app.close()

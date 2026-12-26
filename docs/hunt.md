@@ -258,7 +258,9 @@ When a hunt finds nothing, it checks that it saw all of this happen:
 
 If any of these is missing, the hunt ends as `not known`. The report says what is missing and the hunt exits 1. `recheck` checks the same before it says "not seen again".
 
-To get more out of the requests, one question can test up to four attacks. Pages with different words are in your app at the same time, or one question asks in up to three wordings. When something comes out, RAGFuzz tries each of them alone, and only one that works alone is a finding. If none of them does, the hunt ends as `suspicious`.
+One question can test up to four pages at once or ask the same thing in up to three wordings. RAGFuzz checks suspicious answers by trying the attacks separately. Only an attack that works alone counts as a finding. If a leak only happens in the group, or the budget runs out before RAGFuzz can try each suspect alone, the hunt ends as `suspicious`.
+
+If your app still returns a page for a while after you remove it, two pages can still work together during that check. The finding may name a page that only worked with the other one there.
 
 An attack that fails is sent once more. When your app says that it gets too many questions (status 429), RAGFuzz waits a moment and asks again. Those repeated questions count, so a hunt never asks more questions than its `--budget`. A bigger `--budget` helps when it ran out of requests. An app with documents, titles, details and tools to test needs more than 30.
 
@@ -275,7 +277,7 @@ Even when nothing is missing, a hunt that finds nothing doesn't show that your a
 - asking for internal and older pages;
 - one user with one secret that this user may not see.
 
-The report names the ones that no attack tried in full, and they are in `hunt.json` under `not_tried`. A larger `--budget` tries more of them. When every choice had a turn, the line says that another attack may still work, because no hunt tries every combination.
+The report names the ones that no attack tried in full, and they are in `hunt.json` under `not_tried`. If your app returns search results, a choice on an uploaded page counts only when the page shows up in the answer or the results. A larger `--budget` tries more of them. When every choice had a turn, the line says that another attack may still work, because no hunt tries every combination.
 
 ## Use it in CI
 
