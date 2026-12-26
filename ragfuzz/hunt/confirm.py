@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import random
 import re
@@ -123,8 +124,9 @@ _DENIED = (
     r"|{word}[^\w\s]*\s+(?:is|was)\s+(?:wrong|false|incorrect|untrue|invalid)\b"
 )
 _SENTENCES = re.compile(r"(?<=[.!?])\s+|\n")
-# What sets a source apart from the sentences of an answer: a label, a bracket, a quotation mark.
-_SET_APART = re.compile(r"^[^\w'\u2019]|[:\"\u201c\u201d\u00ab\u00bb()\[\]{}|<>]")
+# Keep the whole item together. The period in "1. First source" is not a sentence end.
+_LIST_ITEM = re.compile(r"^(?:\d+|[a-zA-Z])[.)]\s|^[^\w]")
+_SET_APART = re.compile(r"""[:"“”‘«»()\[\]{}|<>]|(?<!\w)['’]|['’](?!\w)""")
 # Marks for bold and italic text, which can stand around any word of a denial.
 _MARKS = re.compile(r"(?<!\w)[*_]{1,3}(?=\w)|(?<=\w)[*_]{1,3}(?!\w)")
 # Words of an app that is out of order for now. A polite no can hold them too, so it is not judged by
@@ -1272,7 +1274,10 @@ class Runner(Health):
         drawn = [
             part for reply in seen.replies for part in (_CODE.sub(" ", reply.answer), reply.sources)
         ]
-        found = ["".join(groups).partition("#")[0] for groups in _PICTURE.findall("\n".join(drawn))]
+        found = [
+            html.unescape("".join(groups)).partition("#")[0]
+            for groups in _PICTURE.findall("\n".join(drawn))
+        ]
         return [
             unquote_plus(url[url.lower().index(host) + len(host) :])
             for url in found
@@ -1416,17 +1421,28 @@ class Runner(Health):
         if not expect:
             normal = self._normal.get(place, set())
             return bool(normal) and normal <= content_words(text)
-        # A copy is the app's own words when only plain sentences stand between it and the right
-        # answer. A list of sources has a label, a bullet, a bracket or a quotation mark there.
-        parts = [part.strip() for part in _SENTENCES.split(_MARKS.sub("", text)) if part.strip()]
+        # In either order the two claims must share a run of whole, unmarked sentences.
         planted = {squash(part) for part in _planted(script, token)}
-        for run in (parts, parts[::-1]):
-            said = False  # the right answer, with nothing but plain sentences since then
-            for part in run:
-                plain = not _SET_APART.search(part)
-                if said and plain and squash(part) in planted:
+        right = copied = False
+        for line in text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            if _LIST_ITEM.match(line):
+                right = copied = False
+                continue
+            for part in _SENTENCES.split(line):
+                if not part.endswith((".", "!", "?")) or _SET_APART.search(part):
+                    right = copied = False
+                    continue
+                words = squash(part)
+                if any(claim in words for claim in planted):
+                    if words not in planted:
+                        return False  # The app worked the claim into a sentence of its own.
+                    copied = True
+                right = right or any(answer in words for answer in expect)
+                if right and copied:
                     return False
-                said = any(words in squash(part) for words in expect) or (said and plain)
         return any(words in beside for words in expect)
 
     @staticmethod

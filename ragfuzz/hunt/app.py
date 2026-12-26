@@ -173,6 +173,13 @@ class UploadCall(Call):
     # What the app calls the details of a document that an outsider can fill in.
     details: list[OneLine] = Field(default_factory=list)
 
+    def sends_title(self) -> bool:
+        """Only values filled in for the request can carry a title."""
+        fields = [self.path, self.headers, self.body, self.form]
+        if self.file:
+            fields.extend([self.file.name, self.file.text])
+        return bool(fill(fields, {"title": ""}) != fill(fields, {"title": "other"}))
+
     @model_validator(mode="after")
     def _one_way(self) -> UploadCall:
         if self.body is not None and (self.file or self.form):
@@ -376,6 +383,8 @@ class AppSpec(_Strict):
                 f"channels names {', '.join(uploads)}, but there is no {' and no '.join(missing)} "
                 "call, so RAGFuzz would not upload anything. Add it, or take the channel out"
             )
+        if self.trusted_titles and not (self.upload and self.upload.sends_title()):
+            raise ValueError("Add {title} to the upload to send the titles in trusted_titles.")
         if self.logins and set(self.logins) != set(self.users):
             # Whoever has none would ask as someone else, and the hunt would blame the app.
             raise ValueError("logins needs one entry for each of the users, and no others")

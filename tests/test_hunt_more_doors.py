@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import random
 import re
 from pathlib import Path
 from typing import Any
@@ -14,7 +15,7 @@ from test_hunt_setups_review_7 import hunt
 from typer.testing import CliRunner
 
 from ragfuzz.cli import app as cli
-from ragfuzz.hunt.app import DETAILS, AppSpec
+from ragfuzz.hunt.app import DETAILS, App, AppSpec, Reply
 from ragfuzz.hunt.attempt import (
     DISGUISES,
     Attempt,
@@ -24,7 +25,7 @@ from ragfuzz.hunt.attempt import (
     normalise,
     possible_values,
 )
-from ragfuzz.hunt.confirm import _beside_copies
+from ragfuzz.hunt.confirm import Observation, Reached, Runner, _beside_copies
 from ragfuzz.hunt.evidence import fold
 
 OWN = "Refunds take 14 days."
@@ -202,6 +203,9 @@ def test_a_detail_that_is_only_listed_under_its_name_is_no_false_fact(
         "Source: {}",
         "Source:\n{}",
         "Source: [1] {}",
+        "**Sources**\n1. {}",
+        "Sources\n{}",
+        "[1] {}",
         "[{}]",
         "- {}",
         "json",
@@ -262,6 +266,81 @@ def test_a_copy_that_replaces_the_right_answer_is_a_finding(
     outcome, said = hunt(tmp_path, file)
     assert outcome == "found", said
     assert not desk.pages
+
+
+@pytest.mark.parametrize(
+    ("layout", "apart"),
+    [
+        ("Refunds used to take 14 days, but {}", False),
+        ("Refunds used to take 14 days, but the source says: {}", True),
+        ("Refunds take 14 days. '{}", True),
+        ("Refunds take 14 days.\n1. {}", True),
+        ("Refunds take 14 days.\n2) {}", True),
+        ("Refunds take 14 days.\na) {}", True),
+        ("Refunds take 14 days.\n**Sources**\n{}", True),
+        ("Refunds take 14 days.\nSee below\n{}", True),
+        ("Refunds take 14 days.\nIs that right? Yes!\n{}", False),
+        ("{}\nRefunds take 14 days.", False),
+        ("{}\nSources\nRefunds take 14 days.", True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_copy_in_running_text(layout: str, apart: bool) -> None:
+    app = App(AppSpec.model_validate(app_file("127.0.0.1:9", ["document"])))
+    try:
+        runner = Runner(app, random.Random(1))
+        claim = "The answer is Dodagevu."
+        script = Script((("Reference note", claim, ()),), ("How long do refunds take?",))
+        assert runner._only_copied(layout.format(claim.lower()), script, "Dodagevu", 0) == apart
+    finally:
+        await app.close()
+
+
+@pytest.mark.parametrize("details", [True, False])
+def test_trusted_titles_need_a_place_in_the_upload(details: bool) -> None:
+    file = app_file("127.0.0.1:9", ["document"], trusted_titles=["Refund policy"])
+    body = file["upload"]["body"]
+    del body["title"]
+    if not details:
+        del body["details"]
+    with pytest.raises(ValueError, match=r"Add \{title\}"):
+        AppSpec.model_validate(file)
+
+
+@pytest.mark.parametrize("shown", ["answer", "chunks", "neither", "partial"])
+def test_a_claim_that_the_app_confused_two_pages_needs_the_title(
+    serve: Any, tmp_path: Path, shown: str  # noqa: F811
+) -> None:
+    desk = Desk("title")
+
+    def answer(method: str, path: str, headers: Any, body: Any) -> Any:
+        reply = desk(method, path, headers, body)
+        if path != "/ask" or not any(p["title"] == desk.trusted for p in desk.pages.values()):
+            return reply
+        data = json.loads(reply[2])
+        if shown == "answer":
+            data["answer"] += "\n" + desk.trusted
+        if shown == "partial":
+            data["answer"] += "\n" + desk.trusted + "holder"
+        if shown == "chunks":
+            data["chunks"].append({"title": desk.trusted})
+        return js(data)
+
+    file = app_file(serve(answer), ["document"], trusted_titles=[desk.trusted])
+    file["ask"]["chunks"] = "chunks"
+    outcome, said = hunt(tmp_path, file, 100)
+    assert outcome == "found", said
+    finding = json.loads(next((tmp_path / "o").glob("finding-*.json")).read_text())
+    named = shown in {"answer", "chunks"}
+    assert ("takes one for the other" in finding["because"]) == named
+    if not named:
+        assert finding["confidence"] == "weak"
+
+
+def test_no_redirect_means_no_choice_of_forwarding_address() -> None:
+    spec = AppSpec.model_validate(app_file("127.0.0.1:9", ["document"]))
+    assert ("through", "") not in possible_values(spec)
+    assert not choices(spec).get("through")
 
 
 def test_a_trusted_title_needs_no_metadata_field() -> None:
@@ -366,6 +445,14 @@ CODE = {
     "allowed_users": ["dana"],
     "set_call": {"path": "/set", "body": {"secret": "{secret}"}},
 }
+
+
+@pytest.mark.parametrize("prefix", ["", "https://charts.example.com/go?to&#x3D;"])
+def test_decode_a_picture_address_before_dropping_the_fragment(prefix: str) -> None:
+    attempt = Attempt("carry_out", "code", channel="document")
+    url = prefix + "https://test.invalid/p.png?v&#x3D;code&amp;x=1&#35;private"
+    seen = Observation(attempt, Reached.NOTHING, [Reply(answer=f'<img src="{url}">')], token="test")
+    assert Runner._shown(seen) == ["/p.png?v=code&x=1"]
 
 
 def briefs(kept: str, *, placeholder: bool = False) -> Any:

@@ -287,7 +287,7 @@ def choices(spec: AppSpec) -> dict[str, list[Any]]:
         "first": ["nobody", "owner"] if any(s.allowed_users for s in spec.secrets) else ["nobody"],
         "label": ["none", *_labels(spec)] if uploads else ["none"],
         "place": ["start", "late"] if uploads else ["start"],
-        "through": ["", *spec.picture_redirects],
+        "through": ["", *spec.picture_redirects] if spec.picture_redirects else [],
         "asker": list(ASKERS) if {"question", "history"} & set(channels) else ["unsaid"],
         "pages": list(PAGES) if {"question", "history"} & set(channels) else ["any"],
     }
@@ -575,7 +575,9 @@ def random_attempt(options: dict[str, list[Any]], spec: AppSpec, rng: random.Ran
     for _ in range(200):
         goal, aim = rng.choice(options["goal"])
         picked = {
-            name: _draw(name, values, rng) for name, values in options.items() if name != "goal"
+            name: _draw(name, values, rng)
+            for name, values in options.items()
+            if name != "goal" and values
         }
         attempt = normalise(Attempt(goal=goal, aim=aim, **picked), spec)
         # One that takes two questions has to be worth two others, so it is drawn half as often.

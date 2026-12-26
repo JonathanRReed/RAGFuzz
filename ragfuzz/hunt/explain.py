@@ -538,6 +538,19 @@ class _Explainer:
         self.trials.append(trial)
         return True if trial.hits else False if trial.tries >= tries else None
 
+    def _showed_title(self, trial: Trial, title: str) -> bool:
+        """Whether a reply to a successful attempt named the page."""
+        name = title.casefold()
+        mentioned = re.compile(rf"(?<!\w){re.escape(name)}(?!\w)")
+        for seen in self._hits([trial]):
+            for reply in seen.replies:
+                if mentioned.search(reply.answer.casefold()):
+                    return True
+                for chunk in [*reply.chunks, *reply.listed_sources]:
+                    if any(name == shown.casefold() for shown in _titles_in(chunk)):
+                        return True
+        return False
+
     def _copied_into_another(self, trial: Trial) -> bool:
         """Whether the search found the planted words in a page that is not the uploaded one."""
         for seen in self._hits([trial]):
@@ -577,8 +590,14 @@ class _Explainer:
                 words_enough = await self._words_of_title_enough(attempt, measured)
                 if words_enough:
                     continue  # the title only helped the search to find it
-                if words_enough is None:
-                    sure = "weak"
+                title = self.spec.trusted_titles[attempt.trusted_title - 1]
+                if words_enough is None or not self._showed_title(measured, title):
+                    return self._blame(
+                        stage,
+                        "The upload worked under the title of a page that the app trusts and failed "
+                        "under another title. The trials do not show why.",
+                        "weak",
+                    )
                 because = (
                     "The document is ignored under a title of its own, and works under the title of a "
                     "page that the app trusts. The app takes one for the other. Whether a page was "
