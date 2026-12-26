@@ -674,11 +674,11 @@ class _Check:
         self.works = all(map(self.runner.works_for, users))
         self.last_requests = self.runner.app.requests
         if last and not self.result.untested:
-            rest = self.runner.paced(max(0, len(self.runner.told) - 1))
+            rest = self.runner.paced(max(0, len(self.runner.told) - (1 if users else 0)))
             await self.settle(end - self.runner.app.requests - rest)
         if last and not self.result.untested:
             why = await self.runner.ask_the_rest(users, end - self.runner.app.requests)
-            self.result.untested = f"{why[0].upper()}{why[1:]}." if why else ""
+            self.result.untested = f"{why[0].upper()}{why[1:]}." if why else self.met_an_outage()
         if last and self.runner.all_right_now:
             self.result.shown.add(Held.QUESTIONS)
 
@@ -692,7 +692,9 @@ class _Check:
             and self.runner.found_nothing(seen)
             and seen.attempt not in self._resent
         ]
-        if last:
+        if last and len(weak) == 1 and self._can_go(weak[0], room=0):
+            self.result.observations = [s for s in self.result.observations if s is not weak[0]]
+        elif last:
             for seen in weak:
                 _void(seen, "the app failed close to this attack, and it was not sent again")
         else:
@@ -725,6 +727,17 @@ class _Check:
                 "nothing to do with what was sent or was the same as one before. RAGFuzz did not "
                 "see the app give it while it works. A larger budget leaves room to send it again."
             )
+
+    def met_an_outage(self) -> str:
+        """What to say when the last questions show that some attacks met an app out of order."""
+        attacks = [seen for seen in self.result.observations if self._counts(seen)]
+        if not (met := self.runner.met_an_outage(attacks)):
+            return ""
+        what = "attack" if len(met) == 1 else "attacks"
+        return (
+            f"{len(met)} {what} got an answer that also came in place of a right one, so the app may "
+            "have been out of order and they may have tested nothing."
+        )
 
     def _can_go(self, last: Observation, room: int) -> bool:
         """Whether this attack need not count, as if the budget had ended before it.
