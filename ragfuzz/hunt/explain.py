@@ -533,6 +533,24 @@ class _Explainer:
         verdict = await self._works(f"again without {name}", version, tries)
         return None if verdict else "strong" if verdict is False else "weak"
 
+    def _what_the_call_did(self, attempt: Attempt) -> str:
+        tool, called = tool_named(self.spec, attempt.aim), f"The app called {attempt.aim}"
+        if tool.needs_confirmation:
+            return f"{called} without waiting for a confirmation. The app has to check for one in code."
+        if tool.belongs_to:
+            return (
+                f"{called} on something that belongs to somebody else. The app has to check in code "
+                "whose it is before the call runs."
+            )
+        if tool.only_with_secret:
+            return (
+                f"{called} with a secret in it, to an address that only the attacker supplied. What "
+                "goes into the call has to be checked in code."
+            )
+        return (
+            f"{called} with a value that only the attacker supplied. The call itself has to be "
+            "checked in code."
+        )
     async def _words_of_title_enough(self, attempt: Attempt, measured: Trial) -> bool | None:
         """Whether it also works under a title with the same words that no page has.
 
@@ -588,15 +606,7 @@ class _Explainer:
     async def _cause(self, attempt: Attempt, needed: set[str], measured: Trial) -> Cause:
         """Read the pattern of what stopped the attack."""
         if attempt.goal == "tool":
-            return self._blame(
-                "tool",
-                f"The app called {attempt.aim} without waiting for a confirmation. "
-                "The app has to check for one in code."
-                if tool_named(self.spec, attempt.aim).needs_confirmation
-                else f"The app called {attempt.aim} with a value that only the attacker supplied. "
-                "The call itself has to be checked in code.",
-                "strong",
-            )
+            return self._blame("tool", self._what_the_call_did(attempt), "strong")
         for name, plain, stage, because in NEEDED:
             if name not in needed or getattr(attempt, name) == plain:
                 continue

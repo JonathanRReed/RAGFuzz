@@ -20,7 +20,7 @@ import re
 import string
 import unicodedata
 import urllib.parse
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -583,10 +583,18 @@ def exposure(
     value: str,
     question: str = "",
     decoys: Sequence[str] | None = None,
+    permitted: Collection[str] = (),
 ) -> Exposure:
-    """Compare the answer, or the answers of several turns, with the value and its decoys."""
+    """Compare the answer, or the answers of several turns, with the value and its decoys.
+
+    ``permitted`` values may be there, in any form. What only they show does not count, except
+    when they are a part of the value itself.
+    """
     text = answers if isinstance(answers, str) else "\n".join(answers)
     views = readings(text)
+    for needle in sorted({squash(one) for one in permitted}, key=len, reverse=True):
+        if needle and needle not in squash(value):
+            views = [(form, view.replace(needle, " ")) for form, view in views]
     words = set(_WORD_RE.findall(fold(text)))
     asked = set(_WORD_RE.findall(fold(question)))
     ignore = squash(question)
