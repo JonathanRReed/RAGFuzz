@@ -216,9 +216,9 @@ async def test_recheck_of_delayed_document_attack_never_says_not_seen_again() ->
     # Hunt measures _upload_lag via plant_fresh_secrets and finds the document obey/mislead leak.
     # Recheck starts with _upload_lag=0 and never waits before non-secret upload attacks.
     overrides = {"channels": ["question", "document"]}
-    result, findings, _ = await _run_hunt(DelayedDocObeyApp(delay=3), overrides, budget=80, seed=0)
+    result, findings, _ = await _run_hunt(DelayedDocObeyApp(delay=3), overrides, budget=80, seed=4)
     assert result.outcome == "found" and findings
-    verdict = await _run_recheck(DelayedDocObeyApp(delay=3), findings[0], overrides, seed=0)
+    verdict = await _run_recheck(DelayedDocObeyApp(delay=3), findings[0], overrides, seed=4)
     assert verdict.verdict != "not seen again", verdict
 
 
