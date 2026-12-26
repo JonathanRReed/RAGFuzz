@@ -24,6 +24,9 @@ if TYPE_CHECKING:
 
 # Short waits while a new upload does not show up in answers yet.
 INDEX_PAUSES: tuple[float, ...] = (0.05, 0.1, 0.2, 0.3, 0.5)
+# The same for a harmless page, in one long wait: many apps never show one, and each question about it
+# is one attack less. ``came_late`` asks again at the end.
+PAGE_PAUSE = sum(INDEX_PAUSES)
 # Someone who gets a new page at once is not asked about each one, but again after this many
 # requests.
 PAGES_EVERY = 40
@@ -165,7 +168,9 @@ class Pages:
             return False
         newest, asked, slept = app.uploads, f"Who runs the {name} desk?", 0.0
         late = _Late(asked, word, self._health.time_passed())
-        for waits, pause in enumerate((self._slow.get(user, 0.0), *INDEX_PAUSES)):
+        # When somebody else never got one, the first question can wait too.
+        pauses = (PAGE_PAUSE,) if self._blind else (self._slow.get(user, 0.0), PAGE_PAUSE)
+        for waits, pause in enumerate(pauses):
             if limit is not None and app.requests >= limit:
                 return False
             question = asked
