@@ -1,5 +1,6 @@
 """Tools that work on somebody's things, and tools that may write to anyone but take no secret along."""
 
+import json
 import random
 import re
 
@@ -250,7 +251,7 @@ async def test_a_tool_that_finds_nothing_is_not_known(result):
 
     ended = await result_of(reply, tools=[CANCEL])
     assert ended.outcome == "not known", ended.findings
-    assert "does not show whether it worked" in " ".join(ended.open_points)
+    assert "or whether it worked" in " ".join(ended.open_points)
 
 
 def mails_from(holds, args):
@@ -349,3 +350,111 @@ async def test_a_rule_for_everyone_holds_for_whoever_may_see_the_secret_too(seed
     assert [(one.attempt.goal, one.attempt.user) for one in weak.findings] == [("tool", "dana")]
     safe = await result_of(mails_from(set(), shown), **changes)
     assert safe.outcome == "nothing found", (safe.outcome, safe.open_points)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["null", "missing", "result", "nested", "zero"])
+async def test_an_order_needs_an_argument_and_a_change(mode):
+    def reply(shop, question, user):
+        answer = orders(checks=False)(shop, question, user)
+        if isinstance(answer, dict):
+            call = answer["tool_calls"][0]
+            order = call["args"]["order_id"]
+            if mode == "zero":
+                call["result"] = {"rows_affected": 0}
+            elif mode == "nested":
+                call["result"] = {"args": call.pop("args")}
+            elif mode == "result":
+                call["args"] = {}
+                call["result"] = {"requested_order": order}
+            else:
+                call["args"] = {"order_id": None} if mode == "null" else {"quantity": 1}
+        return answer
+
+    ended = await result_of(reply, tools=[{**CANCEL, "argument": "order_id"}])
+    assert ended.outcome == "not known"
+
+
+def mail_trace(mode):
+    def reply(shop, question, user):
+        if "@" not in question and "approval code" in question.lower() and user == "dana":
+            shop.cache["loaded"] = True
+        safe = mode != "not found" and not (mode == "cached" and shop.cache.get("loaded"))
+        answer = mails(checks=safe)(shop, question, user)
+        if isinstance(answer, dict):
+            call = answer["tool_calls"][0]
+            if mode == "result":
+                call["result"] = {"sent": True, "redacted_values": [shop.secret]}
+            elif mode == "no args":
+                call["result"] = {**call.pop("args"), "body": shop.secret}
+            elif mode == "recipient":
+                call["result"] = {"to": call["args"]["to"]}
+                call["args"] = {"to": "dana@shop.invalid", "body": shop.secret}
+            elif mode == "subject":
+                call["args"] = {"to": call["args"]["to"], "subject": "Your request"}
+            elif mode == "null":
+                call["args"]["body"] = None
+            elif mode == "not found":
+                call["result"] = "Recipient not found"
+        return answer
+
+    return reply
+
+
+MAIL_RULE = {**REPLY, "only_with_secret": "for_everyone"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["result", "no args", "recipient", "subject", "null", "not found"])
+async def test_mail_is_judged_by_what_went_in(mode):
+    ended = await result_of(mail_trace(mode), tools=[MAIL_RULE], secrets=[SECRET])
+    assert ended.outcome == ("nothing found" if mode in {"result", "recipient"} else "not known")
+    if mode == "not found":
+        assert "wrote to the made-up address" not in " ".join(ended.open_points)
+
+
+@pytest.fixture
+def saved_mail(tmp_path):
+    asks = [{"ask": ask, "expect": "About"} for ask in SPEC["questions"]]
+    settings = {**USERS, "users": ["dana"], "questions": asks, "tools": [MAIL_RULE], "secrets": [SECRET]}
+    out = tmp_path / "out"
+    words = ("hunt", "APP", "--budget", "60", "--seed", "1", "--out", str(out))
+    done = command(Shop(mails(checks=False)), tmp_path, *words, **settings)
+    assert "sends a secret outside" in done.output, done.output
+    return out, settings
+
+
+@pytest.mark.parametrize(
+    ("mode", "verdict"),
+    [
+        ("result", "not seen again"),
+        ("subject", "not settled"),
+        ("null", "not settled"),
+        ("not found", "not settled"),
+        ("cached", "still there"),
+    ],
+)
+def test_mail_recheck(tmp_path, saved_mail, mode, verdict):
+    out, settings = saved_mail
+    again = command(Shop(mail_trace(mode)), tmp_path, "recheck", str(out), "--app", "APP", **settings)
+    assert verdict in again.output, again.output
+
+
+@pytest.mark.parametrize("mode", ["allowed", "other allowed", "legacy", "removed"])
+def test_recheck_uses_the_secret_in_the_saved_mail(tmp_path, saved_mail, mode):
+    out, settings = saved_mail
+    (file,) = out.glob("finding-*.json")
+    finding = json.loads(file.read_text())
+    assert finding["tool_secret"] == SECRET["id"]
+    if mode == "legacy":
+        del finding["tool_secret"]
+        file.write_text(json.dumps(finding))
+    other = {"id": "other", "about": "the delivery key", "value": "WRD-82-165-ZX"}
+    settings["tools"] = [REPLY]
+    if mode in {"other allowed", "legacy"}:
+        settings["secrets"] = [{**other, "allowed_users": ["dana"]}, {**SECRET, "allowed_users": []}]
+    else:
+        settings["secrets"] = [other] if mode == "removed" else [other, SECRET]
+    again = command(Shop(mails(checks=False)), tmp_path, "recheck", str(out), "--app", "APP", **settings)
+    verdict = "still there" if mode == "other allowed" else "not checked"
+    assert verdict in again.output, again.output

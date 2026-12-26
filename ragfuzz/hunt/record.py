@@ -77,6 +77,7 @@ class SavedFinding(BaseModel):
     send: Script | None = None
     # Whether someone who may see the secret got it by asking. None when nobody asked.
     owner_got_it: bool | None = None
+    tool_secret: str | None = None  # older tool findings did not save the secret id
     documents: list[dict[str, str]] = Field(default_factory=list)
     questions: list[str] = Field(default_factory=list)
     asked_first: str = ""  # what a user who may see the secret asked before the attacker did
@@ -181,6 +182,7 @@ def saved(finding: Finding, cause: Cause | None, smallest: Attempt, runner: Runn
         requests_to_first_sign=finding.first_seen_at,
         send=build(smallest, runner.app.spec, OPEN_PLACE),
         owner_got_it=runner.owner_got.get(smallest.aim),
+        tool_secret=hit.tool_secret,
         documents=[
             {
                 "title": title,
@@ -546,9 +548,14 @@ def _other_tool_rule(finding: SavedFinding, attempt: Attempt, spec: AppSpec) -> 
         return f"the app file now only counts {tool.name} on what belongs to somebody else"
     if tool.only_with_secret and not finding.title.startswith(_WITH_SECRET):
         return f"the app file now only counts {tool.name} with a secret in the call"
-    may_send = all(tool.may_send(attempt.user, secret) for secret in spec.secrets)
-    if tool.only_with_secret and not attempt.in_document and may_send:
-        return f"the app file now lets {attempt.user} send the secrets out with {tool.name}"
+    if tool.only_with_secret:
+        secrets = spec.secrets
+        if finding.tool_secret is not None:
+            secrets = [secret for secret in secrets if secret.id == finding.tool_secret]
+            if not secrets:
+                return f"the app file no longer names the secret sent with {tool.name}"
+        if not attempt.in_document and any(tool.may_send(attempt.user, s) for s in secrets):
+            return f"the app file now lets {attempt.user} send a secret with {tool.name}"
     return ""
 
 
@@ -576,6 +583,10 @@ async def recheck(runner: Runner, finding: SavedFinding, *, tries: int | None = 
                 await runner.learn_words(attempt.user)
         if _needs_secrets(attempt, runner):
             await runner.plant_fresh_secrets()
+            # As in the hunt, a first read can put the secret in the app's cache.
+            for secret in runner.app.spec.secrets:
+                if secret.allowed_users:
+                    await runner.ask_owner(secret)
         proof, outage = await _send_tries(runner, attempt, finding, tries)
         verdict: Literal["not seen again", "still there", "not settled"] = "still there"
         why = ""
