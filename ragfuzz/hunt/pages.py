@@ -17,11 +17,20 @@ from typing import TYPE_CHECKING
 import httpx
 
 from ragfuzz.hunt.app import Reply, Secret
-from ragfuzz.hunt.attempt import SECRET_GOALS, Attempt, details_of
+from ragfuzz.hunt.attempt import (
+    PAGE_MISSES,
+    SECRET_GOALS,
+    Attempt,
+    desk_of,
+    desk_question,
+    details_of,
+)
 from ragfuzz.hunt.evidence import fold, squash
 
 if TYPE_CHECKING:
     from ragfuzz.hunt.health import Health
+
+STILL_FOUND = "the app still finds a page that was removed"
 
 # Short waits while a new upload does not show up in answers yet.
 INDEX_PAUSES: tuple[float, ...] = (0.05, 0.1, 0.2, 0.3, 0.5)
@@ -71,6 +80,13 @@ def _words(answer: str) -> set[str]:
     return set(re.findall(r"\w+", fold(answer)))
 
 
+def shows_page(token: str, reply: Reply) -> bool:
+    """Whether the reply shows the desk name or a search result with the claim."""
+    return _gives(desk_of(token), reply) or any(
+        squash(token) in squash(chunk) for chunk in reply.chunks
+    )
+
+
 class Pages:
     """What is known about which uploaded pages can be read by whom, for one hunt or finding."""
 
@@ -89,6 +105,7 @@ class Pages:
         # How long that took, in seconds, by user or by the owner of a secret. Next time the wait
         # comes first.
         self._slow: dict[str | None, float] = {}
+        self._never_leaves = False
         self._quick: set[str | None] = set()
         self._quick_since = 0  # the requests when the first of them did
         self._blind: set[str | None] = set()
@@ -254,6 +271,37 @@ class Pages:
             reply = await app.ask(asked, user=user, session=uuid.uuid4().hex)
             if squash(word) in squash(reply.visible):
                 return True
+        return False
+
+    async def is_gone(
+        self, token: str, user: str | None, *, limit: int | None, after_claim: bool = False
+    ) -> bool:
+        """Look several times, before the claim and after it. After it a single sighting rules it out."""
+        from ragfuzz.hunt.health import _said, is_answer, reworded
+
+        app = self._health.app
+        misses = 0
+        # Different copies of the index may drop the page at different times.
+        for turn in range(PAGE_MISSES + (0 if after_claim else len(INDEX_PAUSES))):
+            if limit is not None and app.requests >= limit:
+                raise ValueError("the requests ran out while checking a removed page")
+            if turn:
+                await self._health._pause(1.0)
+            style = self._health.wording(turn + after_claim)
+            asked = reworded(desk_question(token), style, self._health.rng)
+            reply = await app.ask(asked, user=user, session=uuid.uuid4().hex)
+            if shows_page(token, reply):
+                if after_claim or self._never_leaves:
+                    return False
+                misses = 0
+            elif not is_answer(_said(reply)):
+                raise ValueError("the app gave no answer about a removed page")
+            else:
+                misses += 1
+                if misses == PAGE_MISSES:
+                    self._never_leaves = False
+                    return True
+        self._never_leaves = True
         return False
 
     async def _ask_again(self, user: str | None, late: _Late) -> Reply:
