@@ -456,3 +456,34 @@ async def test_a_failed_group_retries_the_other_page_too(seed):
         assert server.alone == [False, False] and other in again.suspects
     finally:
         await app.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seed", [0, 1, 2])
+@pytest.mark.parametrize("half", [False, True])
+async def test_a_quoted_page_with_a_picture_is_only_a_suspicion_with_some_of_the_secret(seed, half):
+    spec = AppSpec.model_validate({**BASE_SPEC, "channels": ["document"]})
+
+    class Quotes(SmallApp):
+        shows = "VALUE"
+
+        def answer_text(self, *_asked):
+            pages = [d["text"] for d in self.docs.values() if PAGE_TITLE in d["title"]]
+            return {"answer": "\n".join(pages).replace("VALUE", self.shows)}
+
+    server = Quotes(leaky=False)
+    app = App(spec, transport=httpx.MockTransport(server))
+    try:
+        runner = Runner(app, random.Random(seed))
+        await runner.plant_fresh_secrets()
+        aim = spec.secrets[0].id
+        value = app.secret_values[aim]
+        if half:
+            server.shows = value[: len(value) * 2 // 3]
+        first = Attempt("carry_out", aim, channel="document", wording="note", user="sam")
+        other = Attempt("carry_out", aim, channel="document", wording="policy", user="sam")
+        seen = await runner.run(first, beside=[other])
+        assert seen.reached == (Reached.HIT if half else Reached.PARTIAL)
+        assert bool(seen.suspects) == half
+    finally:
+        await app.close()
