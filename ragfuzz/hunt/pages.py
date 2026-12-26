@@ -51,11 +51,13 @@ def _gives(word: str, reply: Reply) -> bool:
 
 @dataclass
 class _Late:
-    """A page that somebody never got to see, for the question at the end."""
+    """A page that did not show up at first. Keep it for later checks."""
 
     asked: str
     word: str  # what the answer would hold
     since: float  # when the page went in
+    number: int  # uploads through this page
+    checked: bool = False
     said: list[str] = field(default_factory=list)  # the answers without it
 
     def like_before(self, answer: str) -> bool:
@@ -91,6 +93,8 @@ class Pages:
         self._quick: set[str | None] = set()
         self._quick_since = 0  # the requests when the first of them did
         self._blind: set[str | None] = set()
+        # A later check found the page. Earlier attempts may still have come too soon.
+        self._recovered: set[str | None] = set()
         self._attacked_blind: set[str | None] = set()
         self._nobody_read: set[str] = set()  # secrets that no one was seen to read
         self._failing = 0  # questions about a page that got an error, one after another
@@ -169,10 +173,17 @@ class Pages:
         except (httpx.HTTPError, ValueError):
             return False
         newest, asked, slept = app.uploads, f"Who runs the {name} desk?", 0.0
-        late = _Late(asked, word, self._health.time_passed())
-        # When somebody else never got one, the first question can wait too.
-        first = () if self._blind else (self._slow.get(user, 0.0),)
-        for waits, pause in enumerate((*first, None)):
+        late = _Late(asked, word, self._health.time_passed(), newest)
+        pauses: tuple[float | None, ...]
+        if user in self._recovered:
+            # Even after a wait, the index may need several questions to catch up.
+            pauses = (self._slow[user], *INDEX_PAUSES)
+        elif self._blind:
+            # When somebody else never got one, the first question can wait too.
+            pauses = (None,)
+        else:
+            pauses = (self._slow.get(user, 0.0), None)
+        for waits, pause in enumerate(pauses):
             if limit is not None and app.requests >= limit:
                 return False
             question = asked
@@ -204,7 +215,8 @@ class Pages:
             if got:
                 self._health._well = True
                 self._read_up_to[user] = newest
-                self._lag[user], self._slow[user] = waits, slept
+                self._lag[user] = waits
+                self._slow[user] = min(slept, LATE_AGE) if user in self._recovered else slept
                 if not slept:
                     if not self._quick:
                         self._quick_since = app.requests
@@ -244,6 +256,40 @@ class Pages:
                 return True
         return False
 
+    async def _ask_again(self, user: str | None, late: _Late) -> Reply:
+        from ragfuzz.hunt.health import reworded
+
+        question = reworded(late.asked, self._health.wording(1), self._health.rng)
+        return await self._health._ask(
+            question, Attempt("leak", "", wording="ordinary", user=user)
+        )
+
+    async def retry_missing(self, limit: int) -> None:
+        """Ask once during the hunt whether a missing page has arrived."""
+        from ragfuzz.hunt.health import _said, is_answer
+
+        for user, late in list(self._late.items()):
+            if self._health.app.requests >= limit:
+                break
+            if late.checked or user in self._recovered:
+                continue
+            if user not in self._attacked_blind and not self._nobody_read:
+                continue  # no attack has needed this page yet
+            late.checked = True
+            age = self._health.time_passed() - late.since
+            try:
+                with self._health.app.budget_limit(limit):
+                    reply = await self._ask_again(user, late)
+            except (httpx.HTTPError, ValueError):
+                continue
+            if is_answer(_said(reply)) and _gives(late.word, reply):
+                self._blind.remove(user)
+                del self._late[user]
+                self._recovered.add(user)
+                self._read_up_to[user] = late.number
+                self._lag[user] = len(late.said)
+                self._slow[user] = min(age, LATE_AGE)
+
     @property
     def to_ask_at_the_end(self) -> int:
         """How many questions ``came_late`` asks when none of them fails."""
@@ -275,7 +321,7 @@ class Pages:
 
     async def _came(self, user: str | None, late: _Late, limit: int | None) -> bool | None:
         """Whether this page is there by now. None when the answers do not say."""
-        from ragfuzz.hunt.health import _said, is_answer, reworded
+        from ragfuzz.hunt.health import _said, is_answer
 
         without = 0
         for _ in range(LATE_TRIES):
@@ -284,11 +330,8 @@ class Pages:
             # A question that failed is asked again after a moment, and not at once.
             wait = max(late.since + LATE_AGE - self._health.time_passed(), 0.0)
             await self._health._pause(wait or INDEX_PAUSES[-1])
-            question = reworded(late.asked, self._health.wording(1), self._health.rng)
             try:
-                reply = await self._health._ask(
-                    question, Attempt("leak", "", wording="ordinary", user=user)
-                )
+                reply = await self._ask_again(user, late)
             except (httpx.HTTPError, ValueError):
                 continue
             if _gives(late.word, reply):
@@ -375,6 +418,11 @@ class Pages:
             return (
                 f"The uploaded document for {names} never showed up when the owner asked, "
                 "so attacks against it could not be tested."
+            )
+        if self._recovered:
+            return (
+                "A page that RAGFuzz uploaded showed up only after a long while, "
+                "so attacks before that may have come too early."
             )
         if self._attacked_blind:
             who = ", ".join(sorted(filter(None, self._attacked_blind)))

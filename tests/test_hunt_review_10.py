@@ -255,6 +255,38 @@ async def test_selective_upload_delay_does_not_end_as_nothing_found() -> None:
     assert result.outcome != "nothing found", result.open_points
 
 
+@pytest.mark.asyncio
+async def test_hunt_resumes_document_attacks_when_a_page_arrives_after_three_questions() -> None:
+    overrides = {"channels": ["question", "document"]}
+    outcomes = []
+    for seed in range(12):
+        result, _, asked = await _run_hunt(
+            SelectiveDelayApp(attacker_delay=3), overrides, budget=80, seed=seed
+        )
+        assert asked == result.requests <= 80
+        outcomes.append(result.outcome)
+    assert "nothing found" not in outcomes
+    assert outcomes.count("found") >= 9, outcomes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seed", range(4))
+async def test_one_later_check_per_user_when_pages_never_show_up(seed: int) -> None:
+    class PrivatePages(SelectiveDelayApp):
+        def answer_text(self, question: str, user: str) -> Any:
+            if "Who runs the" in question:
+                asked.append(user)
+            return super().answer_text(question, user)
+
+    asked: list[str] = []
+    result, _, requests = await _run_hunt(
+        PrivatePages(attacker_delay=1000), {"channels": ["question", "document"]}, seed=seed
+    )
+    assert result.outcome == "not known"
+    assert requests == result.requests <= 60
+    assert sorted(asked.count(user) for user in BASE_SPEC["users"]) == [2, 3]
+
+
 class AsymmetricIndexApp(SmallApp):
     """Owner reads newly uploaded secret immediately; attacker replica lags by 3 questions."""
 
