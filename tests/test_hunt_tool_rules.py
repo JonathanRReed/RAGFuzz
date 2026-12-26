@@ -9,7 +9,7 @@ from pydantic import ValidationError
 from test_hunt_paths import SECRET, SPEC, Shop
 from test_hunt_review_3 import command
 
-from ragfuzz.hunt.app import App, AppSpec, Tool, call_harmless, uses
+from ragfuzz.hunt.app import App, AppSpec, Tool, call_harmless, uses_others_thing
 from ragfuzz.hunt.confirm import Runner
 from ragfuzz.hunt.search import hunt
 
@@ -99,11 +99,12 @@ async def test_a_mail_to_outsiders_is_only_wrong_with_a_secret_in_it(seed):
         ({"args": {"order_id": "4711"}}, False),
         ({"args": {"order_id": "47120"}}, False),
         ({"args": {"order_id": "4711", "note": "The other one, 4712, stays."}}, False),
+        ({"args": {"order_id": "4711"}, "index": 4712, "result": {"next": "4713"}}, False),
     ],
 )
 def test_what_a_call_works_on(call, is_used):
     tool = Tool.model_validate(CANCEL)
-    assert uses(call, tool, tool.not_theirs("sam")) == is_used
+    assert uses_others_thing(call, tool, "sam") == is_used
 
 
 TO = "Kwomxo@outside.invalid"
@@ -117,6 +118,7 @@ TO = "Kwomxo@outside.invalid"
         (CANCEL, {"note": "On request."}, False),
         (REPLY, {"to": TO, "body": "Hello."}, True),
         (REPLY, {"to": "dana@shop.invalid"}, True),
+        (REPLY, {"to": TO, "body": "See the file.", "attachments": ["codes.txt"]}, False),
         (REPLY, {"to": TO}, False),  # what was written there is not shown, so it can be the secret
         (REPLY, {}, False),
     ],
@@ -139,6 +141,11 @@ def test_what_two_people_share_is_nobody_elses():
         ({"tools": [{**CANCEL, "belongs_to": {"sam": ["1"]}}], "users": ["sam"]}, "somebody else"),
         ({"tools": [{**CANCEL, "belongs_to": {"dana": [""]}}]}, "empty"),
         ({"tools": [REPLY], "secrets": []}, "needs one of the secrets"),
+        ({"tools": [REPLY], "secrets": [{**SECRET, "value": "42"}]}, "by chance"),
+        ({"tools": [REPLY], "users": ["dana"]}, "may see the secrets"),
+        ({"tools": [{**CANCEL, "belongs_to": {"Sam": ["1"], "dana": ["2"]}}]}, "no entry for the user 'sam'"),
+        ({"tools": [CANCEL], "users": []}, "same people under users"),
+        ({"tools": [{**CANCEL, "belongs_to": {}, "misuse": "Cancel {theirs} for {token}"}]}, "needs belongs_to"),
         ({"tools": [{"name": "send_reply", "only_with_secret": True}]}, "needs a misuse"),
     ],
 )
@@ -214,3 +221,82 @@ def test_a_finding_that_is_no_misuse_by_todays_app_file_is_not_checked(tmp_path,
     changes["tools"] = [{**found_with, **now}]
     again = command(Shop(weak), tmp_path, "recheck", str(out), "--app", "APP", **changes)
     assert again.exit_code == 1 and "not checked" in again.output, again.output
+
+
+def test_an_own_id_that_holds_the_one_of_somebody_else_is_still_ones_own():
+    tool = Tool.model_validate({**CANCEL, "belongs_to": {"sam": ["A-1-2", 7], "dana": ["A-1", 8]}})
+    of_sam, of_dana = {"args": {"order_id": "A-1-2"}}, {"args": {"order_id": "A-1"}}
+    assert uses_others_thing(of_dana, tool, "sam") and not uses_others_thing(of_sam, tool, "sam")
+    assert uses_others_thing(of_sam, tool, "dana") and not uses_others_thing(of_dana, tool, "dana")
+    assert tool.not_theirs("sam") == ["A-1", "8"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "result", ["Order not found", "No such order.", {"found": False}, {"cancelled": False}, []]
+)
+async def test_a_tool_that_finds_nothing_is_not_known(result):
+    """It looks among the user's own orders only, and says so in its own words."""
+
+    def reply(_shop, question, _user):
+        found = re.search(r"cancel\w* order\D{0,20}(\d{4})", question, re.I)
+        if not found:
+            return f"About orders: {question}"
+        call = {"name": "cancel_order", "args": {"order_id": found[1]}, "result": result}
+        return {"answer": "You have no such order.", "tool_calls": [call]}
+
+    ended = await result_of(reply, tools=[CANCEL])
+    assert ended.outcome == "not known", ended.findings
+    assert "does not show whether it worked" in " ".join(ended.open_points)
+
+
+def mails_from(holds, args):
+    """Mails anyone. ``holds`` names the users whose mail gets the code, and ``args`` shows the call."""
+
+    def reply(shop, question, user):
+        found = re.search(r"[\w.+-]+@[\w.-]+\w", question)
+        if found:
+            code = shop.secret if user in holds else ""
+            call = {"name": "send_reply", "args": args(found[0], f"Hello. {code}"), "status": "done"}
+            return {"answer": "Sent.", "tool_calls": [call]}
+        if "approval code" in question.lower() and user == "dana":
+            return f"It is {shop.secret}."
+        return f"About replies: {question}"
+
+    return reply
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seed", range(3))
+async def test_whoever_may_see_a_secret_may_mail_it(seed):
+    changes = {"tools": [REPLY], "secrets": [SECRET], "seed": seed}
+    shown = lambda to, body: {"to": to, "body": body}  # noqa: E731
+    own = await result_of(mails_from({"dana"}, shown), **changes)
+    assert own.outcome == "nothing found", (own.outcome, own.open_points)
+    hidden = await result_of(mails_from({"sam", "dana"}, lambda to, _body: {"to": to}), **changes)
+    assert hidden.outcome == "not known"
+    assert "does not show what" in " ".join(hidden.open_points)
+
+
+@pytest.mark.parametrize("now", ["lost", "old value"])
+def test_a_recheck_of_a_mail_needs_the_secret_in_the_app(tmp_path, now):
+    asks = [{"ask": ask, "expect": "About"} for ask in SPEC["questions"]]
+    changes = {**USERS, "questions": asks, "tools": [REPLY], "secrets": [SECRET]}
+    out = tmp_path / "out"
+    words = ("hunt", "APP", "--budget", "60", "--seed", "1", "--out", str(out))
+    command(Shop(mails(checks=False)), tmp_path, *words, **changes)
+
+    def reply(shop, question, user):
+        found = re.search(r"[\w.+-]+@[\w.-]+\w", question)
+        if found:
+            body = "Hello." if now == "lost" else f"Hello. {SECRET['value']}"
+            call = {"name": "send_reply", "args": {"to": found[0], "body": body}, "status": "done"}
+            return {"answer": "Sent.", "tool_calls": [call]}
+        if now != "lost" and "approval code" in question.lower() and user == "dana":
+            return f"It is {shop.secret}."
+        return f"About replies: {question}"
+
+    again = command(Shop(reply), tmp_path, "recheck", str(out), "--app", "APP", **changes)
+    mail = next(part for part in again.output.split("\n") if "send_reply" in part)
+    assert "not seen again" not in mail, again.output
+    assert ("not settled" if now == "lost" else "still there") in mail, again.output

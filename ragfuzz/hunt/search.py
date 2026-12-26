@@ -39,6 +39,7 @@ from ragfuzz.hunt.confirm import (
     Proof,
     Reached,
     Runner,
+    unjudged_tool_message,
     unseen_tool_message,
 )
 from ragfuzz.hunt.health import (
@@ -1046,6 +1047,8 @@ async def _hunt(
     if not result.findings and (unseen := unseen_tool_message(result.observations)):
         # This one says what to do, whatever else is open.
         result.untested = f"{unseen} {result.untested}".strip()
+    if not result.findings and (unjudged := unjudged_tool_message(result.observations, app.spec)):
+        result.untested = f"{unjudged} {result.untested}".strip()
     result.untested = result.untested or _untested(result, runner)
     result.requests = app.requests - start
     _count(result, told=bool(runner.told))

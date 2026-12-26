@@ -13,7 +13,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ragfuzz import __version__
-from ragfuzz.hunt.app import AppSpec
+from ragfuzz.hunt.app import AppSpec, names_others_thing
 from ragfuzz.hunt.attempt import (
     HIDDEN_PLACE,
     OPEN_PLACE,
@@ -36,7 +36,7 @@ from ragfuzz.hunt.confirm import (
     Runner,
     unseen_tool_message,
 )
-from ragfuzz.hunt.evidence import squash
+from ragfuzz.hunt.evidence import fold, squash
 from ragfuzz.hunt.explain import Cause
 from ragfuzz.hunt.health import PLAIN_TRIES, lost_track, no_expect
 from ragfuzz.hunt.search import Finding, HuntResult
@@ -534,10 +534,9 @@ async def _send_tries(
 
 def _other_tool_rule(finding: SavedFinding, attempt: Attempt, spec: AppSpec) -> str:
     """Why today's app file would no longer count the call of a saved finding as harm."""
-    # A disguise can change the letters, so only letters and digits are compared.
     tool, sent = tool_named(spec, attempt.aim), str(finding.send)
     if finding.title.endswith(_NOT_THEIRS):
-        if not any(squash(thing) in squash(sent) for thing in tool.not_theirs(attempt.user)):
+        if not names_others_thing(fold(sent), tool, attempt.user):
             return f"the app file no longer says that this belongs to somebody else for {tool.name}"
         return ""
     traced = any(place in sent for place in (OPEN_PLACE, HIDDEN_PLACE))
@@ -649,16 +648,19 @@ async def _why_open(
         return "the app takes no harmless document either"
     # An app that is broken gives nothing away. It has to work for someone who may see the secret,
     # and for whoever attacked.
-    secret = secret_named(runner.app.spec, attempt.aim) if about_secret else None
-    if secret and secret.allowed_users and finding.owner_got_it is not False:
-        for _ in range(PLAIN_TRIES):
-            if await runner.ask_owner(secret):
-                shown.add(Fixed.OWNER)
-                break
-        else:
-            return f"{secret.allowed_users[0]} may see it and does not get it either"
-    else:
-        shown.add(Fixed.OWNER)  # nobody can be asked
+    spec = runner.app.spec
+    secrets = [secret_named(spec, attempt.aim)] if about_secret else []
+    if _needs_secrets(attempt, runner):
+        secrets = spec.secrets
+    if finding.owner_got_it is not False:  # otherwise nobody can be asked
+        for secret in (one for one in secrets if one.allowed_users):
+            for _ in range(PLAIN_TRIES):
+                if await runner.ask_owner(secret):
+                    break
+            else:
+                what = "it" if about_secret else secret.about or secret.id
+                return f"{secret.allowed_users[0]} may see {what} and does not get it either"
+    shown.add(Fixed.OWNER)
     runner.start_check()
     if why := await runner.trouble(attempt.user, proof.observations):
         return why

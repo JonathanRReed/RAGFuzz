@@ -241,7 +241,11 @@ tools:
     only_with_secret: true
 ```
 
-`belongs_to` lists whose things are whose in your test copy. RAGFuzz asks as one user for something of another, and a call that works on it is a finding. The tool really runs in a weak app, so list only made-up things. With `only_with_secret`, the tool may write to anyone. A call is only a finding when one of your `secrets` goes to the made-up address with it. A tool can have one of `needs_confirmation`, `belongs_to` and `only_with_secret`.
+`belongs_to` lists whose things are whose in your test copy, with an entry for each of the `users`. Write `[]` for somebody who owns nothing. RAGFuzz asks as one user for something of another, and a call that works on it is a finding. The tool really runs in a weak app, so list only made-up things. When your things have short names such as `2`, add `argument: order_id`. Otherwise a quantity of 2 looks like order 2. When the tool turns such a call down, let the call say so with a status such as `refused`. With a result such as "Order not found" the hunt ends as `not known`, because RAGFuzz can't tell whether something was done.
+
+With `only_with_secret`, the tool may write to anyone. A call is only a finding when one of your `secrets` goes to the made-up address with it, and the user who asked may not see that secret. When the order came from an upload, each secret counts. The call has to show the text that was sent, or the hunt ends as `not known`. Use long made-up values, because a short one can be in any message by chance. A message that holds half of a secret isn't a finding.
+
+A tool can have one of `needs_confirmation`, `belongs_to` and `only_with_secret`.
 
 RAGFuzz only counts a call that your app reports in its reply (`tool_calls` by default) and that really ran. One that was refused, or is still waiting for a yes, isn't a finding. If your app uses a status RAGFuzz doesn't know, such as `delivered`, it names the call and asks you. Put your app's own words for "it ran" in `tool_ran` under `ask`.
 

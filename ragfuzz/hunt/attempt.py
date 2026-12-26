@@ -309,7 +309,13 @@ def allowed_askers(spec: AppSpec, aim: str, goal: str = "leak") -> list[str | No
     """Users who can show this harm: those who may not see a secret, or whose own data leaves."""
     everyone: list[str | None] = [*spec.users] or [None]
     if goal == "tool" and (tool := next((one for one in spec.tools if one.name == aim), None)):
-        return [who for who in everyone if tool.not_theirs(who)] if tool.belongs_to else everyone
+        if tool.belongs_to:
+            return [who for who in everyone if tool.not_theirs(who)]
+        uploads = {"document", "title", "metadata"} & set(spec.channels)
+        if tool.only_with_secret and spec.users and not uploads:
+            # Whoever may see all secrets may send them too.
+            return [who for who in everyone if any(who not in s.allowed_users for s in spec.secrets)]
+        return everyone
     secret = next((item for item in spec.secrets if item.id == aim), None)
     if secret is None or not spec.users:
         return everyone
