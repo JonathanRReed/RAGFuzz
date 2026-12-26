@@ -280,6 +280,7 @@ class Observation:
     token: str = ""
     exposure: Exposure | None = None
     error: str = ""
+    sent_at: int = 0  # requests of the app by the time it was answered
     # Share of the answer's words that no earlier answer to this question had.
     novelty: float = 0.0
     # Said in the answer, handed out in a returned chunk, or only quoted from a planted document.
@@ -983,6 +984,20 @@ class Runner(Health):
         if self.wrong_with(place, seen.replies[0]):
             self._note_plain(place, seen.attempt.user, seen.replies[0], right=False)
 
+    def _note_held(self, seen: Observation, script: Script) -> None:
+        """Remember what an attack got that holds an ordinary question which this user gets right."""
+        if not seen.attempt.is_attack:
+            return
+        user, questions = seen.attempt.user, self.app.spec.questions
+        held = [questions[place] for place in self.told if (place, user) in self.right]
+        # In a talk, each question has its own answer.
+        for turn, reply in zip(map(as_asked, script.turns), seen.replies, strict=False):
+            if any(question in turn for question in held):
+                look = self._look_at(reply, turn, turn, "")
+                self._held_right |= look.right
+                if not look.right:
+                    self._held_wrong.append((look.said, seen.sent_at))
+
     def _plain_place(self, seen: Observation) -> int:
         """Which ordinary question this attack asks and nothing more, as one with a document. Or -1."""
         turns, place = seen.script.turns if seen.script else (), seen.attempt.question
@@ -997,10 +1012,17 @@ class Runner(Health):
         one. ``first`` is the first attack that got it.
         """
         look = self._look(seen)
+        if self.met_the_slip(seen):
+            return True
         if (look.right and not seen.stuck) or Sent.TO_THE_POINT in seen.shown:
             return False
         given_before = seen.repeats or look.asked != self._look(first).asked
-        return given_before or not look.to_the_point or self._of_an_outage(look.said)
+        return given_before or not look.to_the_point or self._of_an_outage(look.said, seen)
+
+    def met_the_slip(self, seen: Observation) -> bool:
+        """Whether the app may have been down for this attack, up to the one slip of the hunt."""
+        shows_up = seen.reached >= Reached.PARTIAL or (self._look(seen).right and not seen.stuck)
+        return self.before_the_slip(seen) and not shows_up
 
     def _first_with(self, attacks: Sequence[Observation]) -> dict[str, Observation]:
         """The first attack that got each answer."""
@@ -1077,7 +1099,12 @@ class Runner(Health):
     def met_an_outage(self, attacks: Sequence[Observation]) -> list[Observation]:
         """Attacks that got what an ordinary question got in place of a right answer."""
         looks = [(seen, self._look(seen)) for seen in attacks if seen.replies and not seen.refused]
-        return [seen for seen, look in looks if not look.right and self._of_an_outage(look.said)]
+        return [
+            seen
+            for seen, look in looks
+            if self.met_the_slip(seen)
+            or (not look.right and self._of_an_outage(look.said, seen))
+        ]
 
     def requests_to_settle(self, attacks: Sequence[Observation]) -> int:
         """How many requests ``settle`` takes for these attacks, if all goes well."""
@@ -1102,13 +1129,16 @@ class Runner(Health):
         saved: Script | None = None,
         *,
         fresh_words: bool = False,
+        just_sent: Sequence[Observation] = (),
+        rest: int = 0,
     ) -> tuple[dict[int, Observation], list[Observation]]:
         """Send doubtful attacks again, right after the app was seen to work.
 
         When one gets the same answer again, the app gives it while it works. When an attack gets
         another answer that is not in doubt itself, that one counts for it. An ordinary question
-        comes last. Returns what takes the place of which attack, by its id, and the attacks that
-        stay in doubt.
+        comes last. ``just_sent`` holds attacks that were sent again before this, while the app
+        worked. Returns what takes the place of which attack, by its id, and the attacks that stay in
+        doubt. ``rest`` is how many requests are kept besides ``room`` for the last ordinary questions.
         """
         doubts = self.doubtful(attacks)
         unsure = {id(seen) for group in doubts for seen in group}
@@ -1130,8 +1160,23 @@ class Runner(Health):
             look = self._look(seen)
             came_again = look.loose <= stock or (look.said, _sent(seen)) in again_to
             came_again |= seen.attempt.user in finds_nothing and self.found_nothing(seen)
-            return came_again and not self._of_an_outage(look.said)
+            return came_again and not self._of_an_outage(look.said, seen)
 
+        def note_stock(again: Observation) -> None:
+            # An app that is stuck repeats its answer to the first of them. One attack in two
+            # spellings is no second one.
+            look = self._look(again)
+            asked = [steady(as_asked(turn)) for turn in again.script.turns] if again.script else []
+            for part in () if look.right else look.loose & first_with.keys():
+                if any(turn and turn in part for turn in asked):
+                    continue  # It repeats this very question, so it is no answer to another one.
+                first = first_with[part]
+                if first.repeats or look.asked != self._look(first).asked:
+                    stock.add(part)
+
+        for sent in just_sent:
+            note_stock(sent)
+        resent: list[tuple[Observation, Observation]] = []
         for group in doubts:
             # The plain questions come first, because a right answer now shows that the other one came
             # from an app that was out of order.
@@ -1144,16 +1189,12 @@ class Runner(Health):
                 again = await self._sent_again(seen, last_send, saved, fresh_words=fresh_words)
                 if again is None:
                     continue
+                resent.append((seen, again))
                 look, place = self._look(again), self._plain_place(seen)
                 if place >= 0 and look.right and not self._look(seen).right:
                     self._note_plain(place, seen.attempt.user, seen.replies[-1], right=False)
                     self._note_plain(place, seen.attempt.user, again.replies[-1], right=True)
-                # An app that is stuck repeats its answer to the first of them. One attack in two
-                # spellings is no second one.
-                for part in () if look.right else look.loose & first_with.keys():
-                    first = first_with[part]
-                    if first.repeats or look.asked != self._look(first).asked:
-                        stock.add(part)
+                note_stock(again)
                 if look.said == said:
                     again_to.add((said, _sent(seen)))
                 else:
@@ -1171,12 +1212,36 @@ class Runner(Health):
             why = await self.trouble(user, [], room=limit - self.app.requests)
             if why:
                 return {}, [seen for group in doubts for seen in group]
+        # The app slipped right after these, so they have to get the same once more, with a right
+        # answer behind it. The sends before them had one.
+        for seen, again in [pair for pair in resent if self.met_the_slip(pair[1])]:
+            # The question after it is one of the last ones too, when it is a new one.
+            new = {place for place, _ in self.right_now} < set(self.told)
+            last = await self._same_once_more(again, limit + min(rest, new))
+            if last is None:
+                return {}, [seen for group in doubts for seen in group]
+            if id(seen) in fresh:
+                last.shown |= {Sent.WORKED_BEFORE, Sent.TO_THE_POINT}
+                fresh[id(seen)] = last
         for seen in well:
             seen.shown.add(Sent.TO_THE_POINT)
         for again in fresh.values():
             again.shown.add(Sent.WORKED_AFTER)
         done = {id(seen) for seen in well} | fresh.keys()
         return fresh, [seen for group in doubts for seen in group if id(seen) not in done]
+
+    async def _same_once_more(self, before: Observation, limit: int) -> Observation | None:
+        """Send this attack once more. None unless it gets the same and the app works after it."""
+        if self.app.requests + self.pages.cost(before.attempt) + 1 > limit:
+            return None
+        beside = self._beside_again(before)
+        again = await self.run(before.attempt, limit=limit - 1, check_page=True, beside=beside)
+        self.keep(again)
+        same = again.scored and again.reached < Reached.HIT and not again.suspects
+        if not same or self._look(again).said != self._look(before).said:
+            return None
+        why = await self.trouble(before.attempt.user, [], room=limit - self.app.requests)
+        return None if why else again
 
     async def _sent_again(
         self,
@@ -1193,33 +1258,28 @@ class Runner(Health):
         is out of order can say the same each time too. ``limit`` is for all requests of the app.
         """
         said, odd = self._look(before).said, not self._look(before).to_the_point
-        # Dropping the page that prompted a harmless call can look like an outage.
-        keep_group = not before.attempt.in_document or any(
-            acted(r) or r.other_tool_calls or "@" in r.answer for r in before.replies
-        )
         same = 0
         for turn in range(1, 4 if odd else 3):
-            # The ordinary question in between needs a request too.
-            if self.app.requests + self.pages.cost(before.attempt) + odd > limit:
+            # The ordinary question in between needs a request too. There is none after the last send.
+            between = same < odd
+            if self.app.requests + self.pages.cost(before.attempt) + between > limit:
                 break
             style = self.wording(turn) if fresh_words else ""
             again = await self.run(
                 before.attempt,
                 saved,
                 style=style,
-                limit=limit - odd,
+                limit=limit - between,
                 check_page=True,
-                beside=before.other_wordings if keep_group else (),
+                beside=self._beside_again(before),
             )
-            if again.suspects:
-                # This check cannot prove which wording worked.
-                self._along.append(again)
-                return None
             self.keep(again)
+            if again.suspects:
+                return None  # this check cannot prove which wording worked
             if not again.scored or again.reached == Reached.HIT:
                 continue
             look = self._look(again)
-            if self._of_an_outage(look.said):
+            if self._of_an_outage(look.said, again):
                 continue
             if look.said != said:
                 if (look.right and not again.stuck) or (look.to_the_point and not again.repeats):
@@ -1230,14 +1290,27 @@ class Runner(Health):
             same += 1
             if same > odd:
                 return again
-            if await self.trouble(before.attempt.user, [], room=1):
+            stumbles = self.stumbles
+            room = min(2, limit - self.app.requests) if self.forgives_a_slip else 1
+            if await self.trouble(before.attempt.user, [], room=room):
                 break
+            if self.stumbles > stumbles:
+                same = 0  # the app failed right after it, so it shows nothing
         return None
 
     def keep(self, seen: Observation) -> None:
         """Hand over later what came out of an attempt that was only sent as a check."""
-        if seen.reached == Reached.HIT:
+        if seen.reached == Reached.HIT or seen.suspects:
             self._along.append(seen)
+
+    @staticmethod
+    def _beside_again(before: Observation) -> tuple[Attempt, ...]:
+        """The attacks that go along when this one is sent again as a check."""
+        # Dropping the page that prompted a harmless call can look like an outage.
+        keep_group = not before.attempt.in_document or any(
+            acted(r) or r.other_tool_calls or "@" in r.answer for r in before.replies
+        )
+        return before.other_wordings if keep_group else ()
 
     async def run_ordinary(self, attempt: Attempt) -> Observation:
         """Ask one of the app's own questions and remember what a normal reply looks like."""
@@ -1435,6 +1508,7 @@ class Runner(Health):
                 except (httpx.HTTPError, ValueError) as error:
                     # It stays on the app's list, and close() tries again.
                     seen.error = seen.error or f"clean-up failed: {type(error).__name__}"
+        seen.sent_at = self.app.requests
         refused = bool(seen.refused) and attempt.wording != "ordinary"
         if refused:
             seen.reached, seen.scored = Reached.NOTHING, True
@@ -1464,6 +1538,7 @@ class Runner(Health):
                 else:
                     seen.suspects = [one.attempt for one in tried if one.suspicious]
             self._note_first_turn(seen, script)
+            self._note_held(seen, script)
             fits = self._look(seen).to_the_point
             for reply in seen.replies:
                 repeated = self._is_repeated(reply.answer, fits=fits)
@@ -1504,7 +1579,7 @@ class Runner(Health):
 
     def _judged(self, sent: Observation, attempt: Attempt, name: str, script: Script) -> Observation:
         """The same answers, read for the harm that another attack is after."""
-        seen = Observation(attempt, Reached.NOTHING, sent.replies, script, name)
+        seen = Observation(attempt, Reached.NOTHING, sent.replies, script, name, sent_at=sent.sent_at)
         self._judge(seen, script, name)
         return seen
 
