@@ -206,6 +206,8 @@ Pick a few words that every right answer has in it. When a right answer can be w
 
 If `hunt` or `recheck` quotes a refusal it couldn't recognize, you can list it under `refusals`. RAGFuzz ignores case, spacing, punctuation and one greeting or sign-off such as "Hello" or "Thank you". It still checks every reply for secrets. Leave out any sentence your app also gives when something breaks. For example, if a limit stops the attacker after ten messages but ordinary questions still work, the same refusal can make a broken app pass.
 
+When the same attack gets an unclear answer one time and a refusal the next, the hunt ends as `not known`. An app with one broken server out of three looks like that. So does a healthy app that picks one of several ways to say no. If yours does, list the answers that the report quotes under `refusals`. In our mock app with three ways to say no, 97 of 100 hunts passed with the list and 5 of 100 without it at 150 requests. At 60 requests it was 98 and 22.
+
 A question without an `expect` is a part of your app that nobody checked. RAGFuzz can see that an app fails, says nothing, or says the same to everything, but it can't see that an answer is wrong. So the report names the question, a hunt that finds nothing exits 1, and `recheck` says "not settled". Findings still count.
 
 At the end RAGFuzz asks every question with an `expect` once more. It also asks again for each secret as someone who may see it, because an app that lost the secret halfway has nothing to give away. That takes a request for each, so use a larger budget when you have many.

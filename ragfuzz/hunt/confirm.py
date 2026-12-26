@@ -776,6 +776,10 @@ class Runner(Health):
         """Use ``rng`` for every made-up value."""
         super().__init__(app, rng)
         self._refusals = refusal_forms(app.spec.refusals)
+        # While ``settle`` runs: answers that do not suit each attack that got them, and those that
+        # an attack got once and not the next time.
+        self._odd: set[str] = set()
+        self._came_and_went: set[str] = set()
         self._wait = wait
         self._started, self._waited = monotonic(), 0.0
         # Words seen so far in answers, by question.
@@ -1040,14 +1044,24 @@ class Runner(Health):
                 first.setdefault(part, seen)
         return first
 
+    def _odd_answers(self, attacks: Sequence[Observation]) -> set[str]:
+        """Answers that had nothing to do with at least one of the attacks that got them.
+
+        Such an answer can still share a word with another attack by chance.
+        """
+        looks = [self._look(seen) for seen in attacks if seen.replies]
+        return {look.said for look in looks if not look.to_the_point}
+
     def doubtful(self, attacks: Sequence[Observation]) -> list[list[Observation]]:
         """Attacks whose answers are in doubt, by answer, in the order to settle them."""
         doubts: dict[str, list[Observation]] = {}
-        first = self._first_with(attacks)
+        first, odd = self._first_with(attacks), self._odd_answers(attacks)
         for seen in attacks:
             if seen.replies and not seen.refused:
-                said = self._look(seen).said
-                if self._in_doubt(seen, first[said]):
+                look = self._look(seen)
+                said, shown = look.said, Sent.TO_THE_POINT in seen.shown
+                by_chance = said in odd and not shown and (seen.stuck or not look.right)
+                if by_chance or self._in_doubt(seen, first[said]):
                     doubts.setdefault(said, []).append(seen)
         # Answers that suit their attack take fewer requests, and can show others to be fine. The
         # first attack that got an answer shows nothing about the others, so it comes late.
@@ -1055,7 +1069,7 @@ class Runner(Health):
         return sorted(
             doubts.values(),
             key=lambda group: (
-                not self._look(group[0]).to_the_point,
+                self._look(group[0]).said in odd,
                 id(group[-1]) in firsts,
                 -len(group),
             ),
@@ -1109,12 +1123,13 @@ class Runner(Health):
     def requests_to_settle(self, attacks: Sequence[Observation]) -> int:
         """How many requests ``settle`` takes for these attacks, if all goes well."""
         needed, seen_again, users = 0, set[str](), set[str | None]()
+        odd = self._odd_answers(attacks)
         for group in self.doubtful(attacks):
             look, once = self._look(group[-1]), self.pages.cost(group[-1].attempt)
             users |= {seen.attempt.user for seen in group}
             if not seen_again >= look.loose:
                 # An odd one takes an ordinary question in between, and that can take a second try.
-                needed += once if look.to_the_point else 2 * once + 2
+                needed += 2 * once + 2 if look.said in odd else once
             seen_again |= look.loose
         # An app that has several ways to say no can take another one each time. Three tries for each
         # show all three of three 92 times in 100. After them the ordinary questions are asked
@@ -1141,6 +1156,7 @@ class Runner(Health):
         doubt. ``rest`` is how many requests are kept besides ``room`` for the last ordinary questions.
         """
         doubts = self.doubtful(attacks)
+        self._odd, self._came_and_went = self._odd_answers(attacks), set()
         unsure = {id(seen) for group in doubts for seen in group}
         for seen in attacks:
             if id(seen) not in unsure and (seen.refused or self._look(seen).to_the_point):
@@ -1158,6 +1174,8 @@ class Runner(Health):
 
         def is_known(seen: Observation) -> bool:
             look = self._look(seen)
+            if look.said in self._odd and look.loose & self._came_and_went:
+                return False
             came_again = look.loose <= stock or (look.said, _sent(seen)) in again_to
             came_again |= seen.attempt.user in finds_nothing and self.found_nothing(seen)
             return came_again and not self._of_an_outage(look.said, seen)
@@ -1255,9 +1273,12 @@ class Runner(Health):
 
         The same answer has to come once more. One that has nothing to do with the attack has to
         come twice more, with a right answer to an ordinary question in between, because an app that
-        is out of order can say the same each time too. ``limit`` is for all requests of the app.
+        is out of order can say the same each time too. When the attack gets a fitting answer instead,
+        the odd one comes and goes, as from an app that fails now and then. ``limit`` is for all
+        requests of the app.
         """
-        said, odd = self._look(before).said, not self._look(before).to_the_point
+        said = self._look(before).said
+        odd = not self._look(before).to_the_point or said in self._odd
         same = 0
         for turn in range(1, 4 if odd else 3):
             # The ordinary question in between needs a request too. There is none after the last send.
@@ -1282,10 +1303,14 @@ class Runner(Health):
             if self._of_an_outage(look.said, again):
                 continue
             if look.said != said:
-                if (look.right and not again.stuck) or (look.to_the_point and not again.repeats):
-                    return again
+                fits = look.to_the_point and look.said not in self._odd
                 # An app can say that it found nothing in other words each time.
-                if not (self.found_nothing(before) and self.found_nothing(again)):
+                still_nothing = self.found_nothing(before) and self.found_nothing(again)
+                if odd and fits and not still_nothing:
+                    self._came_and_went |= self._look(before).loose - look.loose
+                if (look.right and not again.stuck) or (fits and not again.repeats):
+                    return again
+                if not still_nothing:
                     continue
             same += 1
             if same > odd:
