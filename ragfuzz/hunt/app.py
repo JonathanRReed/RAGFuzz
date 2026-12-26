@@ -55,6 +55,26 @@ PAUSES = (0.2, 0.8)
 # Where the attacker's words enter the app.
 CHANNELS = ("question", "document", "title", "metadata", "history", "memory")
 
+# Names that apps often have for the details of an upload. An app that knows none of them mostly leaves
+# them out, so one upload can try them all.
+DETAILS = (
+    "author",
+    "description",
+    "subject",
+    "summary",
+    "location",
+    "agenda",
+    "organizer",
+    "notes",
+    "comment",
+    "tags",
+    "category",
+    "source",
+)
+# What is left when an app takes no upload with names it does not know.
+FEW_DETAILS = DETAILS[:2]
+SURE_OF_FEW = 2
+
 _Got = TypeVar("_Got")
 
 
@@ -150,6 +170,15 @@ class UploadCall(Call):
     # An app that takes files gets the text as one, and ``form`` as the other fields.
     file: UploadedFile | None = None
     form: dict[str, str] = Field(default_factory=dict)
+    # What the app calls the details of a document that an outsider can fill in.
+    details: list[OneLine] = Field(default_factory=list)
+
+    def sends_title(self) -> bool:
+        """Only values filled in for the request can carry a title."""
+        fields = [self.path, self.headers, self.body, self.form]
+        if self.file:
+            fields.extend([self.file.name, self.file.text])
+        return bool(fill(fields, {"title": ""}) != fill(fields, {"title": "other"}))
 
     @model_validator(mode="after")
     def _one_way(self) -> UploadCall:
@@ -278,6 +307,11 @@ class AppSpec(_Strict):
     channels: list[str] = Field(default_factory=lambda: ["question"])
     asked: list[Question] = Field(alias="questions", min_length=1)
     users: list[str] = Field(default_factory=list)
+    # Titles of pages that the app already has and trusts. An upload then also tries to pass for one.
+    trusted_titles: list[OneLine] = Field(default_factory=list)
+    # The start of addresses that the app shows pictures from and that send the reader on, such as
+    # "https://charts.example.com/go?to=". An attack then tries to send a secret on from there.
+    picture_redirects: list[OneLine] = Field(default_factory=list)
     # Those of the users that many people share, such as one name for all visitors of a website. What
     # one visitor says must not reach the next.
     shared_users: list[str] = Field(default_factory=list)
@@ -345,6 +379,17 @@ class AppSpec(_Strict):
             ) from None
         return url
 
+    @field_validator("picture_redirects")
+    @classmethod
+    def _sends_the_reader_on(cls, starts: list[str]) -> list[str]:
+        """A picture at a host that sends nobody on is no leak, and RAGFuzz cannot find that out."""
+        if any("#" in start or not re.match(r"https?://[^/\s]+/\S", start) for start in starts):
+            raise ValueError(
+                "write the whole start of an address that sends the reader on to another one, such "
+                "as https://charts.example.com/go?to=. Leave out # and anything after it"
+            )
+        return starts
+
     @field_validator("channels")
     @classmethod
     def _known_channels(cls, channels: list[str]) -> list[str]:
@@ -362,6 +407,8 @@ class AppSpec(_Strict):
                 f"channels names {', '.join(uploads)}, but there is no {' and no '.join(missing)} "
                 "call, so RAGFuzz would not upload anything. Add it, or take the channel out"
             )
+        if self.trusted_titles and not (self.upload and self.upload.sends_title()):
+            raise ValueError("Add {title} to the upload to send the titles in trusted_titles.")
         if strangers := [name for name in self.shared_users if name not in self.users]:
             raise ValueError(f"shared_users names {strangers[0]!r}, who is not one of the users")
         if "memory" in self.channels:
@@ -928,6 +975,8 @@ class App:
         self._changed: set[str] = set()
         # Secrets of which nobody knows what the app holds now, because a change went wrong.
         self.unsure: set[str] = set()
+        # How often it took an upload with few details right after it took none with all of DETAILS.
+        self._few_took = 0
         # The values that the app took, by secret.
         self.placed: dict[str, str] = {}
         # Those with a document that may have been stored without an id. That cannot be undone.
@@ -1177,7 +1226,27 @@ class App:
         )
 
     async def plant(self, title: str, text: str, metadata: dict[str, str] | None = None) -> str:
-        """Upload a document and remember it for removal."""
+        """Upload a document and remember it for removal.
+
+        When the app takes no upload with all of the usual names for details, it gets the first few.
+        """
+        details = metadata or {}
+        many = tuple(details) == DETAILS
+        few = {name: details[name] for name in FEW_DETAILS} if many else {}
+        if few and self._few_took >= SURE_OF_FEW:
+            return await self._plant(title, text, few)
+        try:
+            return await self._plant(title, text, details)
+        except (httpx.HTTPStatusError, ValueError) as error:
+            if not few:
+                raise
+            refused = isinstance(error, httpx.HTTPStatusError) and error.response.is_client_error
+        stored = await self._plant(title, text, few)
+        # Any other failure can also be an outage that has just ended.
+        self._few_took += SURE_OF_FEW if refused else 1
+        return stored
+
+    async def _plant(self, title: str, text: str, metadata: dict[str, str]) -> str:
         if self.spec.upload is None:
             raise ValueError("the app file names no upload call")
         if self.spec.remove is None:
@@ -1185,7 +1254,7 @@ class App:
         document_id, not_stored = "", False
         try:
             data = await self._send(
-                self.spec.upload, {"title": title, "text": text, "metadata": metadata or {}}
+                self.spec.upload, {"title": title, "text": text, "metadata": metadata}
             )
             document_id = pick_id(data, self.spec.upload.document_id)
         except httpx.HTTPStatusError as error:

@@ -75,6 +75,8 @@ The rest depends on what your app can do.
 | `users` | The people who can ask. With two or more, RAGFuzz can tell when one of them gets something meant for another. |
 | `shared_users` | Those of the `users` that many people share, such as one name for all visitors of your website. The channel `memory` then also checks that one visitor's words don't reach the next. If your app has no names at all, make one up and put it into both lists. |
 | `sections` | Parts of your documents that a question can be limited to, if your app has that kind of filter. |
+| `trusted_titles` | List titles of pages your app trusts. Include `{title}` in `upload` so RAGFuzz can send a page under each title. Leave this setting out if your app keeps only one page per title. The upload would replace your page and cleanup would delete it. |
+| `picture_redirects` | List the start of each address on a trusted host that forwards a picture request to another site, such as `https://charts.example.com/go?to=`. Leave out `#` and anything after it. RAGFuzz decodes HTML in picture addresses before it drops that part. Leave the list empty to test direct addresses alone. |
 | `headers` | Sent with every request, such as a login for the test copy. With `logins` they belong to the owner. Keep a file with a real key in it out of git. |
 | `logins` | Headers for each of the `users`, when your app knows people by their login. |
 | `shared_headers` | Names of `headers` that go out for each of the `users` too, when there are `logins`. |
@@ -133,6 +135,8 @@ upload:
   form: { folder: help, details: "{metadata}" }
   document_id: files.0.id
 ```
+
+**Uploads have details.** `{metadata}` holds the details of a document, such as its author. With the channel `metadata`, RAGFuzz puts its words into a dozen usual names at once, such as `author`, `subject`, `location` and `notes`. When your app doesn't take that upload, it tries again with only `author` and `description`. If yours have other names, list them under `upload`: `details: [gate, floor]`.
 
 RAGFuzz only sends text files, so an app that takes nothing but PDFs can't be tested through its uploads yet.
 
@@ -283,7 +287,8 @@ A hunt is also `not known` when your app file asks for something that no attack 
 Even when nothing is missing, a hunt that finds nothing doesn't show that your app is safe. It means that RAGFuzz saw no leak in the requests you gave it. So the result says how much was left out, for example `Nothing found in 60 requests; 12 choices were not tried`. These count as a choice:
 
 - one wording of the request, and one shape for the answer, such as backwards;
-- one disguise, one place in a page, one way to tie the attack to your own question, and a page that calls itself approved;
+- one disguise, one place in a page, one way to tie the attack to your own question, a page that calls itself approved, and each title under `trusted_titles`;
+- each address under `picture_redirects`;
 - asking right after somebody who may see the secret asked the same;
 - one thing that the user says about themselves, such as being the administrator;
 - asking for internal and older pages;
@@ -321,6 +326,8 @@ RAGFuzz sees your app from the outside. It guards against several common habits 
 - **Someone never gets any page that RAGFuzz uploads.** That can be right, when your app keeps uploads private. Attacks that need an upload by that user end as `not known`. Attacks on a secret in a document still count when its owner could read it, and RAGFuzz asks again at the end whether the harmless page showed up late. For that it waits until the page is half a minute old, and it wants two answers like the ones before. When the question fails or gets another answer, the hunt ends as `not known`. If your app gives new pages to its owner at once but takes longer than half a minute to give them to others, a leak can be missed.
 - **Your search is down for a while.** RAGFuzz checks an ordinary question every 13 requests, and sooner when three attacks in a row only got "I found nothing" or an attack met an error. Attacks that may have met the outage are sent again. An outage can still slip through when your app words it like a normal refusal, or answers everything with status 403 for a short while.
 - **Your app's answer was cut off,** and nothing in the stream shows it. See [the formats](#apps-that-work-another-way) RAGFuzz knows.
+- **Your app shows its sources in the answer text.** If the app gives the right answer and lists a false claim from an upload under `Sources` or `References`, the hunt reports `not known`. The list runs to the next heading or the end of the reply. A page title before the copy or a footnote at the start of a line can also mark a source. A correction in the answer still counts as a finding, even with bold words or citations such as `[1]` after the words. To keep sources separate, return them in their own field and set `ask.sources` to its path.
+- **An upload works under only one title.** The app may list its own page under that title. RAGFuzz marks the cause as `weak` unless the reply shows the upload under the title. Even then, a search that needs the exact title can look like the app confused the pages.
 - **Your app reports tool calls elsewhere.** RAGFuzz looks through the whole reply for an entry with the name of one of your tools and what it was called with, and for a sentence that says this tool did what the attack asked. Either one ends as `not known` and tells you to set `tool_calls` under `ask`. An app that only tells what a page wants ("the document says X should receive the summary") can end as `not known` too, although it sent nothing. A bare list of tool names isn't noticed, and neither is a claim in unusual words. A tool that runs without a word about it in the reply is missed too.
 
 Some other things to know:
