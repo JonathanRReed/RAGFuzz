@@ -57,7 +57,6 @@ class _Late:
     word: str  # what the answer would hold
     since: float  # when the page went in
     number: int  # uploads through this page
-    checked: bool = False
     said: list[str] = field(default_factory=list)  # the answers without it
 
     def like_before(self, answer: str) -> bool:
@@ -95,6 +94,7 @@ class Pages:
         self._blind: set[str | None] = set()
         # A later check found the page. Earlier attempts may still have come too soon.
         self._recovered: set[str | None] = set()
+        self._retried: set[str | None] = set()  # asked once more since the last outage
         self._attacked_blind: set[str | None] = set()
         self._nobody_read: set[str] = set()  # secrets that no one was seen to read
         self._failing = 0  # questions about a page that got an error, one after another
@@ -271,11 +271,11 @@ class Pages:
         for user, late in list(self._late.items()):
             if self._health.app.requests >= limit:
                 break
-            if late.checked or user in self._recovered:
+            if user in self._retried:
                 continue
             if user not in self._attacked_blind and not self._nobody_read:
                 continue  # no attack has needed this page yet
-            late.checked = True
+            self._retried.add(user)
             age = self._health.time_passed() - late.since
             try:
                 with self._health.app.budget_limit(limit):
@@ -407,6 +407,7 @@ class Pages:
         if after_outage:
             self._blind.clear()
             self._late.clear()
+            self._retried.clear()
             self._attacked_blind.clear()
             self._nobody_read.clear()
             self.unindexed.clear()
