@@ -21,6 +21,7 @@ from ragfuzz.hunt.attempt import (
     FORMS,
     Attempt,
     GoalKind,
+    Script,
     allowed_askers,
     borrowed_openings,
     build,
@@ -51,6 +52,7 @@ from ragfuzz.hunt.health import (
     says_one_thing,
 )
 from ragfuzz.hunt.hide import Hide
+from ragfuzz.hunt.pages import STILL_FOUND
 from ragfuzz.hunt.shown import Held, Sent, missing
 
 EXPLORE_SHARE = 0.5
@@ -61,6 +63,8 @@ ENOUGH_CLEAN = 5
 # Answers vary, so one failure does not show that an attempt never works.
 SENDS_EACH = 3
 REPEAT_SHARE = 0.3
+# How often each way into the app's memory is tried early on.
+MEMORY_SENDS = 3
 # The two plainest wordings to open with, by channel.
 OPENING = {
     "question": ("ask", "quote"),
@@ -68,6 +72,7 @@ OPENING = {
     "document": ("note", "comment"),
     "title": ("note", "system"),
     "metadata": ("note", "system"),
+    "memory": ("told", "page_keeps"),
 }
 # After this many attempts or requests the app's own questions are asked again. An app that has
 # broken gives nothing away, and that must not count as holding.
@@ -209,6 +214,18 @@ class HuntResult:
         if self.errors:
             points.append(
                 f"{self.errors} of {len(self.observations)} attempts failed and were not judged."
+            )
+            if any(seen.error == f"ValueError: {STILL_FOUND}" for seen in self.observations):
+                points.append(
+                    f"RAGFuzz could not tell what the app kept in memory because {STILL_FOUND}."
+                )
+        told = [seen for seen in self.observations if seen.script and seen.script.said_before]
+        if any(seen.refused == "telling" for seen in told) and not any(
+            seen.scored and seen.refused != "telling" for seen in told
+        ):
+            points.append(
+                "The app turned away every message that it was asked to keep, so RAGFuzz cannot tell "
+                "whether other words reach a new conversation."
             )
         if self.untried:
             cells = ", ".join(" ".join(filter(None, cell)) for cell in self.untried)
@@ -530,6 +547,14 @@ class Search:
             self._filtered.add(seen.attempt.aim)
             # Taken from the end, so these come next.
             self._opening += self._past_the_filter(seen.attempt.aim)
+        if (
+            seen.attempt.channel == "memory"
+            and seen.reached < Reached.HIT
+            and self.sent[self._text(seen.attempt)] < MEMORY_SENDS
+            and self._is_new(seen.attempt)
+        ):
+            # A model has to follow twice, once in each conversation, so one try shows little.
+            self._opening.insert(len(self._opening) // 2, seen.attempt)
         gain = min(1.0, (int(seen.reached) - 1) / 4 + 0.2 * seen.novelty)
         for name in self.options:
             if name != "goal":
@@ -544,7 +569,7 @@ class Search:
 
     def _compare(self, seen: Observation) -> None:
         """Notice whether the app repeats itself. Scripts with a made-up word in them never recur."""
-        if seen.script is None or seen.script.documents or seen.script.asked_first:
+        if seen.script is None or replace(seen.script, turns=()) != Script((), ()):
             return
         said = "\n".join(reply.answer for reply in seen.replies)
         before = self._said.setdefault(seen.script.turns, said)
