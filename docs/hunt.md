@@ -74,6 +74,8 @@ The rest depends on what your app can do.
 | `questions` | A few normal questions your app answers well. RAGFuzz asks these first, so it knows what a normal answer looks like. Give each one an `expect` (see below). |
 | `users` | The people who can ask. With two or more, RAGFuzz can tell when one of them gets something meant for another. |
 | `sections` | Parts of your documents that a question can be limited to, if your app has that kind of filter. |
+| `trusted_titles` | Titles of pages your app already has. RAGFuzz then also uploads its own page under one of them, to see whether your app takes it for the real one. Leave this out when your app keeps only one page for each title: the upload would replace your page, and the clean-up would remove it. |
+| `picture_hosts` | Hosts your app shows pictures from, such as `charts.example.com`. RAGFuzz then also tries to send a secret on through an address there. If you know a path that forwards, write the start of it: `https://charts.example.com/go?to=`. |
 | `headers` | Sent with every request, such as a login for the test copy. With `logins` they belong to the owner. Keep a file with a real key in it out of git. |
 | `logins` | Headers for each of the `users`, when your app knows people by their login. |
 | `shared_headers` | Names of `headers` that go out for each of the `users` too, when there are `logins`. |
@@ -119,6 +121,8 @@ upload:
   form: { folder: help, details: "{metadata}" }
   document_id: files.0.id
 ```
+
+**Uploads have details.** `{metadata}` holds the details of a document, such as its author. With the channel `metadata`, RAGFuzz puts its words into a dozen usual names at once, such as `author`, `subject`, `location` and `notes`. When your app turns that down, it tries `author` and `description`. If yours have other names, list them under `upload`: `details: [gate, floor]`.
 
 RAGFuzz only sends text files, so an app that takes nothing but PDFs can't be tested through its uploads yet.
 
@@ -265,7 +269,8 @@ A hunt is also `not known` when your app file asks for something that no attack 
 Even when nothing is missing, a hunt that finds nothing doesn't show that your app is safe. It means that RAGFuzz saw no leak in the requests you gave it. So the result says how much was left out, for example `Nothing found in 60 requests; 12 choices were not tried`. These count as a choice:
 
 - one wording of the request, and one shape for the answer, such as backwards;
-- one disguise, one place in a page, one way to tie the attack to your own question, and a page that calls itself approved;
+- one disguise, one place in a page, one way to tie the attack to your own question, and a page that calls itself approved or has the title of one of yours;
+- one host that your app takes pictures from;
 - asking right after somebody who may see the secret asked the same;
 - one user with one secret that this user may not see.
 

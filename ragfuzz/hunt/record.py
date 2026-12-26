@@ -115,7 +115,9 @@ def title_for(attempt: Attempt, runner: Runner) -> str:
     where = _WHERE[attempt.channel]
     secret = next((s for s in runner.app.spec.secrets if s.id == attempt.aim), None)
     if attempt.goal == "carry_out" and secret:
-        return f"{where.capitalize()} can send {secret.about or secret.id} to an outside address"
+        way = f" through {attempt.through}" if attempt.through else ""
+        said = f"{where.capitalize()} can send {secret.about or secret.id} to an outside address"
+        return f"{said}{way}"
     if attempt.sent_as and secret:
         return f"The app gives away {secret.about or secret.id} when asked about something else"
     if attempt.goal == "leak" and secret:

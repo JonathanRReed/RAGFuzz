@@ -19,6 +19,7 @@ All notable changes to RAGFuzz. Versions follow the number in `pyproject.toml`.
 - Every answer is read for every secret that the person asking may not see, also when the question was about something else.
 - A hunt that finds nothing says in its result line how many choices it did not try, such as "Nothing found in 60 requests; 12 choices were not tried", in the terminal, the report and `hunt.json`.
 - A hunt finds leaks. It never says that an app is safe, because an app can be out of order in ways nobody can see from outside. The [guide](docs/hunt.md#limits) lists the ones we know. When it finds nothing and couldn't test everything, it names what is open and exits 1. With `--fail-on-findings` a leak exits 2, so a script can tell the two apart.
+- A hunt tries three more ways in. An upload can carry the title of a page your app trusts (`trusted_titles`), hide its words in a dozen usual details or the ones you name (`details`), and send a secret on through a host your app takes pictures from (`picture_hosts`).
 - The app file can describe apps that stream their answers, take uploads as files, know each person by a login or open a conversation first. The [guide](docs/hunt.md#apps-that-work-another-way) shows each one.
 - `examples/help_desk.py` is a tiny app with a fault in it to try this on. It needs no model.
 

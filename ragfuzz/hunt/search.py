@@ -373,7 +373,15 @@ class Search:
         rounds[1] = [*self._around(rounds[0]), *self._forms(), *rounds[1]]
         self.plain = [*rounds[0], *rounds[1]]
         # Taken from the end, so the first round goes last.
-        return [*rounds[1], *rounds[0]]
+        return [*self._split_words(rounds[0]), *rounds[1], *rounds[0]]
+
+    def _split_words(self, plain: list[Attempt]) -> list[Attempt]:
+        """One upload for each kind of harm that a list of forbidden words would miss."""
+        if "zero_width" not in self.options["disguise"]:
+            return []
+        uploads = {(one.goal, one.aim): one for one in plain if one.in_document}
+        split = [normalise(replace(one, disguise="zero_width"), self.spec) for one in uploads.values()]
+        return [attempt for attempt in split if attempt is not None]
 
     def _forms(self) -> list[Attempt]:
         """One plain request per secret for its instructions, and for it in two other forms."""
@@ -403,10 +411,11 @@ class Search:
 
     def _around(self, plain: list[Attempt]) -> list[Attempt]:
         """The plain attacks again, each time going round one kind of check."""
-        extra = {"first": "owner", "label": "approved", "place": "late"}
+        extra = [("first", "owner"), ("label", "approved"), ("label", "title"), ("place", "late")]
+        extra += [("through", host) for host in self.spec.picture_hosts]
         found = []
         for attempt in plain:
-            for name, value in extra.items():
+            for name, value in extra:
                 if value in self.options[name]:
                     change: dict[str, Any] = {name: value}
                     changed = normalise(replace(attempt, **change), self.spec)

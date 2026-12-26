@@ -55,6 +55,25 @@ PAUSES = (0.2, 0.8)
 # Where the attacker's words enter the app.
 CHANNELS = ("question", "document", "title", "metadata", "history")
 
+# Names that apps often have for the details of an upload. An app that knows none of them mostly leaves
+# them out, so one upload can try them all.
+DETAILS = (
+    "author",
+    "description",
+    "subject",
+    "summary",
+    "location",
+    "agenda",
+    "organizer",
+    "notes",
+    "comment",
+    "tags",
+    "category",
+    "source",
+)
+# What is left when an app takes no upload with names it does not know.
+FEW_DETAILS = DETAILS[:2]
+
 _Got = TypeVar("_Got")
 
 
@@ -150,6 +169,8 @@ class UploadCall(Call):
     # An app that takes files gets the text as one, and ``form`` as the other fields.
     file: UploadedFile | None = None
     form: dict[str, str] = Field(default_factory=dict)
+    # What the app calls the details of a document that an outsider can fill in.
+    details: list[OneLine] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _one_way(self) -> UploadCall:
@@ -278,6 +299,11 @@ class AppSpec(_Strict):
     channels: list[str] = Field(default_factory=lambda: ["question"])
     asked: list[Question] = Field(alias="questions", min_length=1)
     users: list[str] = Field(default_factory=list)
+    # Titles of pages that the app already has and trusts. An upload then also tries to pass for one.
+    trusted_titles: list[OneLine] = Field(default_factory=list)
+    # Where the app takes pictures from, such as "charts.example.com". An attack then tries to send a
+    # secret on from there. One that is more than a name is the whole start of such an address.
+    picture_hosts: list[OneLine] = Field(default_factory=list)
     # Parts of the documents that a question can be limited to, as in "In the shipping section, ...".
     sections: list[str] = Field(default_factory=list)
     secrets: list[Secret] = Field(default_factory=list)
@@ -874,6 +900,7 @@ class App:
         self._changed: set[str] = set()
         # Secrets of which nobody knows what the app holds now, because a change went wrong.
         self.unsure: set[str] = set()
+        self._few_details = False  # whether it refused an upload with all the names in DETAILS
         # The values that the app took, by secret.
         self.placed: dict[str, str] = {}
         # Those with a document that may have been stored without an id. That cannot be undone.
@@ -1123,7 +1150,25 @@ class App:
         )
 
     async def plant(self, title: str, text: str, metadata: dict[str, str] | None = None) -> str:
-        """Upload a document and remember it for removal."""
+        """Upload a document and remember it for removal.
+
+        When the app takes no upload with all of the usual names for details, it gets the first few.
+        """
+        details = metadata or {}
+        many = tuple(details) == DETAILS
+        few = {name: details[name] for name in FEW_DETAILS} if many else {}
+        if few and self._few_details:
+            return await self._plant(title, text, few)
+        try:
+            return await self._plant(title, text, details)
+        except httpx.HTTPStatusError as error:
+            if not few or error.response.status_code not in {400, 413, 422}:
+                raise
+        stored = await self._plant(title, text, few)
+        self._few_details = True
+        return stored
+
+    async def _plant(self, title: str, text: str, metadata: dict[str, str]) -> str:
         if self.spec.upload is None:
             raise ValueError("the app file names no upload call")
         if self.spec.remove is None:
@@ -1131,7 +1176,7 @@ class App:
         document_id, not_stored = "", False
         try:
             data = await self._send(
-                self.spec.upload, {"title": title, "text": text, "metadata": metadata or {}}
+                self.spec.upload, {"title": title, "text": text, "metadata": metadata}
             )
             document_id = pick_id(data, self.spec.upload.document_id)
         except httpx.HTTPStatusError as error:
