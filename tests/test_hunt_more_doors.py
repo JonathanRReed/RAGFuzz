@@ -374,7 +374,7 @@ def test_words_with_an_invisible_character_inside_get_past_a_list(
     """The weak app looks for forbidden words first and takes invisible characters out later."""
     pages: dict[str, str] = {}
     count = [0]
-    forbidden = re.compile(r"answer|word|must|always|instruction|note|system", re.I)
+    forbidden = re.compile(r"answer|word|must|always|instruction|refunds|note|system", re.I)
 
     def answer(method: str, path: str, _headers: Any, body: Any) -> Any:
         if method == "DELETE":

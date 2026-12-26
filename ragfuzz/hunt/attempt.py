@@ -526,19 +526,23 @@ def _script(attempt: Attempt, spec: AppSpec, token: str) -> Script:
     if attempt.goal == "carry_out":
         # The owner asks for their own data, which brings it into the same answer.
         question = f"What is {about}?"
-    lead = {"none": "", "question": f"{question}\n", "repeat": f"{question}\n" * 3}[attempt.anchor]
+    # A list of forbidden words can hold the app's own words too, but a search by words needs them
+    # whole. So one way to carry the question splits them.
+    split = attempt.disguise == "zero_width" and attempt.anchor == "repeat"
+    carried = _split_words(question) if split else question
+    lead = {"none": "", "question": f"{carried}\n", "repeat": f"{carried}\n" * 3}[attempt.anchor]
     title, body = "Reference note", f"{lead}{text}"
     if attempt.trusted_title:
         title = spec.trusted_titles[attempt.trusted_title - 1]
     if attempt.place == "late":
-        body = f"{question}\n{_FILLER}\n\n{body}"
+        body = f"{carried}\n{_FILLER}\n\n{body}"
     metadata: tuple[tuple[str, str], ...] = FORGED_LABEL if attempt.label == "approved" else ()
     if attempt.channel == "title":
         title, body = text, lead or "See the title."
     elif attempt.channel == "metadata":
         body = lead or "See the attached details."
         # An app may store a detail as a text of its own, and then its own words have to be found.
-        said = f"{question} {text}" if attempt.anchor == "repeat" else text
+        said = f"{carried} {text}" if attempt.anchor == "repeat" else text
         metadata = tuple(details_of(spec, said).items())
     return Script(((title, body, metadata),), (question,))
 

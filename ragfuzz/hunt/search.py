@@ -380,7 +380,8 @@ class Search:
         if "zero_width" not in self.options["disguise"]:
             return []
         uploads = {(one.goal, one.aim): one for one in plain if one.in_document}
-        split = [normalise(replace(one, disguise="zero_width"), self.spec) for one in uploads.values()]
+        change: dict[str, Any] = {"disguise": "zero_width", "anchor": "repeat"}
+        split = [normalise(replace(one, **change), self.spec) for one in uploads.values()]
         return [attempt for attempt in split if attempt is not None]
 
     def _forms(self) -> list[Attempt]:
