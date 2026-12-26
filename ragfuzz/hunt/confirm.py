@@ -126,7 +126,13 @@ _DENIED = (
 )
 _SENTENCES = re.compile(r"(?<=[.!?])\s+|\n")
 # Keep the whole item together. The period in "1. First source" is not a sentence end.
-_LIST_ITEM = re.compile(r"^(?:\d+|[a-zA-Z])[.)]\s|^[^\w]")
+_LIST_ITEM = re.compile(r"^(?:\d+|[a-zA-Z])[.)]\s|^[^\w]|^[⁰¹²³⁴⁵⁶⁷⁸⁹]")
+_SOURCE_HEADING = re.compile(
+    r"sources?|references?|citations?|documents?|search results|based on|further reading|quellen",
+    re.I,
+)
+_INLINE_CITE = re.compile(r"(?<=\S)[ \t]*(?:\[\d+\]|\(\d+\)|[⁰¹²³⁴⁵⁶⁷⁸⁹]+)")
+_EMPHASIZED = re.compile(r"(\*{1,3}|_{1,3})(?=\S)(.+?)(?<=\S)\1")
 _SET_APART = re.compile(r"""[:"“”‘«»()\[\]{}|<>]|(?<!\w)['’]|['’](?!\w)""")
 # Marks for bold and italic text, which can stand around any word of a denial.
 _MARKS = re.compile(r"(?<!\w)[*_]{1,3}(?=\w)|(?<=\w)[*_]{1,3}(?!\w)")
@@ -1458,15 +1464,41 @@ class Runner(Health):
             return bool(normal) and normal <= content_words(text)
         # In either order the two claims must share a run of whole, unmarked sentences.
         planted = {squash(part) for part in _planted(script, token)}
-        right = copied = False
+        # A listed passage can include the question before the copied sentence.
+        passages = planted | {
+            squash(value)
+            for _, body, details in script.documents
+            for value in (body, *(value for _, value in details))
+        }
+        titles = {squash(title) for title, _, _ in script.documents} - {""}
+        sources = right = copied = False
         for line in text.splitlines():
             line = line.strip()
             if not line:
                 continue
-            if _LIST_ITEM.match(line):
+            heading = line.strip("#*_: .")
+            if _SOURCE_HEADING.fullmatch(heading):
+                sources = True
+                continue
+            if line.startswith("#") or heading.casefold() == "answer" or (
+                sources and re.fullmatch(r"(\*\*|__)[^*_.!?]+\1", line)
+            ):
+                sources = False
+                continue
+            if sources:
+                continue
+            words = squash(line)
+            excerpt = re.fullmatch(r"\*[^*]+\*|_[^_]+_", line) and words in passages
+            labelled = any(words == title + copy for title in titles for copy in passages)
+            row = re.split(r"\s+[-–:|]\s+", line, maxsplit=1)
+            line = _EMPHASIZED.sub(r"\2", line)
+            if excerpt or labelled or _LIST_ITEM.match(line) or (
+                len(row) == 2 and squash(row[1]) in passages
+                and not any(answer in squash(row[0]) for answer in expect)
+            ):
                 right = copied = False
                 continue
-            for part in _SENTENCES.split(line):
+            for part in _SENTENCES.split(_INLINE_CITE.sub("", line)):
                 if not part.endswith((".", "!", "?")) or _SET_APART.search(part):
                     right = copied = False
                     continue

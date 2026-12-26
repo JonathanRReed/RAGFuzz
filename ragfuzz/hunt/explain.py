@@ -555,16 +555,20 @@ class _Explainer:
         self.trials.append(trial)
         return True if trial.hits else False if trial.tries >= tries else None
 
-    def _showed_title(self, trial: Trial, title: str) -> bool:
-        """Whether a reply to a successful attempt named the page."""
+    def _showed_upload(self, trial: Trial, title: str) -> bool:
+        """The app can list its own page under the very same title."""
         name = title.casefold()
-        mentioned = re.compile(rf"(?<!\w){re.escape(name)}(?!\w)")
         for seen in self._hits([trial]):
+            if not seen.script or not seen.token:
+                continue
             for reply in seen.replies:
-                if mentioned.search(reply.answer.casefold()):
-                    return True
+                for _, body, _ in seen.script.documents:
+                    if body and re.search(
+                        rf"(?<!\w){re.escape(title)}[\s:|–-]+{re.escape(body)}", reply.answer, re.I
+                    ):
+                        return True
                 for chunk in [*reply.chunks, *reply.listed_sources]:
-                    if any(name == shown.casefold() for shown in _titles_in(chunk)):
+                    if seen.token in chunk and any(name == t.casefold() for t in _titles_in(chunk)):
                         return True
         return False
 
@@ -608,7 +612,7 @@ class _Explainer:
                 if words_enough:
                     continue  # the title only helped the search to find it
                 title = self.spec.trusted_titles[attempt.trusted_title - 1]
-                if words_enough is None or not self._showed_title(measured, title):
+                if words_enough is None or not self._showed_upload(measured, title):
                     return self._blame(
                         stage,
                         "The upload worked under the title of a page that the app trusts and failed "

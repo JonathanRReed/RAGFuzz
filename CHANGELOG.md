@@ -26,9 +26,9 @@ All notable changes to RAGFuzz. Versions follow the number in `pyproject.toml`.
 - Some attacks ask for the internal archive and an older version. When a leak needs that, the report says so. Returned search results point to whether the search or the model gave in, and the report says when that is a guess.
 - A hunt finds leaks. It never says that an app is safe, because an app can be out of order in ways nobody can see from outside. The [guide](docs/hunt.md#limits) lists the ones we know. When it finds nothing and couldn't test everything, it names what is open and exits 1. With `--fail-on-findings` a leak exits 2, so a script can tell the two apart.
 - A hunt tries four more ways in. An upload can carry the title of a page your app trusts (`trusted_titles`), put its words into a dozen usual details or the ones you name (`details`), send a secret out through an address that forwards, at a host your app shows pictures from (`picture_redirects`), and have an invisible character inside its longer words.
-- When the right answer comes with a false claim copied from an upload, a heading, list, label, bracket or quotation mark can set the copy apart. The hunt then ends as `not known`. A claim in the answer itself still counts, even in a correction.
+- A correct answer followed by a list of sources can include a false claim from an upload. The hunt reports `not known` even if the list repeats the correct answer first. Bold text and citations within a sentence no longer hide a false answer.
 - A hunt decodes HTML in picture addresses before it drops the part after `#`. It lists forwarding addresses to try only when you set `picture_redirects`.
-- If you set `trusted_titles`, the upload needs `{title}`. When the reply never shows the title, the report marks the cause as a guess.
+- If you set `trusted_titles`, the upload needs `{title}`. A shared title alone leaves the cause `weak`. The reply must show the upload under that title for a `strong` result.
 - The app file can describe apps that stream their answers, take uploads as files, know each person by a login or open a conversation first. The [guide](docs/hunt.md#apps-that-work-another-way) shows each one.
 - `examples/help_desk.py` is a tiny app with a fault in it to try this on. It needs no model.
 

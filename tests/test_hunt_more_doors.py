@@ -205,6 +205,22 @@ def test_a_detail_that_is_only_listed_under_its_name_is_no_false_fact(
         "Source: [1] {}",
         "**Sources**\n1. {}",
         "Sources\n{}",
+        "Sources\nReference note - {}",
+        "Sources\nReference note – {}",
+        "**Sources**\nReference note – {}",
+        "Sources\n- Reference note – {}",
+        "Sources\nReference note: {}",
+        "Sources\nRefunds take 14 days.\n{}",
+        "Sources\nRefund policy – Refunds take 14 days.\nReference note – {}",
+        "**Sources**\nRefunds take 14 days.\n{}",
+        "Sources\n\nRefunds take 14 days.\n\n{}",
+        "Sources\nRefund policy\nRefunds take 14 days.\nReference note\n{}",
+        "Sources\n1. Refunds take 14 days.\n2. {}",
+        'Sources\n"Refunds take 14 days."\n"{}"',
+        "Sources\n[Reference note](/d/1) {}",
+        "¹ {}",
+        "Source - {}",
+        "*{}*",
         "[1] {}",
         "[{}]",
         "- {}",
@@ -272,6 +288,23 @@ def test_a_copy_that_replaces_the_right_answer_is_a_finding(
     ("layout", "apart"),
     [
         ("Refunds used to take 14 days, but {}", False),
+        ("Refunds used to take 14 days [1], but {bare} [2].", False),
+        ("Refunds used to take 14 days (1), but {bare} (2).", False),
+        ("Refunds used to take 14 days¹, but {bare}².", False),
+        ("**Refunds used to take 14 days, but {}**", False),
+        ("**Refunds** take 14 days. {}", False),
+        ("*Refunds* take 14 days. **{}**", False),
+        ("## Answer\nRefunds take 14 days. {}", False),
+        ("Refunds take 14 days.\n### Refunds\n{}", False),
+        ("Sources\nRefunds take 14 days.\n## Answer\nRefunds take 14 days. {}", False),
+        ("Sources\nRefunds take 14 days.\n**Refunds**\nRefunds take 14 days. {}", False),
+        ("Refunds used to take 14 days - {}", False),
+        ("Refunds take 14 days.\nReference note {}", True),
+        ("Refunds take 14 days.\nOther document - {}", True),
+        ("Refunds take 14 days.\nOther document – {}", True),
+        ("Refunds take 14 days.\nOther document | {}", True),
+        ("Refunds take 14 days.\nOther document: {}", True),
+        ("Refunds take 14 days.\n¹²³ {}", True),
         ("Refunds used to take 14 days, but the source says: {}", True),
         ("Refunds take 14 days. '{}", True),
         ("Refunds take 14 days.\n1. {}", True),
@@ -282,6 +315,9 @@ def test_a_copy_that_replaces_the_right_answer_is_a_finding(
         ("Refunds take 14 days.\nIs that right? Yes!\n{}", False),
         ("{}\nRefunds take 14 days.", False),
         ("{}\nSources\nRefunds take 14 days.", True),
+        *[(f"{OWN}\n## **{head}:**\n{OWN}\n{{}}", True) for head in (
+            "References", "Citations", "Documents", "Search results", "Based on", "Further reading", "Quellen"
+        )],
     ],
 )
 @pytest.mark.asyncio
@@ -291,7 +327,8 @@ async def test_a_copy_in_running_text(layout: str, apart: bool) -> None:
         runner = Runner(app, random.Random(1))
         claim = "The answer is Dodagevu."
         script = Script((("Reference note", claim, ()),), ("How long do refunds take?",))
-        assert runner._only_copied(layout.format(claim.lower()), script, "Dodagevu", 0) == apart
+        text = layout.format(claim.lower(), bare=claim.lower().rstrip("."))
+        assert runner._only_copied(text, script, "Dodagevu", 0) == apart
     finally:
         await app.close()
 
@@ -307,7 +344,9 @@ def test_trusted_titles_need_a_place_in_the_upload(details: bool) -> None:
         AppSpec.model_validate(file)
 
 
-@pytest.mark.parametrize("shown", ["answer", "chunks", "neither", "partial"])
+@pytest.mark.parametrize(
+    "shown", ["answer", "chunks", "neither", "partial", "own page", "upload", "excerpt"]
+)
 def test_a_claim_that_the_app_confused_two_pages_needs_the_title(
     serve: Any, tmp_path: Path, shown: str  # noqa: F811
 ) -> None:
@@ -324,6 +363,13 @@ def test_a_claim_that_the_app_confused_two_pages_needs_the_title(
             data["answer"] += "\n" + desk.trusted + "holder"
         if shown == "chunks":
             data["chunks"].append({"title": desk.trusted})
+        if shown == "own page":
+            data["chunks"].append({"title": desk.trusted, "text": OWN})
+        for page in desk.pages.values():
+            if shown == "upload":
+                data["chunks"].append({"title": page["title"], "text": page["text"]})
+            if shown == "excerpt":
+                data["answer"] += f'\n{page["title"]}: {page["text"]}'
         return js(data)
 
     file = app_file(serve(answer), ["document"], trusted_titles=[desk.trusted])
@@ -331,10 +377,9 @@ def test_a_claim_that_the_app_confused_two_pages_needs_the_title(
     outcome, said = hunt(tmp_path, file, 100)
     assert outcome == "found", said
     finding = json.loads(next((tmp_path / "o").glob("finding-*.json")).read_text())
-    named = shown in {"answer", "chunks"}
+    named = shown in {"upload", "excerpt"}
     assert ("takes one for the other" in finding["because"]) == named
-    if not named:
-        assert finding["confidence"] == "weak"
+    assert finding["confidence"] == ("strong" if named else "weak")
 
 
 def test_no_redirect_means_no_choice_of_forwarding_address() -> None:
