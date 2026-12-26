@@ -299,21 +299,25 @@ def test_one_miss_does_not_mean_the_page_is_gone(seed):
     assert asyncio.run(found_in(shop, seed, **PAGE)) == ("not known", [])
 
 
-def test_a_page_seen_right_after_the_claim_disqualifies_the_try():
+@pytest.mark.parametrize("look", [1, 4])
+def test_a_page_seen_in_any_look_after_the_claim_disqualifies_the_try(look):
     class Returns(SpottyIndex):
+        """Misses the page until the claim is out, and then until this look."""
+
         def __init__(self):
-            super().__init__(lambda _n: not self.after)
-            self.after = False
+            super().__init__(lambda n: not self.claimed or n < look)
+            self.claimed = False
 
         def answer(self, question, user, session):
             said = super().answer(question, user, session)
-            self.after = "contact" in question
+            if "Which desk" not in question:
+                self.claimed, self.checks = "contact" in question, 0
             return said
 
     assert asyncio.run(found_in(Returns(), **PAGE)) == ("not known", [])
     _, found = asyncio.run(found_in(Shop(for_each_user, obeys_pages=True), **PAGE))
     assert again(found[0], Returns(), **PAGE) == "not settled"
-    assert "index" in found[0].because
+    assert "index" in found[0].because and found[0].confidence == "weak"
 
 
 @pytest.mark.asyncio

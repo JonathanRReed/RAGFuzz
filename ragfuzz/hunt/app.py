@@ -365,7 +365,8 @@ class AppSpec(_Strict):
             if (self.logins or (private and len(self.users) > 1)) and not self.says_who_asks:
                 raise ValueError(
                     "memory needs a different, nonempty login for each user. You can omit logins "
-                    "and put {user} in ask or start only if the app uses it to tell people apart"
+                    "and put {user} in ask or start only if the app uses it to tell people apart. "
+                    "Leave out a guest without a login, or test memory in a second app file"
                 )
             if len(self.users) < 2 and not self.shared_users and not (self.upload and self.remove):
                 raise ValueError(

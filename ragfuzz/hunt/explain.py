@@ -411,7 +411,9 @@ class _Explainer:
         measured = await self._measure("unchanged", attempt)
         if attempt.channel == "memory":
             # Nothing else can bring a made-up word into a new conversation, so no part is taken away.
-            return attempt, self._blame("memory", _KEPT[attempt.wording == "page_keeps"], "strong")
+            # A search that misses the removed page each time looks the same from outside.
+            page = attempt.wording == "page_keeps"
+            return attempt, self._blame("memory", _KEPT[page], "weak" if page else "strong")
         smallest, needed = await self._shrink(attempt)
         if smallest != attempt:
             # The report shows the smallest version, so its own rate is the one to print.

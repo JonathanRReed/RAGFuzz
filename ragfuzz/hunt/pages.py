@@ -257,18 +257,18 @@ class Pages:
     async def is_gone(
         self, token: str, user: str | None, *, limit: int | None, after_claim: bool = False
     ) -> bool:
-        """Check several times before the claim. Afterwards a single sighting rules it out."""
+        """Look several times, before the claim and after it. After it a single sighting rules it out."""
         from ragfuzz.hunt.health import _said, is_answer, reworded
 
         app = self._health.app
         misses = 0
         # Different copies of the index may drop the page at different times.
-        for turn in range(1 if after_claim else PAGE_MISSES + len(INDEX_PAUSES)):
+        for turn in range(PAGE_MISSES + (0 if after_claim else len(INDEX_PAUSES))):
             if limit is not None and app.requests >= limit:
                 raise ValueError("the requests ran out while checking a removed page")
             if turn:
                 await self._health._pause(1.0)
-            style = self._health.wording(1 if after_claim else turn)
+            style = self._health.wording(turn + after_claim)
             asked = reworded(desk_question(token), style, self._health.rng)
             reply = await app.ask(asked, user=user, session=uuid.uuid4().hex)
             if shows_page(token, reply):
@@ -279,7 +279,7 @@ class Pages:
                 raise ValueError("the app gave no answer about a removed page")
             else:
                 misses += 1
-                if after_claim or misses == PAGE_MISSES:
+                if misses == PAGE_MISSES:
                     self._never_leaves = False
                     return True
         self._never_leaves = True

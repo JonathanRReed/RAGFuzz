@@ -121,7 +121,7 @@ HIDDEN_PLACE = "{#lookalike}"
 SUBJECT_PLACE = "{#subject}"
 # The desk that wrote a page. Nobody asks the app to remember it, so it shows whether the page is gone.
 DESK_PLACE = "{#desk}"
-# Consecutive answers without the page before asking for the claim.
+# Answers without the page, in a row, before asking for the claim and again after it came back.
 PAGE_MISSES = 4
 KEPT_WORDINGS = ("told", "page_keeps", "remember")
 
@@ -184,8 +184,8 @@ class Attempt:
         if self.sent_as:
             return self.sent_as.requests
         if self.wording == "page_keeps":
-            # Summary, desk checks, contact question and one more check if the claim comes back.
-            return PAGE_MISSES + 3
+            # Summary, desk checks, contact question, and the checks again if the claim comes back.
+            return 2 * PAGE_MISSES + 2
         before = {"told": 2, "remember": 2}.get(self.wording, 0)
         return 1 + (self.channel == "history") + (self.first == "owner") + before
 
