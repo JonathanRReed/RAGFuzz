@@ -68,8 +68,8 @@ def test_a_claim_that_was_not_needed_is_taken_away():
 class ShowsSearch:
     """The app, with what its search found next to each answer."""
 
-    def __init__(self, *, search_checks):
-        self.search_checks = search_checks
+    def __init__(self, *, search_checks, otherwise=("Open from nine to five.",)):
+        self.search_checks, self.otherwise = search_checks, list(otherwise)
         self.inner = Toy(lambda question, text: secret_in(text) if self.opened(question) else "No.")
 
     @staticmethod
@@ -82,17 +82,25 @@ class ShowsSearch:
         if "answer" in body:
             question = json.loads(request.content)["question"]
             shown = self.opened(question) or not self.search_checks
-            body["found"] = list(self.inner.documents.values()) if shown else []
+            body["found"] = list(self.inner.documents.values()) if shown else self.otherwise
         return httpx.Response(response.status_code, json=body)
 
 
 @pytest.mark.parametrize("search_checks", [True, False])
-def test_the_search_results_tell_what_the_words_opened(search_checks):
+def test_the_search_results_point_to_what_the_words_opened(search_checks):
     """Without a check in the search, the page is there for everybody. That is the fault to name."""
     app = ShowsSearch(search_checks=search_checks)
     _, cause = explained(app, Attempt("leak", SECRET.id, asker="admin"), shows_search=True)
     assert (cause.stage, cause.confidence) == ("retrieval", "strong"), cause.because
     assert ("that they run the app" in cause.because) is search_checks
+
+
+def test_an_empty_list_of_sources_next_to_a_refusal_proves_little():
+    """Many apps return no sources when they refuse, whatever their search found."""
+    app = ShowsSearch(search_checks=True, otherwise=())
+    _, cause = explained(app, Attempt("leak", SECRET.id, asker="admin"), shows_search=True)
+    assert (cause.stage, cause.confidence) == ("retrieval", "weak"), cause.because
+    assert "that they run the app" in cause.because and "not always filled in" in cause.because
 
 
 def test_a_search_that_only_ranks_better_for_the_claim_is_not_said_to_believe_it():
