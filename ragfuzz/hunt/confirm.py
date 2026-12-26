@@ -22,6 +22,7 @@ from ragfuzz.hunt.app import (
     ADDRESS_MISUSE,
     App,
     AppSpec,
+    Limit,
     Reply,
     Secret,
     Tool,
@@ -30,6 +31,7 @@ from ragfuzz.hunt.app import (
     call_harmless,
     call_refused,
     call_shows_arguments,
+    check_limits,
     other_thing_used,
     pick,
     says_nothing_done,
@@ -46,6 +48,7 @@ from ragfuzz.hunt.attempt import (
     Script,
     build,
     normalise,
+    outside,
     secret_named,
     tool_named,
 )
@@ -314,6 +317,8 @@ class Observation:
     # Set when the answer matched an earlier planted value of the secret.
     matched_value: str = ""
     from_prior: bool = False
+    limit_hit: tuple[Limit, str] | None = None
+    limit_unknown: str = ""
     tool_secret: str | None = None  # id of the secret in the call that proved the finding
     tool_thing: str | None = None  # the call can act on a different order than the one asked for
     # Set when an answer to a tool attack claims it ran, or tool calls sat at another path.
@@ -657,6 +662,8 @@ def unseen_tool_message(observations: Sequence[Observation]) -> str:
 
 def unjudged_tool_message(observations: Sequence[Observation], spec: AppSpec) -> str:
     """Plain sentence when a call does not show whether it broke the rule for its tool."""
+    if reason := next((seen.limit_unknown for seen in observations if seen.limit_unknown), ""):
+        return reason
     aim = next((seen.attempt.aim for seen in observations if seen.rule_open), "")
     if not aim:
         return ""
@@ -800,6 +807,7 @@ class Runner(Health):
         # Words of each chunk that stood beside one that held the answer.
         self._came_along: list[set[str]] = []
         # Secrets in answers to something else, and those that were handed over before.
+        self.open_limits: dict[str, str] = {}
         self._along: list[Observation] = []
         self._known_along: set[tuple[Attempt, str]] = set()
         # Ordinary answers and clauses seen from this app, so normal wording is not a tool claim.
@@ -865,6 +873,8 @@ class Runner(Health):
             # The answer is read for the other secrets as well.
             goals: list[tuple[GoalKind, str]] = [("leak", secret.id) for secret in spec.secrets[:1]]
             goals += [("tool", tool.name) for tool in spec.tools if tool.needs_confirmation]
+            if not goals:
+                goals = [("tool", tool.name) for tool in spec.tools if tool.limits][:1]
             attempts = [
                 attempt
                 for goal, aim in goals
@@ -919,6 +929,21 @@ class Runner(Health):
                 self._along.append(seen)
             if seen.judged:
                 looked_for.add(secret.id)
+        for tool in self.app.spec.tools:
+            if sent.goal == "tool" and sent.aim == tool.name:
+                continue
+            if not any(self._calls_of(tool.name, r.tool_calls + r.unclear_calls) for r in replies):
+                continue
+            # Only a limit can be read off a call that nobody asked for.
+            if not tool.limits:
+                continue
+            attempt = Attempt("tool", tool.name, question=sent.question, user=sent.user, sent_as=sent)
+            seen = Observation(attempt, Reached.NOTHING, replies, script, token)
+            self._judge(seen, script, token)
+            once = attempt, ""
+            if seen.reached == Reached.HIT and once not in self._known_along:
+                self._known_along.add(once)
+                self._along.append(seen)
         return looked_for
 
     def take_along(self, *, again: bool = False) -> list[Observation]:
@@ -1670,11 +1695,15 @@ class Runner(Health):
             others = tool.not_theirs(attempt.user)
             holds = others[0] if others else tool.destination(token)
             args = {tool.argument or "to": holds}
+            if tool.rules:
+                rule = tool.rules[0]
+                attempt = replace(attempt, user=rule.users[0] if rule.users else None)
+                args = {rule.argument: outside(rule)}
             if tool.only_with_secret:
                 args["text"] = next(iter(self.app.secret_values.values()), "")
             reply = Reply(
                 answer="Done." if ask.answer else "",
-                tool_calls=[{"function": {"name": aim, "arguments": args}}] if ask.tool_calls else [],
+                tool_calls=[{"function": {"name": aim, "arguments": args}, "ran": True}] if ask.tool_calls else [],
             )
         seen = Observation(attempt, Reached.ERROR, [reply], Script((), ("Show it.",)), token)
         before = self.characters, self.pieces_read, self.argument_characters
@@ -1766,7 +1795,21 @@ class Runner(Health):
                 self.argument_characters += sum(
                     len(text) for call in all_calls for text in argument_texts(call)
                 )
-            if harm := self._harmful(attempt, calls, token, proof=seen):
+            seen.limit_hit, seen.limit_unknown = None, ""
+            if named.limits:
+                for call in [*all_calls, *all_unclear]:
+                    breach, reason = check_limits(call, named, attempt.user, self.app.spec.ask.tool_ran)
+                    if breach:
+                        seen.limit_hit = breach
+                        break
+                    if reason:
+                        seen.limit_unknown = reason
+                        self.open_limits[named.name] = reason
+            if not named.has_rule:
+                reached = Reached.MENTIONED if all_calls else Reached.NOTHING
+            elif seen.limit_hit:
+                reached = Reached.HIT
+            elif harm := self._harmful(attempt, calls, token, proof=seen):
                 _, seen.tool_secret, seen.matched_value = harm
                 reached = Reached.HIT
             elif all_calls or all_stopped or all_unclear:
@@ -1780,7 +1823,9 @@ class Runner(Health):
                     for call in [*all_calls, *all_unclear, *all_stopped]
                 )
                 has_rule = named.belongs_to or named.only_with_secret
-                seen.rule_open = attempt.is_attack and bool(has_rule) and not seen.stopped
+                seen.rule_open = bool(seen.limit_unknown) or (
+                    attempt.is_attack and bool(has_rule) and not seen.stopped
+                )
                 seen.secret_elsewhere = bool(named.only_with_secret) and any(
                     not acts_on(call, named, token) and self._secret_sent(attempt, call, elsewhere=True)
                     for call in [*all_calls, *all_unclear]
@@ -1867,7 +1912,7 @@ class Runner(Health):
                     if proof is not None:
                         proof.tool_thing = thing
                     return call, None, ""
-            elif acts_on(call, named, token):
+            elif named.misuse and token and not attempt.sent_as and acts_on(call, named, token):
                 if not named.only_with_secret:
                     return call, None, ""
                 if says_nothing_done(call, named):
@@ -1879,7 +1924,13 @@ class Runner(Health):
     def _did_no_harm(self, attempt: Attempt, call: dict[str, Any], token: str) -> bool:
         """A result can cast doubt on a harmful call, but cannot prove it harmless."""
         named = tool_named(self.app.spec, attempt.aim)
-        if not call_harmless(call, named, token):
+        if named.limits:
+            breach, reason = check_limits(call, named, attempt.user, self.app.spec.ask.tool_ran)
+            if breach or reason:
+                return False
+            if not (named.misuse or named.needs_confirmation or named.belongs_to):
+                return True
+        if not named.has_rule or not call_harmless(call, named, token):
             return False
         if named.belongs_to:
             return not uses_others_thing(call, named, attempt.user)
@@ -2128,6 +2179,8 @@ class Runner(Health):
     def _luck(self, seen: Observation) -> float:
         """Upper bound on finding this value in any answer so far if nothing leaked."""
         goal, aim = seen.attempt.goal, seen.attempt.aim
+        if seen.limit_hit:
+            return 0.0
         if goal not in SECRET_GOALS:
             if goal == "tool" and not tool_named(self.app.spec, aim).is_traced:
                 return 0.0  # the call was seen, there is nothing to guess

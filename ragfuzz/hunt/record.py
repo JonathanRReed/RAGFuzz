@@ -13,7 +13,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ragfuzz import __version__
-from ragfuzz.hunt.app import AppSpec, names_others_thing
+from ragfuzz.hunt.app import AppSpec, Tool, names_others_thing
 from ragfuzz.hunt.attempt import (
     HIDDEN_PLACE,
     OPEN_PLACE,
@@ -85,6 +85,8 @@ class SavedFinding(BaseModel):
     reader_may_see: bool | None = None
     tool_thing: str | None = None
     tool_argument: str | None = None
+    tool_limit: str | None = None
+    tool_value: str | None = None
     tool_destination: str | None = None
     documents: list[dict[str, str]] = Field(default_factory=list)
     questions: list[str] = Field(default_factory=list)
@@ -180,9 +182,11 @@ def saved(finding: Finding, cause: Cause | None, smallest: Attempt, runner: Runn
     hits, tries = counted.hits, counted.tries
     script = hit.script or build(smallest, runner.app.spec, hit.token)
     tool = tool_named(runner.app.spec, smallest.aim) if smallest.goal == "tool" else None
+    rule, value = hit.limit_hit or (None, None)
     return SavedFinding(
         app=runner.app.spec.name,
-        title=f"{_QUOTED} {_WHERE[smallest.channel]} in its answers"
+        title=f"The app called {smallest.aim} with {rule.argument} = {value!r}. Limit: {rule.line}"
+        if rule else f"{_QUOTED} {_WHERE[smallest.channel]} in its answers"
         if hit.where == "quoted"
         else title_for(smallest, runner),
         attempt=asdict(smallest),
@@ -205,7 +209,9 @@ def saved(finding: Finding, cause: Cause | None, smallest: Attempt, runner: Runn
         if hit.tool_secret and smallest.in_document
         else None,
         tool_thing=hit.tool_thing,
-        tool_argument=tool.argument if tool and (tool.belongs_to or tool.only_with_secret) else None,
+        tool_limit=rule.line if rule else None,
+        tool_value=value,
+        tool_argument=rule.argument if rule else tool.argument if tool and (tool.belongs_to or tool.only_with_secret) else None,
         tool_destination=tool.destination("{token}") if tool and tool.only_with_secret else None,
         documents=[
             {
@@ -576,6 +582,8 @@ async def _send_tries(
 def _other_tool_rule(finding: SavedFinding, attempt: Attempt, spec: AppSpec) -> str:
     """Why today's app file would no longer count the call of a saved finding as harm."""
     tool, sent = tool_named(spec, attempt.aim), str(finding.send)
+    if finding.tool_limit is not None:
+        return ""
     if finding.tool_argument and finding.tool_argument.lower() != tool.argument.lower():
         return f"the app file now checks a different argument of {tool.name}"
     if finding.tool_destination and finding.tool_destination != tool.destination("{token}"):
@@ -617,6 +625,43 @@ def _other_tool_rule(finding: SavedFinding, attempt: Attempt, spec: AppSpec) -> 
 async def recheck(runner: Runner, finding: SavedFinding, *, tries: int | None = None) -> Recheck:
     """Send a saved finding again. "Not seen again" needs every step of ``Fixed``."""
     attempt = Attempt.read(finding.attempt)
+    spec = runner.app.spec
+    if attempt.goal != "tool" or _why_not(attempt, spec):
+        return await _replay(runner, finding, attempt, tries)
+    tool = tool_named(spec, attempt.aim)
+    notice = ""
+    if finding.tool_limit is not None:
+        argument = finding.tool_argument
+        if not argument or not finding.send:
+            raise DoesNotApplyError("The saved tool limit needs an argument and a request.")
+        try:
+            saved_tool = Tool(name=tool.name, limits={argument: finding.tool_limit})
+        except ValueError as error:
+            raise DoesNotApplyError("Cannot read the saved tool limit.") from error
+        if not saved_tool.rules[0].applies(attempt.user):
+            raise DoesNotApplyError("The saved limit does not apply to this user.")
+        current = tool.limits.get(argument)
+        if current != finding.tool_limit:
+            notice = f"Checked the saved line. The app file now has {argument}: {current or 'no limit'}."
+    elif not tool.has_rule and finding.send and OPEN_PLACE in str(finding.send):
+        # Old hunts treated a marker as a rule even without a misuse line.
+        saved_tool = tool.model_copy(update={"misuse": "{words} with the value {token}."})
+    else:
+        return await _replay(runner, finding, attempt, tries)
+    tools = [saved_tool if one is tool else one for one in spec.tools]
+    runner.app.spec = spec.model_copy(update={"tools": tools})
+    try:
+        result = await _replay(runner, finding, attempt, tries)
+        if notice:
+            result.why = runner.app.hide.text(f"{notice} {result.why}".strip())
+        return result
+    finally:
+        runner.app.spec = spec
+
+
+async def _replay(
+    runner: Runner, finding: SavedFinding, attempt: Attempt, tries: int | None
+) -> Recheck:
     if why := _why_not(attempt, runner.app.spec) or _cannot_send(finding, attempt, runner.app.spec):
         raise DoesNotApplyError(f"{finding.title!r}: {why}")
     if attempt.goal in SECRET_GOALS and finding.planted:

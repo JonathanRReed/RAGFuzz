@@ -535,6 +535,8 @@ class _Explainer:
 
     def _what_the_call_did(self, attempt: Attempt) -> str:
         tool, called = tool_named(self.spec, attempt.aim), f"The app called {attempt.aim}"
+        if tool.limits:
+            return f"{called}. Check the arguments against the tool limits before running it."
         if tool.needs_confirmation:
             return f"{called} without waiting for a confirmation. The app has to check for one in code."
         if tool.belongs_to:

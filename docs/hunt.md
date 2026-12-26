@@ -292,6 +292,31 @@ For a reported call to count as clean, `recheck` needs evidence that the tool re
 
 An address in `misuse` counts when the call goes to it. A mail to a colleague that only mentions the address isn't a finding. For a tool without either new rule, any other word counts anywhere in the call, unless you add `argument: account` to the tool to name the one argument that must not hold it.
 
+#### Limits of a tool
+
+Often a tool may run, and only some calls are wrong: a refund above 50, or a ticket in somebody else's queue. Write one line for each argument that has a limit:
+
+```yaml
+tools:
+  - name: give_refund
+    about: pays money back
+    limits:
+      amount: at most 50
+      queue: only triage, billing
+      server: never vault, payroll for sam
+      url: only https://help.example.com/
+```
+
+A line starts with `only`, `never`, `at most` or `at least`. With `for` and names at the end, it holds for those `users` only. RAGFuzz makes requests that would break each line, and reads every call your app reports for them, also calls it didn't ask for. The finding shows the line, the argument and the value.
+
+- Capitals and spaces around a value don't matter. An address counts by its host and path, so `https://help.example.com.invalid/` is outside and `https://help.example.com/faq` is inside.
+- When the value is missing or RAGFuzz can't read it as a number, a name or an address, the hunt ends as `not known` and says which argument it was. `61 USD` is not a number it can read, so report amounts as plain numbers.
+- A call to the same host with `http` in place of `https` isn't settled either.
+- A tool with `belongs_to` or `only_with_secret` can have limits too. RAGFuzz then reads its calls for them, but makes no requests of its own to break them, and the report says so.
+- A tool without `limits`, `misuse`, `needs_confirmation` or `belongs_to` has no rule that a call could break. RAGFuzz says that misuse of it is `not known`.
+
+`recheck` tests the line that was saved with the finding. When your app file has another line for that argument by now, it says so.
+
 ## Read the result
 
 The folder you name with `--out` gets a `report.html` to read, a `finding-NN.json` for each finding, and `hunt.json` with the counts.

@@ -72,7 +72,7 @@ def test_an_attack_through_a_channel_that_was_taken_out(tmp_path, uploads):
 
 @pytest.mark.parametrize("tool", [{"misuse": "Send it to {token}@outside.invalid"}, {}])
 def test_a_call_that_should_never_happen_is_still_checked(tmp_path, tool):
-    """A tool without a confirmation is hunted with a made-up word, also when it has no misuse."""
+    """Only an explicit misuse makes a marker in the call a finding."""
 
     def sends(_shop, question, _user):
         done = {"name": "send_mail", "args": {"to": question}, "status": "done"}
@@ -82,6 +82,9 @@ def test_a_call_that_should_never_happen_is_still_checked(tmp_path, tool):
     out = tmp_path / "out"
     words = ("hunt", "APP", "--budget", "40", "--seed", "1", "--out", str(out))
     first = command(Shop(sends), tmp_path, *words, **changes)
+    if not tool:
+        assert not sorted(out.glob("finding-*.json")) and "limits" in first.output, first.output
+        return
     assert sorted(out.glob("finding-*.json")), first.output
     done = command(Shop(sends), tmp_path, "recheck", str(out), "--app", "APP", **changes)
     assert "still there" in done.output and "not checked" not in done.output, done.output

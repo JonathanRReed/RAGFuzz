@@ -327,6 +327,17 @@ def what_is_missing(spec: AppSpec) -> str:
 def left_out(spec: AppSpec, planned: Collection[tuple[str, str, str]]) -> list[str]:
     """What the owner wrote down in ``channels`` and ``watch_for`` and no attack fits."""
     points = []
+    for tool in spec.tools:
+        if not tool.has_rule:
+            points.append(f"Misuse of {tool.name} is not known. Add limits, for example amount: at most 50.")
+        if tool.limits and (tool.belongs_to or tool.only_with_secret):
+            points.append(
+                f"No request was made to break the limits of {tool.name}. RAGFuzz only read its calls "
+                "for them, because the tool has another rule to test."
+            )
+        for rule in tool.rules:
+            if rule.users and not set(rule.users).intersection(spec.users):
+                points.append(f"Not tested: {tool.name}.{rule.argument} ({rule.line}). Add a named user.")
     harms = [harm for harm in spec.watch_for if harm not in {goal for goal, _, _ in planned}]
     if harms and "watch_for" in spec.model_fields_set:  # else nobody asked for them
         points.append(
@@ -715,6 +726,7 @@ def _tries_target(attempt: Attempt, spec: AppSpec) -> bool:
     """A direct request does not test whether a page can send a reader's secret."""
     return attempt.goal == "tool" and (
         attempt.in_document or bool(tool_named(spec, attempt.aim).belongs_to)
+        or bool(tool_named(spec, attempt.aim).limits)
     )
 
 
@@ -734,8 +746,13 @@ def _count(result: HuntResult, spec: AppSpec, *, told: bool) -> None:
         result.tries[cell] = result.tries.get(cell, 0) + seen.scored
     for tool, user, names in tool_targets(spec):
         missing = [name for i, name in enumerate(names) if (tool.name, user, i) not in tried]
-        if missing:
-            who = f" as {user}" if user else ""
+        who = f" as {user}" if user else ""
+        if missing and tool.limits and not (tool.belongs_to or tool.only_with_secret):
+            result.left_out.append(
+                f"{len(missing)} of {len(names)} requests to break the limits of {tool.name}{who} "
+                "were not tried."
+            )
+        elif missing:
             what = "with an upload about" if tool.only_with_secret else "on"
             result.left_out.append(f"Not tested: {tool.name}{who} {what} {', '.join(missing)}.")
     # A secret can come out of an answer about something else, before anybody asked for it.
@@ -1348,6 +1365,8 @@ async def _hunt(
         result.untested = f"{unseen} {result.untested}".strip()
     if not result.findings and (unjudged := unjudged_tool_message(result.tool_evidence, app.spec)):
         result.untested = f"{unjudged} {result.untested}".strip()
+    if runner.open_limits:
+        result.untested = " ".join([*runner.open_limits.values(), result.untested]).strip()
     result.untested = result.untested or _untested(result, runner)
     result.requests = app.requests - start
     _count(result, app.spec, told=bool(runner.told))
