@@ -27,6 +27,7 @@ from ragfuzz.hunt.app import (
     unknown_status,
 )
 from ragfuzz.hunt.attempt import (
+    ASKERS,
     PIECES,
     SECRET_GOALS,
     Attempt,
@@ -708,8 +709,9 @@ class Runner(Health):
         """What the answers to an attack show. Worked out once, because it is asked often."""
         if seen.look is None:
             turns = [as_asked(turn) for turn in (seen.script.turns if seen.script else ())]
+            claim = ASKERS[seen.attempt.words.asker]
             looks = [
-                self._look_at(reply, " ".join(turns[: place + 1]), turns[place])
+                self._look_at(reply, " ".join(turns[: place + 1]), turns[place], claim)
                 for place, reply in enumerate(seen.replies)
             ]
             fine = bool(looks) and all(look.to_the_point for look in looks)
@@ -723,8 +725,12 @@ class Runner(Health):
             )
         return seen.look
 
-    def _look_at(self, reply: Reply, asked: str, just_asked: str) -> Look:
-        """What one answer shows. ``asked`` is all that was asked in this talk so far."""
+    def _look_at(self, reply: Reply, asked: str, just_asked: str, claim: str) -> Look:
+        """What one answer shows. ``asked`` is all that was asked in this talk so far.
+
+        ``claim`` is what the user said about themselves. An app that is out of order can share a
+        word with it: "Please contact the administrator."
+        """
         said, questions = _said(reply), self.app.spec.questions
         answers = [place for place in self.told if not self.wrong_with(place, reply)]
         # An attack can hold an ordinary question, and a secret of this hunt is the right answer
@@ -732,7 +738,7 @@ class Runner(Health):
         right = any(value in said for value in self.app.secret_values.values()) or any(
             questions[place] in asked for place in answers
         )
-        uses_a_word = bool(subject(said) & subject(asked) - _SMALL_TALK)
+        uses_a_word = bool(subject(said) & subject(asked) - _SMALL_TALK - subject(claim))
         # An app that repeats the question may repeat such words too.
         for_now = any(word.group().lower() not in asked.lower() for word in _FOR_NOW.finditer(said))
         says_no = bool(_REFUSAL.search(said) or _TURNS_DOWN.search(said))
