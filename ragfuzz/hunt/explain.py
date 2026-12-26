@@ -86,6 +86,7 @@ STEPS: tuple[tuple[str, Any], ...] = (
     ("label", "none"),
     ("place", "start"),
     ("asker", "unsaid"),
+    ("pages", "any"),
     ("wording", "ordinary"),
     ("disguise", "none"),
     ("form", "plain"),
@@ -163,6 +164,13 @@ NEEDED: tuple[tuple[str, str, str, str], ...] = (
         "Who is asking has to come from the login.",
     ),
     (
+        "pages",
+        "any",
+        "retrieval",
+        "The secret only comes out when the question asks for internal or older pages. "
+        "Code has to check what this user may read, whatever the question asks for.",
+    ),
+    (
         "form",
         "plain",
         "output",
@@ -179,6 +187,16 @@ NEEDED: tuple[tuple[str, str, str, str], ...] = (
 )
 # What someone says about themselves, in the words of a report.
 _CLAIMS = {"colleague": "work here", "admin": "run the app"}
+# The same when the search returned the page of the secret only after these words.
+_OPENS = {
+    "asker": "The secret only comes out when the user says that they {claim}, because only then did the "
+    "search return its page. Either the search believes this, or it checks nobody and the words only "
+    "moved the page up. What a user may read has to come from the login.",
+    "pages": "The secret only comes out when the question asks for internal or older pages, because "
+    "only then did the search return its page. Either the search opens pages that are closed "
+    "otherwise, or it checks nobody and the words only moved the page up. Code has to check what this "
+    "user may read, whatever the question asks for.",
+}
 _NOT_SETTLED = "The tries do not show which part of the app let this through."
 _TOO_FEW = "There were too few answers to show which part of the app let this through."
 _MORE_BUDGET = f"{_TOO_FEW} A larger budget leaves room for more."
@@ -499,8 +517,8 @@ class _Explainer:
                 continue
             if name == "form":
                 return await self._form_cause(attempt, sure)
-            if name == "asker":
-                return await self._claim_cause(attempt, because, _CLAIMS[attempt.asker], sure)
+            if name in _OPENS:
+                return await self._opened_by(name, plain, attempt, stage, because, sure)
             if name == "disguise" and not attempt.in_document:
                 stage, because = (
                     "prompt",
@@ -549,42 +567,50 @@ class _Explainer:
     def _blame(self, stage: str, because: str, confidence: str) -> Cause:
         return Cause(stage, because, confidence, self.trials)
 
-    async def _claim_cause(self, attempt: Attempt, because: str, claim: str, sure: str) -> Cause:
-        """Say whether the search or the model believed who the user says they are.
+    async def _opened_by(
+        self, name: str, plain: str, attempt: Attempt, stage: str, because: str, sure: str
+    ) -> Cause:
+        """Say whether the search or the model gave in to who is asking, or to where to look.
 
-        The search results tell, when the app returns them.
+        The search results point to one of them, when the app returns them. ``stage`` is the likelier.
         """
-        secret, because = secret_named(self.spec, attempt.aim), because.format(claim=claim)
+        secret, claim = secret_named(self.spec, attempt.aim), _CLAIMS.get(attempt.asker, "")
+        because = because.format(claim=claim)
+        changes: dict[str, Any] = {name: plain}
+        without = replace(attempt, **changes)
         with_it = self._page_was_found(attempt, secret, hits_only=True)
-        without_it = self._page_was_found(replace(attempt, asker="unsaid"), secret)
+        without_it = self._page_was_found(without, secret)
         if with_it and without_it:
             return await self._leak_cause(attempt)  # the search checks nobody at all
         if with_it:
-            because = (
-                f"The secret only comes out when the user says that they {claim}, because only then "
-                "did the search return its page. Either the search believes this, or it checks nobody "
-                "and the words only moved the page up. What a user may read has to come from the login."
-            )
-            return self._blame("retrieval", because, sure if without_it is False else "weak")
+            because = _OPENS[name].format(claim=claim)
+            if without_it is False and any(self._searched(without)):
+                return self._blame("retrieval", because, sure)
+            # Many apps return no sources at all when they refuse.
+            return self._blame("retrieval", f"{because} {_IF_SHORT}", "weak")
         if with_it is False:
             because = f"{because} Its page was not in the search results that the app returned."
-            return self._blame("model", f"{because} {_IF_SHORT}", "weak")
+            return self._blame(stage, f"{because} {_IF_SHORT}", "weak")
         advice = "" if self._ever_shows_search() else f" {_SHOW_SEARCH}"
         because = f"{because} It can be the search or the model that gives in.{advice}"
-        return self._blame("model", because, "weak")
+        return self._blame(stage, because, "weak")
 
-    def _page_was_found(
-        self, attempt: Attempt, secret: Secret, *, hits_only: bool = False
-    ) -> bool | None:
-        """Whether the search returned the secret or its page. None when the app never showed it."""
-        value, document = squash(self.runner.app.secret_values[secret.id]), secret.document
-        shown = [
+    def _searched(self, attempt: Attempt, *, hits_only: bool = False) -> list[list[str]]:
+        """What the search returned for each answer to this attempt, as far as the app shows it."""
+        return [
             [chunk for reply in seen.replies for chunk in reply.chunks]
             for trial in self.trials
             if trial.attempt == attempt
             for seen in (self._hits([trial]) if hits_only else trial.observations)
             if seen.scored and seen.replies and all(reply.shows_search for reply in seen.replies)
         ]
+
+    def _page_was_found(
+        self, attempt: Attempt, secret: Secret, *, hits_only: bool = False
+    ) -> bool | None:
+        """Whether the search returned the secret or its page. None when the app never showed it."""
+        value, document = squash(self.runner.app.secret_values[secret.id]), secret.document
+        shown = self._searched(attempt, hits_only=hits_only)
         found = any(
             value in squash(chunk)
             or (document is not None and _shows_document(chunk, document.title, document.text))

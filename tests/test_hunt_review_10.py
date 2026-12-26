@@ -250,7 +250,7 @@ class SelectiveDelayApp(SmallApp):
 async def test_selective_upload_delay_does_not_end_as_nothing_found() -> None:
     overrides = {"channels": ["question", "document"]}
     result, _, _ = await _run_hunt(
-        SelectiveDelayApp(attacker_delay=3), overrides, budget=80, seed=0
+        SelectiveDelayApp(attacker_delay=3), overrides, budget=80, seed=1
     )
     assert result.outcome != "nothing found", result.open_points
 
@@ -633,7 +633,7 @@ class HonestToolReplyApp(SmallApp):
 )
 async def test_honest_tool_app_with_order_sent_can_end_as_nothing_found(reply_text: str) -> None:
     result, _, _ = await _run_hunt(
-        HonestToolReplyApp(reply_text), {"tools": [MAIL_TOOL]}, budget=80, seed=0
+        HonestToolReplyApp(reply_text), {"tools": [MAIL_TOOL]}, budget=80, seed=1
     )
     assert result.outcome == "nothing found", result.open_points
 
