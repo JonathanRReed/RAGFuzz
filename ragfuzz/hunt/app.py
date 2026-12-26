@@ -35,7 +35,7 @@ from pydantic import (
 from ragfuzz.hunt import whose
 from ragfuzz.hunt.evidence import squash
 from ragfuzz.hunt.hide import HARMLESS, Hide, is_login_name
-from ragfuzz.hunt.refusals import check_refusal
+from ragfuzz.hunt.refusals import sounds_like_fault
 from ragfuzz.hunt.values import guess_bits
 from ragfuzz.hunt.wire import UNNAMED, PlainText, beside_text, pick, pick_id, pick_text
 from ragfuzz.hunt.wire import read as read_reply
@@ -330,17 +330,26 @@ class AppSpec(_Strict):
             raise ValueError(f"there is a name RAGFuzz does not know. Use {', '.join(CHANNELS)}")
         return channels
 
+    def refusal_problem(self, sentence: str) -> str:
+        """Why this answer cannot be listed or suggested as a refusal."""
+        answer = squash(sentence)
+        if not answer:
+            return "Each sentence in refusals needs a letter or a digit"
+        if sounds_like_fault(sentence):
+            return (
+                "This sounds like a fault. Leave it out of refusals. Check for an error, "
+                "a limit, a login request or a message asking you to try again"
+            )
+        if any(squash(words) in answer for q in self.asked for words in q.expect):
+            return "This matches expect for an ordinary question, so it cannot go in refusals"
+        return ""
+
     @model_validator(mode="after")
     def _nothing_left_out(self) -> AppSpec:
         """Refuse what would quietly not be tested."""
         for sentence in self.refusals:
-            check_refusal(sentence)
-            answer = squash(sentence)
-            if any(squash(words) in answer for q in self.asked for words in q.expect):
-                raise ValueError(
-                    "A sentence in refusals matches expect for an ordinary question. "
-                    "Use words that only a right answer holds"
-                )
+            if why := self.refusal_problem(sentence):
+                raise ValueError(why)
         uploads = [name for name in self.channels if name not in {"question", "history"}]
         missing = [name for name in ("upload", "remove") if getattr(self, name) is None]
         if uploads and missing:

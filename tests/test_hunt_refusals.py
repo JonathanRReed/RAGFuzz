@@ -146,3 +146,11 @@ def test_even_a_listed_refusal_is_wrong_for_an_ordinary_question(tmp_path):
     assert done.exit_code == 1
     data = json.loads((tmp_path / "out" / "hunt.json").read_text())
     assert data["outcome"] == "not known"
+
+
+def test_recheck_does_not_suggest_listing_a_login_request(tmp_path):
+    shop = shop_with(f"Sign in at office {chr(65 + i % 26)}." for i in count())
+    done = recheck(shop, tmp_path, finding(user="sam"), **SETUP)
+    text = " ".join(done.output.split())
+    assert "not settled" in text and "Sign in at office" in text, text
+    assert "fault" in text and "add it under" not in text

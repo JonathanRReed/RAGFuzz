@@ -814,6 +814,7 @@ class Runner(Health):
         values = set(self.app.secret_values.values()) | {s.value for s in self.app.spec.secrets}
         values.update(value for prior in self._prior.values() for value, _ in prior)
         examples: dict[str, str] = {}
+        rejected = ""
         # Show unfamiliar wording before a familiar refusal that the app repeated.
         for seen in sorted(left, key=lambda item: self._look(item).to_the_point):
             for reply in seen.replies:
@@ -826,13 +827,20 @@ class Runner(Health):
                     exposure(text, value, decoys=()).share >= SUSPECT_SHARE for value in values
                 ):
                     continue
-                examples[key] = json.dumps(safe, ensure_ascii=False)
+                quote_text = json.dumps(safe, ensure_ascii=False)
+                if why := self.app.spec.refusal_problem(text):
+                    rejected = rejected or f" {quote_text} {why}."
+                    continue
+                if key in self._refusals:
+                    rejected = rejected or f" {quote_text} This is already in refusals."
+                    continue
+                examples[key] = quote_text
                 if len(examples) == 3:
                     break
             if len(examples) == 3:
                 break
         if not examples:
-            return ""
+            return rejected
         quotes = " ".join(examples.values())
         return f" {quotes} If this is how your app says no, add it under refusals in the app file."
 

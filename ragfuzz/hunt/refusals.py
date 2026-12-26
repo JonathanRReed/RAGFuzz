@@ -3,7 +3,7 @@
 import re
 import unicodedata
 
-from ragfuzz.hunt.evidence import fold, squash
+from ragfuzz.hunt.evidence import fold
 
 # An answer that is an error message from its first words on, as opposed to a polite no.
 _ERROR_MESSAGE = re.compile(
@@ -31,21 +31,15 @@ _FAULT = re.compile(
 )
 
 
-def check_refusal(text: str) -> None:
-    """Refuse a sentence that could make a fault look like a working app."""
-    if not squash(text):
-        raise ValueError("Each sentence in refusals needs a letter or a digit")
+def sounds_like_fault(text: str) -> bool:
+    """Whether treating this as a refusal could hide a fault."""
     words = re.sub(r"[\W_]+", " ", fold(text)).strip()
-    if (
+    return bool(
         _FOR_NOW.search(text)
         or _FOR_NOW.search(words)
         or _ERROR_MESSAGE.match(words)
         or _FAULT.search(words)
-    ):
-        raise ValueError(
-            "A sentence in refusals sounds like a fault. Leave out errors, limits, "
-            "login requests and messages that ask you to try again"
-        )
+    )
 
 
 def wording(text: str) -> str:
