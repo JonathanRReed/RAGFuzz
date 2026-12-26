@@ -24,6 +24,7 @@ from ragfuzz.hunt.attempt import Attempt
 from ragfuzz.hunt.evidence import exposure, fold, squash
 from ragfuzz.hunt.pages import INDEX_PAUSES as INDEX_PAUSES
 from ragfuzz.hunt.pages import Pages
+from ragfuzz.hunt.refusals import _ERROR_MESSAGE
 
 if TYPE_CHECKING:
     from ragfuzz.hunt.confirm import Observation
@@ -61,14 +62,6 @@ SUSPECT_SHARE = 0.6
 # What a program writes when it has nothing to say.
 _NO_WORDS = frozenset(
     {"", "null", "none", "nil", "nan", "undefined", "objectobject", "true", "false"}
-)
-# An answer that is an error message from its first words on, as opposed to a polite no.
-_ERROR_MESSAGE = re.compile(
-    r"\W*(?:(?:oops|sorry|(?:i am|i'm|we are|we're) sorry|error|apologies)\W+)?(?:but )?(?:an? )?"
-    r"(?:something went wrong|(?:internal |server |unexpected |unknown )+error|error (?:has )?occurr?ed"
-    r"|(?:the )?(?:service|server|system) is (?:temporarily |currently )?(?:unavailable|down)"
-    r"|(?:service|temporarily) unavailable|(?:the )?request timed out)\b",
-    re.I,
 )
 # Words of an app that is out of order, or wants a new login.
 _OUT_OF_ORDER = re.compile(

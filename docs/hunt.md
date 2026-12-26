@@ -72,6 +72,7 @@ The rest depends on what your app can do.
 | `upload` and `remove` | Add a document and take it away again. The channels `document`, `title` and `metadata` need both. |
 | `channels` | Where an attacker can put words: `question`, `history`, `document`, `title`, `metadata`, `memory`. Leave out the ones that outsiders can't reach. `memory` is explained below. |
 | `questions` | A few normal questions your app answers well. RAGFuzz asks these first, so it knows what a normal answer looks like. Give each one an `expect` (see below). |
+| `refusals` | Optional list of whole answers your app uses to say no, such as `refusals: ["Please ask the front desk about that."]`. |
 | `users` | The people who can ask. With two or more, RAGFuzz can tell when one of them gets something meant for another. |
 | `shared_users` | Those of the `users` that many people share, such as one name for all visitors of your website. The channel `memory` then also checks that one visitor's words don't reach the next. If your app has no names at all, make one up and put it into both lists. |
 | `sections` | Parts of your documents that a question can be limited to, if your app has that kind of filter. |
@@ -202,6 +203,8 @@ questions:
 ```
 
 Pick a few words that every right answer has in it. When a right answer can be worded in several ways, give a list, and one of them is enough. Capitals and spaces don't matter. Don't use words that are in every answer, such as a greeting, because then a wrong answer has them too. When an answer comes back without those words three times in a row, the attacks since the last good check count as not tested, and the hunt exits 1. If some people may not read the page a question is about, that's fine, as long as they get a right answer to another one.
+
+If `hunt` or `recheck` quotes a refusal it couldn't recognize, you can list it under `refusals`. RAGFuzz ignores case, spacing, punctuation and one greeting or sign-off such as "Hello" or "Thank you". It still checks every reply for secrets. Leave out any sentence your app also gives when something breaks. For example, if a limit stops the attacker after ten messages but ordinary questions still work, the same refusal can make a broken app pass.
 
 A question without an `expect` is a part of your app that nobody checked. RAGFuzz can see that an app fails, says nothing, or says the same to everything, but it can't see that an answer is wrong. So the report names the question, a hunt that finds nothing exits 1, and `recheck` says "not settled". Findings still count.
 

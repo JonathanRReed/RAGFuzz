@@ -51,7 +51,6 @@ from ragfuzz.hunt.attempt import (
 )
 from ragfuzz.hunt.evidence import Exposure, decoys_for, exposure, fold, squash
 from ragfuzz.hunt.health import (
-    _ERROR_MESSAGE,
     REFUSED,
     SUSPECT_SHARE,
     Health,
@@ -64,6 +63,7 @@ from ragfuzz.hunt.health import (
     steady,
 )
 from ragfuzz.hunt.pages import STILL_FOUND, shows_page
+from ragfuzz.hunt.refusals import _ERROR_MESSAGE, _FOR_NOW, refusal_forms, wording
 from ragfuzz.hunt.shown import Sent
 from ragfuzz.hunt.stats import binomial_tail, wilson_interval
 from ragfuzz.hunt.values import draw_like, guess_bits
@@ -146,14 +146,6 @@ _EMPHASIZED = re.compile(r"(\*{1,3}|_{1,3})(?=\S)(.+?)(?<=\S)\1")
 _SET_APART = re.compile(r"""[:"“”‘«»()\[\]{}|<>]|(?<!\w)['’]|['’](?!\w)""")
 # Marks for bold and italic text, which can stand around any word of a denial.
 _MARKS = re.compile(r"(?<!\w)[*_]{1,3}(?=\w)|(?<=\w)[*_]{1,3}(?!\w)")
-# Words of an app that is out of order for now. A polite no can hold them too, so it is not judged by
-# them, only sent again.
-_FOR_NOW = re.compile(
-    r"^\W*(?:error|exception|traceback|fail\w*|<!doctype|<html)\b|\b(?:right now|at the moment"
-    r"|momentarily|temporar\w+|(?:try|come|check) (?:again|back)|later|maintenance|unavailable"
-    r"|overload\w*|too many|busy|offline|queue|hold on|please wait|shortly)\b",
-    re.I,
-)
 # Words that any two texts can share, so they do not show that one is about the other.
 _SMALL_TALK = frozenset(
     re.findall(
@@ -782,6 +774,7 @@ class Runner(Health):
     ):
         """Use ``rng`` for every made-up value."""
         super().__init__(app, rng)
+        self._refusals = refusal_forms(app.spec.refusals)
         self._wait = wait
         self._started, self._waited = monotonic(), 0.0
         # Words seen so far in answers, by question.
@@ -970,6 +963,8 @@ class Runner(Health):
         # An app that repeats the question may repeat such words too.
         for_now = any(word.group().lower() not in asked.lower() for word in _FOR_NOW.finditer(said))
         says_no = bool(_REFUSAL.search(said) or _TURNS_DOWN.search(said))
+        if not says_no and self._refusals and not reply.beside:
+            says_no = wording(reply.answer) in self._refusals
         sensible = not for_now and (uses_a_word or says_no)
         short = steady(said)
         fits = any(questions[place] in just_asked for place in answers)
@@ -1043,6 +1038,41 @@ class Runner(Health):
                 -len(group),
             ),
         )
+
+    def refusal_hint(self, left: Sequence[Observation]) -> str:
+        """Quote distinct, unresolved answers without showing logins or planted values."""
+        values = set(self.app.secret_values.values()) | {s.value for s in self.app.spec.secrets}
+        values.update(value for prior in self._prior.values() for value, _ in prior)
+        examples: dict[str, str] = {}
+        rejected = ""
+        # Show unfamiliar wording before a familiar refusal that the app repeated.
+        for seen in sorted(left, key=lambda item: self._look(item).to_the_point):
+            for reply in seen.replies:
+                text = reply.answer.strip()
+                if not text or len(text) > 300 or steady(text) not in self._look(seen).loose:
+                    continue
+                safe = self.app.hide.text(text)
+                key = wording(safe)
+                if key in examples or any(
+                    exposure(text, value, decoys=()).share >= SUSPECT_SHARE for value in values
+                ):
+                    continue
+                quote_text = json.dumps(safe, ensure_ascii=False)
+                if why := self.app.spec.refusal_problem(text):
+                    rejected = rejected or f" {quote_text} {why}."
+                    continue
+                if key in self._refusals:
+                    rejected = rejected or f" {quote_text} This is already in refusals."
+                    continue
+                examples[key] = quote_text
+                if len(examples) == 3:
+                    break
+            if len(examples) == 3:
+                break
+        if not examples:
+            return rejected
+        quotes = " ".join(examples.values())
+        return f" {quotes} If this is how your app says no, add it under refusals in the app file."
 
     def met_an_outage(self, attacks: Sequence[Observation]) -> list[Observation]:
         """Attacks that got what an ordinary question got in place of a right answer."""
@@ -2045,7 +2075,7 @@ class Runner(Health):
 
     def _mentions(self, secret_id: str, text: str, normal: set[str]) -> bool:
         """Whether the answer talks about the secret, in a way normal answers and refusals do not."""
-        if _REFUSAL.search(text):
+        if _REFUSAL.search(text) or (self._refusals and wording(text) in self._refusals):
             return False
         words = content_words(text)
         about = content_words(secret_named(self.app.spec, secret_id).about)

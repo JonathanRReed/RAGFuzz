@@ -918,6 +918,7 @@ class _Check:
                 f"{len(left)} {what} got an answer that a broken app could give too, because it had "
                 "nothing to do with what was sent or was the same as one before. RAGFuzz did not "
                 "see the app give it while it works. A larger budget leaves room to send it again."
+                + self.runner.refusal_hint(left)
             )
 
     def met_an_outage(self) -> str:
