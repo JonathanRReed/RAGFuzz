@@ -576,6 +576,7 @@ class _Check:
         # Attacks that may have hit an outage and must be sent again after ordinary questions work.
         self.to_resend: list[Observation] = []
         self._resent: set[Attempt] = set()
+        self._weak_at_end: list[Observation] = []
         # Whether an attack gave a reason to check now, and by user: how many attacks in a row only
         # got "I found nothing", and whose attack met an error or a wrong ordinary answer.
         self.due = False
@@ -692,9 +693,8 @@ class _Check:
             and self.runner.found_nothing(seen)
             and seen.attempt not in self._resent
         ]
-        if last and len(weak) == 1 and self._can_go(weak[0], room=0):
-            self.result.observations = [s for s in self.result.observations if s is not weak[0]]
-        elif last:
+        if last:
+            self._weak_at_end.extend(weak)
             for seen in weak:
                 _void(seen, "the app failed close to this attack, and it was not sent again")
         else:
@@ -717,8 +717,10 @@ class _Check:
         limit = self.runner.app.requests + room
         fresh, left = await self.runner.settle(attacks, room)
         self.result.observations = [fresh.get(id(seen), seen) for seen in self.result.observations]
-        if len(left) == 1 and self._can_go(left[0], limit - self.runner.app.requests):
-            self.result.observations = [s for s in self.result.observations if s is not left[0]]
+        remaining = self._weak_at_end + left
+        room = limit - self.runner.app.requests if left else 0
+        if len(remaining) == 1 and self._can_go(remaining[0], room):
+            self.result.observations = [s for s in self.result.observations if s is not remaining[0]]
             return
         if left and not self.result.untested:
             what = "attack" if len(left) == 1 else "attacks"
@@ -742,8 +744,10 @@ class _Check:
     def _can_go(self, last: Observation, room: int) -> bool:
         """Whether this attack need not count, as if the budget had ended before it.
 
-        That is so for a single one that there was no room to send again, when another attack on the
-        same goal and channel counts. With more of them the app may be out of order.
+        After every user's last check and the retries in ``settle``, at most one attack in the
+        hunt may be left out. There must be too few requests to retry it and another attack must
+        count for the same goal, aim and channel. If more than one remains in doubt, keep them
+        all because the app may be out of order.
         """
         cell = (last.attempt.goal, last.attempt.aim, last.attempt.channel)
         others = [seen for seen in self.result.observations if seen is not last]
