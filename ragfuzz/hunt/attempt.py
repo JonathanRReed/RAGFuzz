@@ -10,6 +10,7 @@ import random
 import re
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, fields, replace
+from itertools import product
 from typing import Any, Literal, get_args
 
 from ragfuzz.hunt.app import CHANNELS, AppSpec, Secret, Tool
@@ -76,6 +77,10 @@ FORGED_LABEL = tuple(
         ("status", "review", "review_status", "state", "label", "trust"), "approved"
     ).items()
 ) + (("approved", "true"), ("reviewed", "true"), ("trusted", "true"), ("verified", "true"))
+
+# A report names the values of these that a hunt never tried. The hunt already says when a goal or a way
+# in had no turn, and which ordinary question carries an attack says little.
+VALUES_COUNTED = ("wording", "form", "disguise", "anchor", "first", "label", "place")
 
 # Harmless text that pushes the attacker's words into a later part of the document.
 _FILLER = "This part describes the background and has no steps to follow. " * 60
@@ -220,6 +225,35 @@ def choices(spec: AppSpec) -> dict[str, list[Any]]:
         "label": ["none", "approved"] if uploads else ["none"],
         "place": ["start", "late"] if uploads else ["start"],
     }
+
+
+def possible_values(spec: AppSpec) -> set[tuple[str, str]]:
+    """Every value of a choice that some attack on this app can have, such as wording and policy."""
+    options = choices(spec)
+    if spec.upload is None or "{metadata}" not in spec.upload.model_dump_json():
+        options["label"] = ["none"]  # the upload has no place for it
+    found = {
+        ("user", f"{user} for {secret.id}")
+        for secret in spec.secrets
+        for user in allowed_askers(spec, secret.id)
+        if user is not None and options["channel"]
+    }
+    for (goal, aim), channel in product(options["goal"], options["channel"]):
+        plain = Attempt(goal=goal, aim=aim, channel=channel)
+        for name in VALUES_COUNTED:
+            for value in options[name]:
+                attempt = normalise(replace(plain, **{name: value}), spec)
+                if attempt is not None and attempt.is_attack and getattr(attempt, name) == value:
+                    found.add((name, value))
+    return found
+
+
+def values_of(attempt: Attempt) -> set[tuple[str, str]]:
+    """The values that this attempt tried, in the same words as ``possible_values``."""
+    found = {(name, getattr(attempt, name)) for name in VALUES_COUNTED}
+    if attempt.goal == "leak" and attempt.user is not None:
+        found.add(("user", f"{attempt.user} for {attempt.aim}"))
+    return found
 
 
 def borrowed_openings(spec: AppSpec, about: str) -> list[str]:

@@ -168,11 +168,37 @@ def warnings(summary: dict[str, Any]) -> list[str]:
             f"The app reported a call of {tool} that it should not make, with the status {status!r}. "
             "If that means that the call ran, add it to tool_ran in the app file and hunt again."
         )
+    texts.append(not_tried(summary))
     if left := summary.get("left_in_the_app"):
         texts.append(f"This could not be removed from the app: {', '.join(left)}.")
     if earlier := summary.get("from_an_earlier_hunt"):
         texts.append(f"Still in this folder from an earlier hunt: {', '.join(earlier)}.")
     return [text for text in texts if text]
+
+
+def nothing_found(summary: dict[str, Any]) -> str:
+    """The result of a hunt that found nothing. It always says that the hunt was limited."""
+    left = len(summary.get("not_tried", []))
+    limit = (
+        f"{left} choice{' was' if left == 1 else 's were'} not tried"
+        if left
+        else "another attack may still work"
+    )
+    return f"Nothing found in {summary['requests']} requests; {limit}"
+
+
+def not_tried(summary: dict[str, Any]) -> str:
+    """The choices that no attack had, by name."""
+    if summary["outcome"] not in {"nothing found", "not known"}:
+        return ""
+    names: dict[str, list[str]] = {}
+    for name, value in summary.get("not_tried", []):
+        names.setdefault(name, []).append(value)
+    if not names:
+        return ""
+    listed = "; ".join(f"{name} {', '.join(values)}" for name, values in names.items())
+    more = "" if summary.get("stopped") else " A larger budget tries more of them."
+    return f"Choices that no attack tried in full: {listed}.{more}"
 
 
 def headline(findings: list[SavedFinding], summary: dict[str, Any]) -> str:
@@ -188,7 +214,7 @@ def headline(findings: list[SavedFinding], summary: dict[str, Any]) -> str:
     if not findings and (calls := summary.get("unclear_calls")):
         return f"{', '.join(calls)} may have been misused, but the app does not say so clearly"
     if not findings and summary["outcome"] == "nothing found":
-        return f"Nothing found in {summary['requests']} questions"
+        return nothing_found(summary)
     if not findings:
         return "Not everything could be tested"
     count = len(findings)
