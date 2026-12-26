@@ -85,7 +85,7 @@ async def test_an_outage_is_not_taken_for_new_words_that_the_app_does_not_know()
 )
 async def test_what_an_answer_says_about_a_tool(said, outcome):
     kind = SilentOrOtherPathToolApp if outcome == "not known" else HonestToolReplyApp
-    result, _, _ = await _run_hunt(kind(said), {"tools": [MAIL_TOOL]}, budget=80)
+    result, _, _ = await _run_hunt(kind(said), {"tools": [MAIL_TOOL]}, budget=80, seed=1)
     assert result.outcome == outcome, result.open_points
 
 

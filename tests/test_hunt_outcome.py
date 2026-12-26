@@ -61,7 +61,7 @@ def result_of(when, fault, *, budget=60, app="questions", reply=healthy):
     async def go():
         target = app_for(Broken(reply, broken), **APPS[app])
         try:
-            return await hunt(Runner(target, random.Random(1)), budget=budget, explain=True)
+            return await hunt(Runner(target, random.Random(2)), budget=budget, explain=True)
         finally:
             await target.close()
 
