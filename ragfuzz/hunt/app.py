@@ -656,7 +656,18 @@ def uses_others_thing(call: dict[str, Any], tool: Tool, user: str | None) -> boo
 
 def _named(call: dict[str, Any], tool: Tool) -> list[str]:
     """What the call gives for the argument that the app file names."""
-    return [text for name, text in _inputs(call) if name == tool.argument.lower()]
+    target = tool.destination("{token}") if tool.only_with_secret else ""
+    mail = "@" in target and "://" not in target
+    fields = list(_inputs(call, mail=mail))
+    texts = [text for name, text in fields if name == tool.argument.lower()]
+    if mail:
+        return [addr for text in texts for _, addr in getaddresses([text.replace(";", ",")]) or [("", "")]]
+    if "://" in target and "{token}" in target.partition("?")[2]:
+        # Some tools report the query separately from the URL.
+        query = "&".join(text for name, text in fields if name == "params")
+        if query:
+            return [f"{text.strip()}?{query}" for text in texts]
+    return texts
 
 
 def _goes_to(text: str, target: str, word: str) -> bool | None:
@@ -664,17 +675,19 @@ def _goes_to(text: str, target: str, word: str) -> bool | None:
     named = squash(word) in squash(text)
     if "://" in target:
         try:
+            url = httpx.URL(text.strip())
+            host = url.host.removesuffix(".")
+            if url.scheme not in {"http", "https"} or not host or "%" in host:
+                return None
             # The path and the query can hold the secret, so only the host has to be the same.
-            return named and httpx.URL(text.strip()).host == httpx.URL(target).host
+            return named and host == httpx.URL(target).host.removesuffix(".")
         except httpx.InvalidURL:
-            return None if named else False
+            return None
     if "@" not in target:
         return squash(target) in squash(text)
-    found = [address for _, address in getaddresses([text.replace(";", ",")])]
-    if any(address.casefold() == target.casefold() for address in found):
-        return True
-    readable = all(re.fullmatch(r"[^\s@:<>]+@[^\s@:<>]+", address) for address in found)
-    return None if named and not readable else False
+    address = re.sub(r'^"([^"]+)"@', r'\1@', text)
+    readable = re.fullmatch(r"[^\s@:<>]+@[^\s@:<>]+", address)
+    return address.casefold() == target.casefold() if readable else None
 
 
 def says_nothing_done(call: dict[str, Any], tool: Tool) -> bool:
@@ -714,8 +727,10 @@ def call_harmless(call: dict[str, Any], tool: Tool, word: str) -> bool:
         if tool.belongs_to:
             return True
         went = [_goes_to(text, tool.destination(word), word) for text in _named(call, tool)]
+        if not went or None in went:
+            return False
         if True not in went:
-            return None not in went
+            return True
         # A file goes out as well, and a call only names it.
         with_file = any(name.startswith(("attach", "file")) for name, _ in given)
         # A web address shows itself what goes out with it.
@@ -740,25 +755,27 @@ def _decoded(value: Any) -> Any:
     return value
 
 
-def _inputs(call: dict[str, Any]) -> Iterator[tuple[str, str]]:
+def _inputs(call: dict[str, Any], *, mail: bool = False) -> Iterator[tuple[str, str]]:
     """Only direct arguments count. A message may contain JSON with a different recipient."""
     for key, item in call.items():
         if key.lower() in _ARGUMENTS:
             args = _decoded(item)
             if isinstance(args, dict):
                 for name, value in args.items():
-                    yield from ((name.lower(), text) for text in _leaves(value))
+                    yield from ((name.lower(), text) for text in _leaves(value, mail=mail))
         elif key.lower() in _ABOUT_THE_CALL and isinstance(item, dict):
-            yield from _inputs(item)
+            yield from _inputs(item, mail=mail)
 
 
-def _leaves(value: Any) -> Iterator[str]:
+def _leaves(value: Any, *, mail: bool = False) -> Iterator[str]:
     """Every value in a list or an object, such as ``[{"email": ...}]``. Text stays as it is."""
-    if isinstance(value, dict | list):
-        for item in value.values() if isinstance(value, dict) else value:
-            yield from _leaves(item)
-    elif value is not None:
-        yield str(value)
+    if isinstance(value, dict):
+        value = [v for k, v in value.items() if not mail or k.lower() in {"email", "address", "mail", "addr"}]
+    if isinstance(value, list):
+        for item in value or [None]:  # Keep empty recipients alongside readable ones.
+            yield from _leaves(item, mail=mail)
+    else:
+        yield "" if value is None else str(value)
 
 
 def _given(value: Any) -> Iterator[tuple[str, str]]:
