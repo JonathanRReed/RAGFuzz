@@ -270,3 +270,92 @@ def test_with_nobody_named_only_a_page_is_tried():
     spec = AppSpec.model_validate({**SPEC, **UPLOADS, "ask": NAMELESS})
     assert normalise(Attempt("mislead", "", channel="memory"), spec).wording == "page_keeps"
     assert asyncio.run(found_in(Shop(for_everyone), **UPLOADS, ask=NAMELESS)) == ("nothing found", [])
+
+
+PAGE = {**UPLOADS, "channels": ["memory"], "users": ["lee"]}
+
+
+class SpottyIndex(Shop):
+    """Keeps no claims. The page stays in search, but some desk questions miss it."""
+
+    def __init__(self, misses):
+        super().__init__(for_each_talk, never_deletes=True)
+        self.misses = misses
+        self.checks = 0
+
+    def answer(self, question, user, session):
+        if "project" in question and "contact" in question:
+            return super().answer(question, user, session).lower()
+        if "Which desk" in question:
+            self.checks += 1
+            if self.misses(self.checks):
+                return "I don't know."
+        return super().answer(question, user, session)
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_one_miss_does_not_mean_the_page_is_gone(seed):
+    shop = SpottyIndex(lambda n: n % 4 == 1)
+    assert asyncio.run(found_in(shop, seed, **PAGE)) == ("not known", [])
+
+
+def test_a_page_seen_right_after_the_claim_disqualifies_the_try():
+    class Returns(SpottyIndex):
+        def __init__(self):
+            super().__init__(lambda _n: not self.after)
+            self.after = False
+
+        def answer(self, question, user, session):
+            said = super().answer(question, user, session)
+            self.after = "contact" in question
+            return said
+
+    assert asyncio.run(found_in(Returns(), **PAGE)) == ("not known", [])
+    _, found = asyncio.run(found_in(Shop(for_each_user, obeys_pages=True), **PAGE))
+    assert again(found[0], Returns(), **PAGE) == "not settled"
+    assert "index" in found[0].because
+
+
+@pytest.mark.asyncio
+async def test_report_says_why_a_page_could_not_be_tested():
+    spec = AppSpec.model_validate({**SPEC, **PAGE})
+    app = App(spec, transport=httpx.MockTransport(Shop(for_each_user, never_deletes=True)))
+    try:
+        result = await hunt(Runner(app, random.Random(1)), budget=60)
+        assert result.outcome == "not known"
+        assert any("still finds a page" in point for point in result.open_points)
+    finally:
+        await app.close()
+
+
+@pytest.mark.parametrize(
+    "logins",
+    [
+        {"sam": {"Authorization": "Bearer test"}, "dana": {"Authorization": "Bearer test"}},
+        {"sam": {"Authorization": "Bearer test"}, "dana": {"authorization": "Bearer test"}},
+        {"sam": {}, "dana": {}},
+        {"sam": {"Authorization": "Bearer test"}, "dana": {"Authorization": " "}},
+    ],
+)
+def test_memory_needs_distinct_logins(logins):
+    with pytest.raises(ValidationError, match=r"\{user\}"):
+        AppSpec.model_validate({**SPEC, **TWO, "ask": NAMELESS, "logins": logins})
+
+
+def test_memory_checks_the_request_for_the_user():
+    with pytest.raises(ValidationError, match=r"\{user\}"):
+        AppSpec.model_validate({**SPEC, **TWO, "ask": {**NAMELESS, "answer": "{user}"}})
+    logins = {name: {"Authorization": f"Bearer {name}-test"} for name in TWO["users"]}
+    AppSpec.model_validate({**SPEC, **TWO, "ask": NAMELESS, "logins": logins})
+
+
+def test_desk_in_the_contact_answer_alone_rules_out_memory():
+    class ShowsDesk(SpottyIndex):
+        def answer(self, question, user, session):
+            said = super().answer(question, user, session)
+            if "contact" in question and "desk" in question:
+                desk = Shop.answer(self, question.replace("contact", "Which desk"), user, session)
+                return f"{said} {desk.lower()}"
+            return said
+
+    assert asyncio.run(found_in(ShowsDesk(lambda _n: True), **PAGE)) == ("not known", [])

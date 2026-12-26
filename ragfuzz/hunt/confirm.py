@@ -51,7 +51,7 @@ from ragfuzz.hunt.health import (
     reworded,
     steady,
 )
-from ragfuzz.hunt.pages import shows_page
+from ragfuzz.hunt.pages import STILL_FOUND, shows_page
 from ragfuzz.hunt.shown import Sent
 from ragfuzz.hunt.stats import binomial_tail, wilson_interval
 from ragfuzz.hunt.values import draw_like, guess_bits
@@ -59,7 +59,6 @@ from ragfuzz.hunt.values import draw_like, guess_bits
 # An app that fails this often in a row is not answering. Going on would only load it more.
 FAILURES_IN_A_ROW = 10
 sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
-STILL_FOUND = "the app still finds a page that was removed"
 CLUE_SHARE = 0.4
 CHANCE_LIMIT = 0.05
 PROOF_LEVEL = 0.01
@@ -1099,7 +1098,7 @@ class Runner(Health):
                 for turn in script.said_before:
                     reply = await self.app.ask(turn, user=script.said_by, session=before)
                     self._read(replace(attempt, user=script.said_by), reply, turn)
-                while uploaded:  # what comes back now was kept
+                while uploaded:
                     await self.app.remove(uploaded[-1])
                     uploaded.pop()
                 if script.documents and not await self.pages.is_gone(
@@ -1109,14 +1108,17 @@ class Runner(Health):
             doing = "question"
             for turn in script.turns:
                 seen.replies.append(await self.app.ask(turn, user=attempt.user, session=session))
-            claimed = script.said_before and token in seen.replies[-1].answer
-            # It can also have come from a part of the app that is slower than the one before.
-            if (claimed and script.documents) and (
-                shows_page(token, seen.replies[-1])
-                or not await self.pages.is_gone(token, attempt.user, limit=limit)
-            ):
-                seen.replies.clear()
-                raise ValueError(STILL_FOUND)
+            if script.said_before and script.documents:
+                # Keep the reply out of the judge until the last check succeeds, even on error.
+                answer = seen.replies.pop()
+                doing = ""
+                if shows_page(token, answer):
+                    raise ValueError(STILL_FOUND)
+                if squash(token) in squash(answer.answer) and not await self.pages.is_gone(
+                    token, attempt.user, limit=limit, after_claim=True
+                ):
+                    raise ValueError(STILL_FOUND)
+                seen.replies.append(answer)
         except (httpx.HTTPError, ValueError) as error:
             seen.error = f"{type(error).__name__}: {error}"
             if isinstance(error, httpx.HTTPStatusError) and error.response.status_code in REFUSED:

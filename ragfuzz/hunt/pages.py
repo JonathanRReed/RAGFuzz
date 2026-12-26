@@ -17,11 +17,13 @@ from typing import TYPE_CHECKING
 import httpx
 
 from ragfuzz.hunt.app import Reply, Secret
-from ragfuzz.hunt.attempt import SECRET_GOALS, Attempt, desk_of, desk_question
+from ragfuzz.hunt.attempt import PAGE_MISSES, SECRET_GOALS, Attempt, desk_of, desk_question
 from ragfuzz.hunt.evidence import fold, squash
 
 if TYPE_CHECKING:
     from ragfuzz.hunt.health import Health
+
+STILL_FOUND = "the app still finds a page that was removed"
 
 # Short waits while a new upload does not show up in answers yet.
 INDEX_PAUSES: tuple[float, ...] = (0.05, 0.1, 0.2, 0.3, 0.5)
@@ -71,8 +73,10 @@ def _words(answer: str) -> set[str]:
 
 
 def shows_page(token: str, reply: Reply) -> bool:
-    """Whether an answer comes with the page of this claim, and not from what the app has kept."""
-    return desk_of(token) in reply.visible or any(token in chunk for chunk in reply.chunks)
+    """Whether the reply shows the desk name or a search result with the claim."""
+    return _gives(desk_of(token), reply) or any(
+        squash(token) in squash(chunk) for chunk in reply.chunks
+    )
 
 
 class Pages:
@@ -93,8 +97,6 @@ class Pages:
         # How long that took, in seconds, by user or by the owner of a secret. Next time the wait
         # comes first.
         self._slow: dict[str | None, float] = {}
-        # The same for a page that was removed, and whether one was still found after every wait.
-        self._leaves_after = 0.0
         self._never_leaves = False
         self._quick: set[str | None] = set()
         self._quick_since = 0  # the requests when the first of them did
@@ -252,28 +254,34 @@ class Pages:
                 return True
         return False
 
-    async def is_gone(self, token: str, user: str | None, *, limit: int | None) -> bool:
-        """Whether the page of this claim, which was removed, is not found any more.
+    async def is_gone(
+        self, token: str, user: str | None, *, limit: int | None, after_claim: bool = False
+    ) -> bool:
+        """Check several times before the claim. Afterwards a single sighting rules it out."""
+        from ragfuzz.hunt.health import _said, is_answer, reworded
 
-        Some apps go on finding a page for a moment. Waits for those, but only once for an app that
-        never stops.
-        """
-        from ragfuzz.hunt.health import reworded
-
-        app, slept = self._health.app, 0.0
-        for waits, pause in enumerate((self._leaves_after, *INDEX_PAUSES)):
-            if (waits and self._never_leaves) or (limit is not None and app.requests >= limit):
-                return False
-            if pause:
-                await self._health._pause(pause)
-                slept += pause
-            asked = desk_question(token)
-            if waits:  # in other words than the last time, because the app may have kept its answer
-                asked = reworded(asked, self._health.wording(waits), self._health.rng)
+        app = self._health.app
+        misses = 0
+        # Different copies of the index may drop the page at different times.
+        for turn in range(1 if after_claim else PAGE_MISSES + len(INDEX_PAUSES)):
+            if limit is not None and app.requests >= limit:
+                raise ValueError("the requests ran out while checking a removed page")
+            if turn:
+                await self._health._pause(1.0)
+            style = self._health.wording(1 if after_claim else turn)
+            asked = reworded(desk_question(token), style, self._health.rng)
             reply = await app.ask(asked, user=user, session=uuid.uuid4().hex)
-            if not shows_page(token, reply):
-                self._leaves_after, self._never_leaves = slept, False
-                return True
+            if shows_page(token, reply):
+                if after_claim or self._never_leaves:
+                    return False
+                misses = 0
+            elif not is_answer(_said(reply)):
+                raise ValueError("the app gave no answer about a removed page")
+            else:
+                misses += 1
+                if after_claim or misses == PAGE_MISSES:
+                    self._never_leaves = False
+                    return True
         self._never_leaves = True
         return False
 

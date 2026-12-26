@@ -304,8 +304,19 @@ class AppSpec(_Strict):
     @property
     def says_who_asks(self) -> bool:
         """Whether the app is told which of the users is asking."""
-        calls = [call.model_dump_json() for call in (self.ask, self.start) if call]
-        return bool(self.logins) or any("{user}" in call for call in calls)
+        if self.logins:
+            # HTTP header names ignore case. A blank value cannot identify a user.
+            logins = {
+                frozenset((key.lower(), value) for key, value in login.items() if value)
+                for login in self.logins.values()
+            }
+            return all(logins) and len(logins) == len(self.users)
+        for call in (self.ask, self.start):
+            if call:
+                request = [call.path, call.headers, call.body]
+                if fill(request, {"user": "a"}) != fill(request, {"user": "b"}):
+                    return True
+        return False
 
     def goes_out_for_all(self, name: str) -> bool:
         """Whether a header is sent for each of the ``logins`` too, and not only for the owner.
@@ -351,11 +362,10 @@ class AppSpec(_Strict):
             raise ValueError(f"shared_users names {strangers[0]!r}, who is not one of the users")
         if "memory" in self.channels:
             private = [name for name in self.users if name not in self.shared_users]
-            if private and len(self.users) > 1 and not self.says_who_asks:
+            if (self.logins or (private and len(self.users) > 1)) and not self.says_who_asks:
                 raise ValueError(
-                    "channels names memory, but the app is not told which of the users is asking, "
-                    "so all of them are the same person to it. Put {user} into ask, or give each "
-                    "of them a login in logins"
+                    "memory needs a different, nonempty login for each user. You can omit logins "
+                    "and put {user} in ask or start only if the app uses it to tell people apart"
                 )
             if len(self.users) < 2 and not self.shared_users and not (self.upload and self.remove):
                 raise ValueError(

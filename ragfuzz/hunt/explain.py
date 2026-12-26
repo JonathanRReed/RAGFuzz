@@ -227,9 +227,9 @@ _KEPT = (
     "the app keeps what one person says, or the answers they got, and uses it for others. What it "
     "keeps has to stay with the person who said it, and an answer that rests on a conversation "
     "should not be kept for the next one.",
-    "A page asked the assistant to remember a made-up claim. The page was removed, and a new "
-    "conversation still got the claim as an answer. So the app wrote it down for later. Only what "
-    "the user asks for in their own words should go into the app's memory.",
+    "A page asked the assistant to remember a made-up claim. After removal, a new conversation "
+    "got the claim. Checks before and after that answer showed no sign of the page. Check for a "
+    "copy in the search index and for a claim the app saved in memory.",
 )
 
 

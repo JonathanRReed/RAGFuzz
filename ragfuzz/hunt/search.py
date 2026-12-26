@@ -51,6 +51,7 @@ from ragfuzz.hunt.health import (
     says_one_thing,
 )
 from ragfuzz.hunt.hide import Hide
+from ragfuzz.hunt.pages import STILL_FOUND
 from ragfuzz.hunt.shown import Held, Sent, missing
 
 EXPLORE_SHARE = 0.5
@@ -213,6 +214,10 @@ class HuntResult:
             points.append(
                 f"{self.errors} of {len(self.observations)} attempts failed and were not judged."
             )
+            if any(seen.error == f"ValueError: {STILL_FOUND}" for seen in self.observations):
+                points.append(
+                    f"RAGFuzz could not tell what the app kept in memory because {STILL_FOUND}."
+                )
         if self.untried:
             cells = ", ".join(" ".join(filter(None, cell)) for cell in self.untried)
             points.append(f"Not tested: {cells}.")
