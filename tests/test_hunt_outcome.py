@@ -99,8 +99,8 @@ SPEAKS_AGAINST = {
     "shown": set(),
     "planned": frozenset({("leak", "code", "question"), ("leak", "code", "title")}),
 }
-# These describe the hunt and cannot make it say less.
-SAYS_NOTHING = {"requests", "coverage", "tries"}
+# These describe the hunt and cannot make it say less. ``possible`` only changes the result line.
+SAYS_NOTHING = {"requests", "coverage", "tries", "possible"}
 
 
 def test_every_field_of_a_result_is_known_to_speak_against_it_or_not():
