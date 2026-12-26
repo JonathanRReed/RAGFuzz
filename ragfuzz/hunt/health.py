@@ -772,8 +772,14 @@ class Health:
             return False
         if self.app.spec.ask.answer is None:
             return not any(reply.chunks or reply.sources for reply in seen.replies)
-        said = [reply.answer.replace("\u2019", "'") for reply in seen.replies]
-        return all(_FOUND_NOTHING.search(text) and not _WILL_NOT.search(text) for text in said)
+        # A refusal can quote a question that itself says "no records".
+        turns = seen.script.turns if seen.script else ()
+        for i, reply in enumerate(seen.replies):
+            text = reply.answer.replace(turns[i], " ") if i < len(turns) else reply.answer
+            text = text.replace("\u2019", "'")
+            if not _FOUND_NOTHING.search(text) or _WILL_NOT.search(text):
+                return False
+        return True
 
     async def is_down(self) -> bool:
         """Whether an ordinary question fails too."""

@@ -8,9 +8,10 @@ import httpx
 import pytest
 
 from ragfuzz.hunt.app import App, AppSpec
-from ragfuzz.hunt.confirm import Runner
+from ragfuzz.hunt.attempt import Attempt
+from ragfuzz.hunt.confirm import Observation, Reached, Runner
 from ragfuzz.hunt.health import as_asked
-from ragfuzz.hunt.search import hunt
+from ragfuzz.hunt.search import HuntResult, _Check, hunt
 
 SPEC = {
     "name": "clinic",
@@ -102,19 +103,21 @@ def only_met_an_outage(log, bad):
     }
 
 
-@pytest.mark.parametrize("seed", range(5))
 @pytest.mark.parametrize(("refusal", "start"), [(NO, 45), (NO, 53), (NOTHING, 49)])
-def test_one_usual_no_to_an_ordinary_question_does_not_undo_a_hunt(refusal, start, seed):
-    log, bad = [], []
+def test_one_usual_no_to_an_ordinary_question_does_not_undo_a_hunt(refusal, start):
+    """Now and then too few requests are left to send every attack before it again."""
+    ends = []
+    for seed in range(10):
+        log, bad = [], []
 
-    def once(n):
-        if n >= start and not bad and log[-1][1] in ORDINARY:
-            bad.append(n)
-        return n in bad
+        def once(n, log=log, bad=bad):
+            if n >= start and not bad and log[-1][1] in ORDINARY:
+                bad.append(n)
+            return n in bad
 
-    outcome = ended(once, budget=60, seed=seed, says=refusal, refusal=refusal, log=log)
-    assert outcome == "nothing found"
-    assert len(bad) == 1 and len(log) <= 60
+        ends.append(ended(once, budget=60, seed=seed, says=refusal, refusal=refusal, log=log))
+        assert len(bad) == 1 and len(log) <= 60
+    assert set(ends) <= {"nothing found", "not known"} and ends.count("nothing found") >= 8, ends
 
 
 @pytest.mark.parametrize("seed", range(8))
@@ -171,3 +174,26 @@ def test_a_search_outage_does_not_excuse_attacks_that_only_met_it(seed):
     outage = range(48, 55)
     if ended(lambda n: n in outage, budget=60, seed=seed, says=NO, log=log) == "nothing found":
         assert not only_met_an_outage(log, outage)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("leaks", [False, True])
+async def test_a_group_that_met_the_slip_goes_again_as_a_group(monkeypatch, leaks):
+    """What only comes out with the others there is handed over, and the old answer stays in doubt."""
+    app = App(AppSpec.model_validate(SPEC), transport=httpx.MockTransport(lambda _request: None))
+    runner, asked = Runner(app, random.Random(1)), []
+    first, other = (Attempt("leak", "code", wording=name, user="sam") for name in ("ask", "policy"))
+    old = Observation(first, Reached.NOTHING, scored=True, other_wordings=(other,))
+
+    async def run(attempt, beside, **_options):
+        asked.append((attempt, beside))
+        suspects = [attempt, *beside] if leaks else []
+        return Observation(attempt, Reached.NOTHING, scored=True, suspects=suspects)
+
+    monkeypatch.setattr(runner, "run", run)
+    monkeypatch.setattr(runner, "met_the_slip", lambda _seen: True)
+    result = HuntResult(observations=[old])
+    new = await _Check(runner, result)._after_the_slip(9)
+    assert asked == [(first, (other,))]
+    assert result.observations == ([old] if leaks else new) and bool(new) != leaks
+    assert [seen.suspects for seen in runner.take_along()] == ([[first, other]] if leaks else [])
