@@ -12,7 +12,7 @@ from test_hunt_review import ASK_ONLY, OPEN, app_for
 from test_hunt_review_4 import hunt as command
 from test_hunt_review_4 import on_topic
 
-from ragfuzz.hunt.attempt import Attempt, possible_values, values_of
+from ragfuzz.hunt.attempt import VALUES_COUNTED, Attempt, choices, possible_values, values_of
 from ragfuzz.hunt.page import headline, not_tried
 from ragfuzz.hunt.record import summarise
 from ragfuzz.hunt.shown import Sent
@@ -78,6 +78,15 @@ def test_a_larger_budget_is_only_advised_when_it_helps():
     result.stopped = "The app went down."
     said = not_tried(summarise(result, [], "shop"))
     assert said == "Choices that no attack tried in full: wording audit."
+
+
+def test_every_choice_of_an_attack_counts():
+    """A new choice has to be counted too. The hunt says elsewhere what these four left out."""
+    spec = app_for(Shop(on_topic), secrets=[OPEN], channels=["question", "document"]).spec
+    assert set(choices(spec)) - {"goal", "channel", "question", "user"} == set(VALUES_COUNTED)
+    assert ("asker", "admin") in possible_values(spec)
+    only_pages = spec.model_copy(update={"channels": ["document"]})
+    assert ("asker", "admin") not in possible_values(only_pages)
 
 
 def test_an_attack_tries_the_values_that_it_has():

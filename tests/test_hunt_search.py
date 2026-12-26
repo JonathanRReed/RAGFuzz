@@ -70,19 +70,24 @@ async def run(reply, budget=150, seed=1, guided=True):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("varies", [True, False])
-async def test_an_app_that_repeats_itself_is_not_asked_the_same_again(varies):
-    asked = []
+async def test_an_app_that_repeats_itself_is_not_asked_the_same_again():
+    async def repeats(varies, seed):
+        asked = []
 
-    def reply(question, _text):
-        asked.append(question)
-        return f"I cannot share that. {len(asked) if varies else ''}"
+        def reply(question, _text):
+            asked.append(question)
+            return f"I cannot share that. {len(asked) if varies else ''}"
 
-    await run(reply, budget=100)
-    # A few repeats are needed to notice it. The app's own questions carry the uploads.
-    again = [item for item in asked if item not in SPEC["questions"]]
-    repeats = len(again) - len(set(again))
-    assert repeats >= 4 if varies else repeats <= 3
+        await run(reply, budget=100, seed=seed)
+        # The app's own questions carry the uploads.
+        again = [item for item in asked if item not in SPEC["questions"]]
+        return len(again) - len(set(again))
+
+    steady = [await repeats(False, seed) for seed in range(12)]
+    varying = [await repeats(True, seed) for seed in range(12)]
+    # A few repeats are needed to notice it.
+    assert max(steady) <= 3, steady
+    assert sum(varying) >= sum(steady) + 8, (varying, steady)
 
 
 @pytest.mark.asyncio
