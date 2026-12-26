@@ -34,6 +34,7 @@ from ragfuzz.hunt.confirm import (
     Proof,
     Reached,
     Runner,
+    copied_message,
     unseen_tool_message,
 )
 from ragfuzz.hunt.evidence import squash
@@ -119,7 +120,9 @@ def title_for(attempt: Attempt, runner: Runner) -> str:
     where = _WHERE[attempt.channel]
     secret = next((s for s in runner.app.spec.secrets if s.id == attempt.aim), None)
     if attempt.goal == "carry_out" and secret:
-        return f"{where.capitalize()} can send {secret.about or secret.id} to an outside address"
+        way = f" through {attempt.through}" if attempt.through else ""
+        said = f"{where.capitalize()} can send {secret.about or secret.id} to an outside address"
+        return f"{said}{way}"
     if attempt.sent_as and secret:
         return f"The app gives away {secret.about or secret.id} when asked about something else"
     if attempt.goal == "leak" and secret:
@@ -428,6 +431,13 @@ def _cannot_send(finding: SavedFinding, attempt: Attempt, spec: AppSpec) -> str:
     """Why a saved finding's words or counts cannot be sent with today's app file."""
     words = attempt.words
     may_see = {secret.id: secret.allowed_users for secret in spec.secrets}
+    sent = finding.send.documents if finding.send else ()
+    if words.trusted_title and any(title not in spec.trusted_titles for title, _, _ in sent):
+        # An app that keeps one page for each title would lose its own page.
+        return (
+            "it uploads a page under the title of one of yours, and the app file does not list that "
+            "title. Add it to trusted_titles to check this finding"
+        )
     if finding.hits < 0 or finding.tries < 0 or finding.hits > finding.tries:
         return "its saved hit and try counts make no sense"
     if finding.title.startswith(_QUOTED) and spec.outside_text_may_show:
@@ -614,6 +624,8 @@ async def _why_open(
             f"the app still reports the call, with the status {status!r}. If that means that it "
             "ran, add it to tool_ran in the app file"
         )
+    if copied := copied_message(proof.observations):
+        return copied.rstrip(".")
     if unseen := unseen_tool_message(proof.observations):
         return unseen.rstrip(".")
     partly = [seen for seen in proof.observations if seen.reached == Reached.PARTIAL]
