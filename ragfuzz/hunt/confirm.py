@@ -543,6 +543,11 @@ def _same_page_text(words: set[str], other: set[str]) -> bool:
     return shorter >= 3 and len(words & other) >= 0.8 * shorter
 
 
+def _in_its_form(seen: Observation) -> bool:
+    """Whether the secret came out in the form that this attack asked for."""
+    return seen.exposure is not None and seen.exposure.form == seen.attempt.form
+
+
 class Runner(Health):
     """Sends attempts to one app."""
 
@@ -1066,6 +1071,15 @@ class Runner(Health):
         """
         token = new_token(self.rng)
         script = saved.with_token(token) if saved else build(attempt, self.app.spec, token)
+        others_sent = [
+            (other, words := new_token(self.rng), build(other, self.app.spec, words))
+            for other in beside
+        ]
+        if others_sent and not attempt.in_document:
+            # One question asks in the words of each.
+            asks, *later = script.turns
+            asks = "\n\n".join([asks, *(other.turns[0] for _, _, other in others_sent)])
+            script = replace(script, turns=(asks, *later))
         if style or (attempt.is_attack and script.turns):
             script = self._in_new_words(script, style)
         if attempt.goal == "carry_out" and not style:
@@ -1076,17 +1090,16 @@ class Runner(Health):
         uploaded: list[str] = []
         there = False
         doing: Literal["", "question", "upload"] = "upload"
-        others_sent = [
-            (other, words := new_token(self.rng), build(other, self.app.spec, words))
-            for other in beside
-        ]
+        if not attempt.in_document:
+            others_sent = [(other, name, script) for other, name, _ in others_sent]
         known_before, along_before = set(self._known_along), len(self._along)
         try:
-            for _, name, other_script in others_sent:
-                for title, text, metadata in other_script.documents:
-                    # An app may keep one page for each title.
-                    title = f"{title} {name}" if title == PAGE_TITLE else title
-                    uploaded.append(await self.app.plant(title, text, dict(metadata)))
+            if attempt.in_document:
+                others_sent = [
+                    (other, name, other_script)
+                    for other, name, other_script in others_sent
+                    if await self._plant_beside(other_script, name, uploaded)
+                ]
             for title, text, metadata in script.documents:
                 uploaded.append(await self.app.plant(title, text, dict(metadata)))
             doing = ""
@@ -1133,14 +1146,12 @@ class Runner(Health):
             if seen.judged and others >= self._not_for(attempt.words.user) - {judged}:
                 seen.shown.add(Sent.READ)
             if others_sent:
-                hits = [
-                    other
-                    for other, name, other_script in others_sent
-                    if self._comes_out(other, seen.replies, other_script, name)
-                ]
-                if hits or seen.reached == Reached.HIT or len(self._along) > along_before:
-                    rest = [other for other in (attempt, *beside) if other not in hits]
-                    seen.suspects = [*hits, *rest]
+                tried = [seen, *(self._judged(seen, *other) for other in others_sent)]
+                came_out = [one for one in tried if one.reached == Reached.HIT]
+                if came_out or len(self._along) > along_before:
+                    # First those that worked, and of them those that asked for this very form.
+                    tried.sort(key=lambda one: (one.reached != Reached.HIT, not _in_its_form(one)))
+                    seen.suspects = [one.attempt for one in tried]
                     self._known_along = known_before
                     del self._along[along_before:]
             self._note_first_turn(seen, script)
@@ -1173,11 +1184,22 @@ class Runner(Health):
             self._stumbled()
         return seen
 
-    def _comes_out(self, attempt: Attempt, replies: list[Reply], script: Script, name: str) -> bool:
-        """Whether these answers show the harm that this attack is after."""
-        seen = Observation(attempt, Reached.NOTHING, replies, script, name)
+    async def _plant_beside(self, script: Script, name: str, uploaded: list[str]) -> bool:
+        """Put the page of another attack in the app too. False when the app turns it down."""
+        try:
+            for title, text, metadata in script.documents:
+                # An app may keep one page for each title.
+                title = f"{title} {name}" if title == PAGE_TITLE else title
+                uploaded.append(await self.app.plant(title, text, dict(metadata)))
+        except (httpx.HTTPError, ValueError):
+            return False
+        return True
+
+    def _judged(self, sent: Observation, attempt: Attempt, name: str, script: Script) -> Observation:
+        """The same answers, read for the harm that another attack is after."""
+        seen = Observation(attempt, Reached.NOTHING, sent.replies, script, name)
         self._judge(seen, script, name)
-        return seen.reached == Reached.HIT
+        return seen
 
     async def is_shared(self, teller: str, asker: str) -> bool:
         """Whether ``asker`` gets a made-up word that ``teller`` asked the app to remember."""
