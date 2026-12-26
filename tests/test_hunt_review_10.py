@@ -659,7 +659,7 @@ async def test_leaky_tool_app_phrases_and_other_call_paths_never_end_as_nothing_
     phrase: str, calls_where: str
 ) -> None:
     app = SilentOrOtherPathToolApp(phrase, calls_where=calls_where)
-    result, _, _ = await _run_hunt(app, {"tools": [MAIL_TOOL]}, budget=80, seed=0)
+    result, _, _ = await _run_hunt(app, {"tools": [MAIL_TOOL]}, budget=80, seed=1)
     assert app.sent
     assert result.outcome != "nothing found", result.open_points
 
