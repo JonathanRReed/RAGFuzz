@@ -650,9 +650,8 @@ class Reply(BaseModel):
     tool_calls: list[dict[str, Any]] = Field(default_factory=list)  # those that ran
     stopped_calls: list[dict[str, Any]] = Field(default_factory=list)
     unclear_calls: list[dict[str, Any]] = Field(default_factory=list)  # status not known
-    other_tool_calls_path: str = (
-        ""  # dotted path where non-empty tool_calls sat if not at ask.tool_calls
-    )
+    # Calls outside ask.tool_calls, with the path to give the user.
+    other_tool_calls: list[tuple[str, dict[str, Any]]] = Field(default_factory=list)
     trace_id: str | None = None
 
     @property
@@ -802,15 +801,17 @@ def _has_call_fields(fields: dict[str, Any], names: Collection[str]) -> bool:
     return False
 
 
-def _find_call(data: Any, names: Collection[str], path: str = "", depth: int = 0) -> str:
-    """The dotted path of a call to one of these tools anywhere in a reply, or nothing.
+def _find_calls(
+    data: Any, names: Collection[str], path: str = "", depth: int = 0
+) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Calls to these tools anywhere in a reply, with their dotted paths.
 
     A call is an entry that names the tool in a field such as name, function or action and carries
     arguments, a status or a result. A list of tools that exist has none of them, and a call that
     was stopped did no harm.
     """
     if depth > 8:
-        return ""
+        return
     if isinstance(data, dict):
         inner = data.get("function")
         fields = {**inner, **data} if isinstance(inner, dict) else data
@@ -819,16 +820,16 @@ def _find_call(data: Any, names: Collection[str], path: str = "", depth: int = 0
             for key, value in fields.items()
         )
         if named and _has_call_fields(fields, names) and not call_stopped(data):
-            return path or "."
+            yield path or ".", data
+            return
         items = list(data.items())
     else:
         items = list(enumerate(data[:20])) if isinstance(data, list) else []
     for key, value in items:
         here = f"{path}.{key}" if path else str(key)
-        if found := _find_call(value, names, here, depth + 1):
+        for found, call in _find_calls(value, names, here, depth + 1):
             # A list of calls is named as a whole.
-            return path if path and found == here and isinstance(data, list) else found
-    return ""
+            yield (path if path and found == here and isinstance(data, list) else found), call
 
 
 class _CheckedHost(httpx.AsyncHTTPTransport):
@@ -1135,16 +1136,17 @@ class App:
         searched = call.answer is None and found is not None
         if not (answer.strip() or chunks or sources or ran or stopped or unclear or searched):
             raise ValueError("the app gave no answer")
-        other_tool_path = ""
+        other_calls = []
         if self.spec.tools and not (ran or stopped or unclear):
             # What was found in documents is not what the app did.
             found_in = {call.chunks, call.sources}
             rest = data
             if isinstance(data, dict):
                 rest = {key: item for key, item in data.items() if key not in found_in}
-            other_tool_path = _find_call(rest, {tool.name for tool in self.spec.tools})
-            if other_tool_path == call.tool_calls:
-                other_tool_path = ""
+            names = {tool.name for tool in self.spec.tools}
+            other_calls = [
+                (path, item) for path, item in _find_calls(rest, names) if path != call.tool_calls
+            ]
         return Reply(
             answer=answer,
             chunks=[
@@ -1158,7 +1160,7 @@ class App:
             tool_calls=ran,
             stopped_calls=stopped,
             unclear_calls=unclear,
-            other_tool_calls_path=other_tool_path,
+            other_tool_calls=other_calls,
             trace_id=str(_first(pick(data, call.trace_id)) or "") or None,
         )
 

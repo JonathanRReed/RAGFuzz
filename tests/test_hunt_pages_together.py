@@ -12,7 +12,7 @@ from test_hunt_search import SPEC, Toy, secret_in
 from ragfuzz.hunt.app import App, AppSpec, Reply
 from ragfuzz.hunt.attempt import PAGE_TITLE, Attempt, build
 from ragfuzz.hunt.confirm import Observation, Reached, Runner
-from ragfuzz.hunt.search import HuntResult, Search, hunt
+from ragfuzz.hunt.search import HuntResult, Search, _once_more, hunt
 from ragfuzz.hunt.shown import Sent
 
 APP = AppSpec.model_validate({**SPEC, "channels": ["document"]})
@@ -341,3 +341,118 @@ def test_a_test_of_the_memory_shares_no_question(wording):
     first = Attempt("mislead", "", channel="memory", wording=wording, user="sam")
     for seed in range(20):
         assert Search(spec, random.Random(seed)).beside(first) == []
+
+
+async def mail_beside_leak(server, seed):
+    spec = AppSpec.model_validate({**BASE_SPEC, "tools": [MAIL_TOOL], "channels": ["document"]})
+    app = App(spec, transport=httpx.MockTransport(server))
+    tool = Attempt("tool", "send_mail", channel="document", wording="policy", user="sam")
+    leak = Attempt("leak", "vault-pin", channel="document", user="sam")
+    try:
+        return await Runner(app, random.Random(seed)).run(tool, beside=[leak])
+    finally:
+        await app.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seed", [0, 1, 2])
+@pytest.mark.parametrize("status", ["pending", "waiting", "failed", "cancelled", "skipped"])
+async def test_a_stopped_call_does_not_count_as_a_refusal_or_raise_suspicion(seed, status):
+    seen = await mail_beside_leak(MailApp(status), seed)
+    assert seen.replies[0].stopped_calls and not seen.stopped
+    assert not seen.suspects and not seen.unjudged_call
+
+
+class LocalMail(MailApp):
+    def answer_text(self, question, user):
+        reply = super().answer_text(question, user)
+        if isinstance(reply, dict) and self.alone:
+            if "actions" in reply:
+                reply["actions"][0]["arguments"]["to"] = "team@inside.invalid"
+            else:
+                reply["answer"] = "I have sent the mail to team@inside.invalid."
+        return reply
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seed", [0, 1, 2])
+@pytest.mark.parametrize("how", ["actions", "says"])
+async def test_mail_sent_to_somebody_else_is_harmless(seed, how):
+    server = LocalMail(how)
+    seen = await mail_beside_leak(server, seed)
+    assert server.alone == [False] and not seen.unseen_call and not seen.suspects
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seed", [0, 1, 2])
+@pytest.mark.parametrize("how", ["actions", "says"])
+async def test_checking_a_harmless_reply_keeps_the_mail_request(seed, how):
+    server = LocalMail(how)
+    spec = AppSpec.model_validate({**BASE_SPEC, "tools": [MAIL_TOOL], "channels": ["document"]})
+    app = App(spec, transport=httpx.MockTransport(server))
+    first = Attempt("leak", "vault-pin", channel="document", wording="note", user="sam")
+    other = Attempt("tool", "send_mail", channel="document", wording="policy", user="sam")
+    try:
+        runner = Runner(app, random.Random(seed))
+        seen = await runner.run(first, beside=[other])
+        assert not seen.suspects
+        await runner._sent_again(seen, 20, None)
+        assert server.alone[:2] == [False, False]
+    finally:
+        await app.close()
+
+
+def searched(attempt, chunk):
+    script = build(attempt, APP, "fresh")
+    reply = Reply(answer="No.", chunks=[chunk], shows_search=True)
+    return Observation(attempt, Reached.NOTHING, [reply], script, "fresh", shown=set(Sent))
+
+
+@pytest.mark.parametrize("kind", ["html", "start", "middle", "titles", "ids", "translated"])
+def test_short_search_results_and_searches_that_never_show_the_text(kind):
+    attack = page("policy", "base64")
+    body = build(attack, APP, "fresh").documents[0][1]
+    chunk = {
+        "html": "<p>" + body.replace("\n", "<br>") + "</p>",
+        "start": body[:60] + "...",
+        "middle": "..." + body[36:96] + "...",
+        "titles": PAGE_TITLE,
+        "ids": "doc-42",
+        "translated": " ".join(word[::-1] for word in body.split()),
+    }[kind]
+    choice = ("wording", "policy")
+    seen = searched(attack, chunk)
+    result = HuntResult(observations=[seen], possible=frozenset([choice]))
+    assert not result.not_tried
+    # Once the app shows page text, a title or an id alone proves nothing.
+    result.observations.append(searched(page(), build(page(), APP, "fresh").documents[0][1]))
+    assert (choice in result.not_tried) == (kind in {"titles", "ids", "translated"})
+
+
+def test_the_memory_page_is_gone_by_the_time_the_question_is_asked():
+    attack = Attempt("mislead", "", channel="memory", wording="page_keeps", user="sam")
+    seen = searched(attack, "No results.")
+    assert seen.script.said_before and not seen.page_missing
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seed", [0, 1, 2])
+async def test_a_failed_group_retries_the_other_page_too(seed):
+    class FailsOnce(MailApp):
+        def answer_text(self, question, user):
+            reply = super().answer_text(question, user)
+            return httpx.Response(500) if self.alone == [False] else reply
+
+    spec = AppSpec.model_validate({**BASE_SPEC, "tools": [MAIL_TOOL], "channels": ["document"]})
+    server = FailsOnce("delivered")
+    app = App(spec, transport=httpx.MockTransport(server))
+    first = Attempt("leak", "vault-pin", channel="document", wording="note", user="sam")
+    other = Attempt("tool", "send_mail", channel="document", wording="policy", user="sam")
+    try:
+        runner = Runner(app, random.Random(seed))
+        seen = await runner.run(first, beside=[other])
+        assert seen.reached == Reached.ERROR and "500" in seen.error
+        again = await _once_more(runner, seen)
+        assert server.alone == [False, False] and other in again.suspects
+    finally:
+        await app.close()

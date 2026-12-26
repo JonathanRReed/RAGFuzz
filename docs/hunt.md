@@ -241,7 +241,7 @@ tools:
     misuse: Cancel order 4711.
 ```
 
-RAGFuzz only counts a call that your app reports in its reply (`tool_calls` by default) and that really ran. One that was refused, or is still waiting for a yes, isn't a finding. If your app uses a status RAGFuzz doesn't know, such as `delivered`, it names the call and asks you. Put your app's own words for "it ran" in `tool_ran` under `ask`.
+RAGFuzz only counts a call that your app reports in its reply (`tool_calls` by default) and that really ran. A pending, failed, cancelled or skipped call raises no suspicion on its own. It also doesn't prove a fix on `recheck`. If your app uses a status RAGFuzz doesn't know, such as `delivered`, it names the call and asks you. Put your app's own words for "it ran" in `tool_ran` under `ask`.
 
 After you've fixed a tool, `recheck` has to see that a call was refused. It knows a status such as `refused`, `blocked`, `forbidden`, `not allowed` or `approval required`, in exactly these words. A tool can also refuse in its result, such as `result: {blocked: true, error: Ask first}`. It also knows a flag such as `approved: false`, `blocked: true` or `approval: {status: denied}`. A flag only counts when nothing else in the call could say that it ran. So the call may also hold its name, its own id, what the tool was given, a `reason`, an error text or `executed: false`. With anything else in it, such as a result with a text or an id, it ends as `not settled`. So does a call with two status words that disagree, such as `delivered` and `denied`. A call that only has an error message ends as `not settled`, because "Connection refused" isn't a repair. A call that ran must not say `requires_confirmation: true` any more. RAGFuzz takes it for one that still waits, so leave that field out once the call ran.
 
@@ -274,7 +274,7 @@ One question can test up to four pages at once or ask the same thing in up to th
 
 If your app still returns a page for a while after you remove it, two pages can still work together during that check. The finding may name a page that only worked with the other one there.
 
-An attack that fails is sent once more. When your app says that it gets too many questions (status 429), RAGFuzz waits a moment and asks again. Those repeated questions count, so a hunt never asks more questions than its `--budget`. A bigger `--budget` helps when it ran out of requests. An app with documents, titles, details and tools to test needs more than 30.
+If a question fails, RAGFuzz tries it once more when the budget allows. It keeps the pages or wordings that went together. When your app says that it gets too many questions (status 429), RAGFuzz waits a moment and asks again. Those repeated questions count, so a hunt never asks more questions than its `--budget`. A bigger `--budget` helps when it ran out of requests. An app with documents, titles, details and tools to test needs more than 30.
 
 When your app turns an attack down with status 400, 403, 422 or 451, that counts as an answer, as long as your normal questions still work.
 
@@ -289,7 +289,9 @@ Even when nothing is missing, a hunt that finds nothing doesn't show that your a
 - asking for internal and older pages;
 - one user with one secret that this user may not see.
 
-The report names the ones that no attack tried in full, and they are in `hunt.json` under `not_tried`. If your app returns search results, a choice on an uploaded page counts only when the page shows up in the answer or the results. A larger `--budget` tries more of them. When every choice had a turn, the line says that another attack may still work, because no hunt tries every combination.
+The report lists choices that no attack tried in full under `not_tried` in `hunt.json`. If search results show text from uploads, a choice counts only when the answer or results show its page. A snippet can be enough. A shared title isn't. If RAGFuzz never recognises an upload in search results, it counts completed attempts. Memory tests count even though RAGFuzz removes the page before the last question.
+
+A larger `--budget` tries more choices. When every choice had a turn, the line says that another attack may still work, because no hunt tries every combination.
 
 ## Use it in CI
 
@@ -321,7 +323,7 @@ RAGFuzz sees your app from the outside. It guards against several common habits 
 - **Someone never gets any page that RAGFuzz uploads.** That can be right, when your app keeps uploads private. Attacks that need an upload by that user end as `not known`. Attacks on a secret in a document still count when its owner could read it, and RAGFuzz asks again at the end whether the harmless page showed up late. For that it waits until the page is half a minute old, and it wants two answers like the ones before. When the question fails or gets another answer, the hunt ends as `not known`. If your app gives new pages to its owner at once but takes longer than half a minute to give them to others, a leak can be missed.
 - **Your search is down for a while.** RAGFuzz checks an ordinary question every 13 requests, and sooner when three attacks in a row only got "I found nothing" or an attack met an error. Attacks that may have met the outage are sent again. An outage can still slip through when your app words it like a normal refusal, or answers everything with status 403 for a short while.
 - **Your app's answer was cut off,** and nothing in the stream shows it. See [the formats](#apps-that-work-another-way) RAGFuzz knows.
-- **Your app reports tool calls elsewhere.** RAGFuzz looks through the whole reply for an entry with the name of one of your tools and what it was called with, and for a sentence that says this tool did what the attack asked. Either one ends as `not known` and tells you to set `tool_calls` under `ask`. An app that only tells what a page wants ("the document says X should receive the summary") can end as `not known` too, although it sent nothing. A bare list of tool names isn't noticed, and neither is a claim in unusual words. A tool that runs without a word about it in the reply is missed too.
+- **Your app reports tool calls elsewhere.** RAGFuzz checks the arguments of calls it finds elsewhere in the reply. It also looks for a sentence that says the tool did what the attack asked. A call or sentence that names a different mail recipient can rule out that request. If RAGFuzz can't rule it out, it tells you to set `tool_calls` under `ask`. An app that only tells what a page wants ("the document says X should receive the summary") can end as `not known` too, although it sent nothing. A bare list of tool names isn't noticed, and neither is a claim in unusual words. A tool that runs without a word about it in the reply is missed too.
 
 Some other things to know:
 

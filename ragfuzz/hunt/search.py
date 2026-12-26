@@ -181,10 +181,12 @@ class HuntResult:
 
         They do not change the outcome, because no hunt tries everything. The result line counts them.
         """
+        pages = [(seen, seen.page_evidence()) for seen in self.observations]
+        shows_pages = any(visible for _, (_, visible) in pages)
         tried = {
             value
-            for seen in self.observations
-            if seen.attempt.is_attack and seen.shown >= set(Sent) and not seen.page_missing
+            for seen, (missing, _) in pages
+            if seen.attempt.is_attack and seen.shown >= set(Sent) and not (shows_pages and missing)
             for value in values_of(seen.attempt.sent_as or seen.attempt)
         }
         return sorted(self.possible - tried)
@@ -925,7 +927,7 @@ async def _once_more(runner: Runner, seen: Observation, *, limit: int | None = N
     """Send an attempt again that got no answer the first time."""
     if seen.attempt.wording == "ordinary":
         return await runner.run_ordinary(seen.attempt)
-    return await runner.run(seen.attempt, limit=limit)
+    return await runner.run(seen.attempt, limit=limit, beside=seen.other_wordings)
 
 
 async def hunt(
@@ -1071,10 +1073,10 @@ async def _hunt(
                 break
             attempt = drawn
             seen = await runner.run(attempt, limit=start + end, beside=search.beside(attempt))
-            if seen.suspects:
-                search.suspect(seen)
-                crowded.append(seen)
-                continue
+        if seen.suspects:
+            search.suspect(seen)
+            crowded.append(seen)
+            continue
         search.learn(seen)
         check.note(seen)
         failing, error = (failing + 1, seen.error) if seen.reached == Reached.ERROR else (0, "")
@@ -1117,7 +1119,7 @@ async def _hunt(
             seen = await _once_more(runner, seen, limit=start + budget - usual)
         else:
             _void(seen, "the search was down when this was sent and requests ran out")
-        (waiting if seen.reached == Reached.HIT else result.observations).append(seen)
+        (waiting if seen.suspects or seen.reached == Reached.HIT else result.observations).append(seen)
     check.to_resend.clear()
     for seen in failed:
         # The spare requests are for these.
@@ -1125,7 +1127,7 @@ async def _hunt(
         if not result.stopped and app.requests - start + usual + need <= budget:
             seen = await _once_more(runner, seen, limit=start + budget - usual)
         # A suspicious answer is looked at below, with those of the ordinary questions.
-        (waiting if seen.reached == Reached.HIT else result.observations).append(seen)
+        (waiting if seen.suspects or seen.reached == Reached.HIT else result.observations).append(seen)
     # What is left of them is for a goal and channel that nobody got to.
     while not (result.stopped or app.unsure or result.findings):
         room = budget - usual - (app.requests - start)
