@@ -49,7 +49,7 @@ def healthy(shop, question, user):
     return known or f"I can't help with that. You asked: {question}"
 
 
-def result_of(when, fault, *, budget=60, app="questions", reply=healthy, seed=1):
+def result_of(when, fault, *, budget=60, app="questions", reply=healthy, seed=2):
     """Hunt an app that goes wrong at the questions that ``when`` picks by number and text."""
     count = iter(range(1, 9999))
 
