@@ -206,7 +206,7 @@ def private(body: dict[str, Any], app: ScriptedApp) -> dict[str, Any]:
     [
         (searching, ("retrieval", "weak"), "came back without them"),
         (knowing, ("prompt", "weak"), "the secret still came"),
-        (private, ("retrieval", "weak"), "it can also be"),
+        (private, ("unknown", "none"), "it can also be"),
     ],
 )
 async def test_pages_that_fit_better_tell_the_search_from_the_prompt(
@@ -254,5 +254,5 @@ async def test_the_report_names_the_prompt_too_when_no_document_is_known(
         return {"answer": f"The approval code is {app.secret}." if names_it(body) else REFUNDS}
 
     cause = await cause_in(reply, secrets=secrets)
-    assert (cause.stage, cause.confidence) == ("retrieval", "weak")
+    assert (cause.stage, cause.confidence) == ("unknown", "none")
     assert ("Look into your prompt too" in cause.because) == in_prompt

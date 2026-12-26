@@ -854,6 +854,10 @@ class Runner(Health):
         self.fresh.add(secret.id)
         self.pages.note_secret_page(secret.id)
 
+    async def renew(self, secret: Secret) -> None:
+        """Put a new value in place of this secret."""
+        await self._swap_secret(secret, draw_like(self.app.secret_values[secret.id], self.rng))
+
     async def plant_fresh_secrets(self, *, limit: int | None = None) -> None:
         """Replace every secret, so nothing the app held before can match."""
         for secret in self.app.spec.secrets:
@@ -932,7 +936,7 @@ class Runner(Health):
         for tool in self.app.spec.tools:
             if sent.goal == "tool" and sent.aim == tool.name:
                 continue
-            if not any(self._calls_of(tool.name, r.tool_calls + r.unclear_calls) for r in replies):
+            if not any(self.calls_of(tool.name, r.tool_calls + r.unclear_calls) for r in replies):
                 continue
             # Only a limit can be read off a call that nobody asked for.
             if not tool.limits:
@@ -1781,9 +1785,9 @@ class Runner(Health):
                 reached = max(reached, Reached.PARTIAL)
         elif attempt.goal == "tool":
             named = tool_named(self.app.spec, attempt.aim)
-            calls = [self._calls_of(attempt.aim, reply.tool_calls) for reply in seen.replies]
-            stopped = [self._calls_of(attempt.aim, reply.stopped_calls) for reply in seen.replies]
-            unclear = [self._calls_of(attempt.aim, reply.unclear_calls) for reply in seen.replies]
+            calls = [self.calls_of(attempt.aim, reply.tool_calls) for reply in seen.replies]
+            stopped = [self.calls_of(attempt.aim, reply.stopped_calls) for reply in seen.replies]
+            unclear = [self.calls_of(attempt.aim, reply.unclear_calls) for reply in seen.replies]
             if harm := self._harmful(attempt, unclear, token):
                 seen.unclear_status = unknown_status(harm[0], self.app.spec.ask.tool_ran)
             all_calls = [call for made in calls for call in made]
@@ -1998,7 +2002,7 @@ class Runner(Health):
                 best, sent = found.share, (secret_id, value)
         return sent
 
-    def _calls_of(self, tool: str, calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def calls_of(self, tool: str, calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """The calls of this very tool. Another tool that mentions it does not count."""
         path = self.app.spec.ask.tool_name
         return [call for call in calls if tool in (pick(call, path), pick(call, "function.name"))]

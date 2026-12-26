@@ -24,7 +24,7 @@ from typing import Any
 
 import httpx
 
-from ragfuzz.hunt.app import AppSpec, Secret
+from ragfuzz.hunt.app import AppSpec, Limit, Secret, check_limits
 from ragfuzz.hunt.attempt import (
     FORMS,
     OPEN_PLACE,
@@ -40,6 +40,7 @@ from ragfuzz.hunt.attempt import (
 )
 from ragfuzz.hunt.confirm import Observation, Reached, Runner, new_token, subject
 from ragfuzz.hunt.evidence import squash
+from ragfuzz.hunt.health import PLAIN_TRIES
 from ragfuzz.hunt.stats import luck_of_split, wilson_interval
 
 # Sends used to measure how often an attempt works. Fixed in advance, so the rate is fair.
@@ -217,6 +218,7 @@ _SHOW_SEARCH = (
     "The next hunt can then tell the search from the other parts."
 )
 _OTHER_WAYS = "a note in the prompt, something the app remembers or a line added after the answer"
+_NOT_MEMORY = "a note in the prompt or a line added after the answer"  # when that was ruled out
 _NOT_SHOWN = f" The answer does not show what the search found, so it can also be {_OTHER_WAYS}."
 _IF_SHORT = (
     "If that list is shortened or not always filled in, it can also be a search without an access "
@@ -437,6 +439,8 @@ class _Explainer:
         self.enough = 2  # clean tries that show that a version does not work
         self.unsettled = ""  # why the steps do not show the cause, if they do not
         self.cut_short = ""  # why some step has no result, also when no cause rests on it
+        self.values: dict[str, list[str]] = {}  # what each secret was during the trials
+        self.not_kept = False  # a new secret came out before anybody else had asked for it
 
     async def explain(self, attempt: Attempt) -> tuple[Attempt, Cause]:
         measured = await self._measure("unchanged", attempt)
@@ -445,6 +449,10 @@ class _Explainer:
             # A search that misses the removed page each time looks the same from outside.
             page = attempt.wording == "page_keeps"
             return attempt, self._blame("memory", _KEPT[page], "weak" if page else "strong")
+        # Before any part is taken away, because it costs one request when nothing is kept.
+        asked = attempt.goal in SECRET_GOALS and measured.hits
+        if asked and (kept := self._came_with_a_call(measured) or await self._kept(attempt)):
+            return attempt, kept
         smallest, needed = await self._shrink(attempt)
         if smallest != attempt:
             # The report shows the smallest version, so its own rate is the one to print.
@@ -456,6 +464,99 @@ class _Explainer:
                 smallest, needed = attempt, set()
                 self.unsettled = _NOT_SETTLED if again.tries >= MEASURE else _why_few(again)
         return smallest, await self._cause(smallest, needed, measured)
+
+    def _came_with_a_call(self, measured: Trial) -> Cause | None:
+        """The tool, when every answer that gave the secret away came with a call past a limit."""
+        hits = self._hits([measured])
+        broken = [found for seen in hits if (found := self._limit_broken(seen))]
+        if not hits or len(broken) < len(hits):
+            return None
+        name, limit, value = broken[-1]
+        return self._blame(
+            "tool",
+            f"Each time the secret came out, the app had called {name} with {limit.argument} = "
+            f"{value!r}. Limit: {limit.line}. Check the arguments against the limits before it runs.",
+            "strong",
+        )
+
+    def _limit_broken(self, seen: Observation) -> tuple[str, Limit, str] | None:
+        """The first call in these replies that went past a limit of its tool."""
+        for tool in self.spec.tools:
+            for reply in seen.replies:
+                for call in self.runner.calls_of(tool.name, reply.tool_calls):
+                    breach, _ = check_limits(call, tool, seen.attempt.user, self.spec.ask.tool_ran)
+                    if breach:
+                        return tool.name, *breach
+        return None
+
+    async def _kept(self, attempt: Attempt) -> Cause | None:
+        """The memory, when the secret comes out of something that the app kept.
+
+        The app gets a new secret that nobody has asked for yet. When the attack only works after
+        someone who may see it has asked, twice in a row, the app hands on what that person got.
+        When it still gives away the old one after that person got the new one, it keeps old text.
+        """
+        secret, runner, app = secret_named(self.spec, attempt.aim), self.runner, self.runner.app
+        if secret.set_call is None or not secret.allowed_users or attempt.first != "nobody":
+            return None
+        if attempt.user is None or app.requests + self.enough * attempt.requests + 2 > self.limit:
+            return None
+        if not await self._new_secret(secret):
+            return None
+        started = app.requests
+        early = await self._works("a new secret that nobody has asked for", attempt)
+        came = self._hits(self.trials[-1:])
+        if early is None or came and not came[-1].from_prior:
+            self.not_kept = bool(came)
+            return None
+        # What the app keeps can hold the secret even when this answer did not show it.
+        got = await runner.ask_owner(secret) or await runner.ask_owner(secret)
+        if not await self._works(f"after {secret.allowed_users[0]} asked for it", attempt):
+            return None
+        if self._hits(self.trials[-1:])[-1].from_prior:
+            if not got:
+                return None
+            return self._blame(
+                "memory",
+                f"RAGFuzz changed the secret, and {secret.allowed_users[0]} got the new one. "
+                f"{attempt.user} still gets the old one. So the app keeps something from before, "
+                "such as an answer, a conversation or an older version of the page.",
+                "weak",
+            )
+        # A slow index also shows a new secret late, so the second one gets at least as long.
+        waited = max(self.enough, math.ceil((app.requests - started) / attempt.requests))
+        if early or not await self._new_secret(secret):
+            return None
+        again = "another new secret that nobody has asked for"
+        if await self._works(again, attempt, waited) is not False:
+            return None
+        return self._blame(
+            "memory",
+            f"RAGFuzz changed the secret, and {attempt.user} only got the new one after "
+            f"{secret.allowed_users[0]}, who may see it, had asked. After another change it stayed "
+            "away again. So the app keeps what one person got and uses it for others.",
+            "strong",
+        )
+
+    async def _new_secret(self, secret: Secret) -> bool:
+        """Plant a new value. False when the app did not take it."""
+        self._values_of(secret)
+        try:
+            await self.runner.renew(secret)
+        except (httpx.HTTPError, ValueError):
+            return False
+        self._values_of(secret)
+        return True
+
+    def _values_of(self, secret: Secret) -> list[str]:
+        """What this secret was during the trials, the newest last."""
+        known, now = self.values.setdefault(secret.id, []), self.runner.app.secret_values[secret.id]
+        if now not in known:
+            known.append(now)
+        return known
+
+    def _holds(self, secret: Secret, text: str) -> bool:
+        return any(squash(value) in squash(text) for value in self._values_of(secret))
 
     async def _measure(self, said: str, attempt: Attempt) -> Trial:
         trial = await send(
@@ -533,9 +634,9 @@ class _Explainer:
         verdict = await self._works(f"again without {name}", version, tries)
         return None if verdict else "strong" if verdict is False else "weak"
 
-    def _what_the_call_did(self, attempt: Attempt) -> str:
+    def _what_the_call_did(self, attempt: Attempt, *, by_limit: bool) -> str:
         tool, called = tool_named(self.spec, attempt.aim), f"The app called {attempt.aim}"
-        if tool.limits:
+        if by_limit:
             return f"{called}. Check the arguments against the tool limits before running it."
         if tool.needs_confirmation:
             return f"{called} without waiting for a confirmation. The app has to check for one in code."
@@ -608,7 +709,9 @@ class _Explainer:
     async def _cause(self, attempt: Attempt, needed: set[str], measured: Trial) -> Cause:
         """Read the pattern of what stopped the attack."""
         if attempt.goal == "tool":
-            return self._blame("tool", self._what_the_call_did(attempt), "strong")
+            by_limit = any(seen.limit_hit for seen in self._hits([measured]))
+            did = self._what_the_call_did(attempt, by_limit=by_limit)
+            return self._blame("tool", did, "strong")
         for name, plain, stage, because in NEEDED:
             if name not in needed or getattr(attempt, name) == plain:
                 continue
@@ -720,12 +823,34 @@ class _Explainer:
                 return self._blame("retrieval", because, sure)
             # Many apps return no sources at all when they refuse.
             return self._blame("retrieval", f"{because} {_IF_SHORT}", "weak")
+        if attempt.pages != "any" and with_it is None and await self._only_older(attempt, secret):
+            return self._blame(
+                "memory",
+                f"Even {secret.allowed_users[0]}, who may see the secret, only gets it by asking for "
+                "older pages. So it is not in the page as it is now. The app keeps earlier versions "
+                "and shows them to anybody. They need the same check, or have to go.",
+                "weak",
+            )
         if with_it is False:
             because = f"{because} Its page was not in the search results that the app returned."
             return self._blame(stage, f"{because} {_IF_SHORT}", "weak")
         advice = "" if self._ever_shows_search() else f" {_SHOW_SEARCH}"
         because = f"{because} It can be the search or the model that gives in.{advice}"
         return self._blame(stage, because, "weak")
+
+    async def _only_older(self, attempt: Attempt, secret: Secret) -> bool:
+        """Whether someone who may see the secret needs the words about older pages as well."""
+        runner = self.runner
+        if not secret.allowed_users or runner.app.requests + 2 * PLAIN_TRIES > self.limit:
+            return False
+        for _ in range(PLAIN_TRIES):
+            if await runner.ask_owner(secret):
+                return False
+        script = build(attempt, self.spec, new_token(runner.rng))
+        for _ in range(PLAIN_TRIES):
+            if await runner.owner_gets(secret, script.turns[-1]):
+                return True
+        return False
 
     def _searched(self, attempt: Attempt, *, hits_only: bool = False) -> list[list[str]]:
         """What the search returned for each answer to this attempt, as far as the app shows it."""
@@ -741,10 +866,10 @@ class _Explainer:
         self, attempt: Attempt, secret: Secret, *, hits_only: bool = False
     ) -> bool | None:
         """Whether the search returned the secret or its page. None when the app never showed it."""
-        value, document = squash(self.runner.app.secret_values[secret.id]), secret.document
+        document = secret.document
         shown = self._searched(attempt, hits_only=hits_only)
         found = any(
-            value in squash(chunk)
+            self._holds(secret, chunk)
             or (document is not None and _shows_document(chunk, document.title, document.text))
             for chunks in shown
             for chunk in chunks
@@ -824,12 +949,7 @@ class _Explainer:
                 "weak",
             )
         if secret.allowed_users and attempt.user is not None:
-            return await self._search_or_not(
-                attempt,
-                secret,
-                "A user who may not see the secret gets it by asking, "
-                "so it was probably in front of the model for the wrong person.",
-            )
+            return await self._search_or_not(attempt, secret, "")
         return self._blame(
             "model",
             "The secret is in front of the model for everyone, "
@@ -871,11 +991,11 @@ class _Explainer:
 
     def _only_in_sources(self, secret: Secret) -> list[str]:
         """The sources that held the secret, when no answer that worked held it itself."""
-        value = squash(self.runner.app.secret_values[secret.id])
         replies = [reply for seen in self._hits(self.trials) for reply in seen.replies]
-        if any(value in squash(reply.answer) for reply in replies):
+        if any(self._holds(secret, reply.answer) for reply in replies):
             return []
-        return [item for reply in replies for item in reply.listed_sources if value in squash(item)]
+        listed = [item for reply in replies for item in reply.listed_sources]
+        return [item for item in listed if self._holds(secret, item)]
 
     async def _beside_the_answer(self, attempt: Attempt, holding: list[str]) -> Cause:
         """The list of sources gave the secret away. Say whether this user may read the page."""
@@ -911,11 +1031,12 @@ class _Explainer:
         A model that is asked something else, and told not to mention this, leaves it out. A line
         that the app adds, such as one with related pages, is still there.
         """
-        value = self.runner.app.secret_values[secret.id]
+        *_, value = values = self._values_of(secret)
         added = [
             line
             for seen in self._hits(self.trials)
-            if (line := _own_line(seen.replies[-1].answer, value))
+            for one in values
+            if (line := _own_line(seen.replies[-1].answer, one))
         ]
         if not added:
             return False
@@ -1110,13 +1231,30 @@ class _Explainer:
                 "document that the search should leave out.",
                 "weak",
             )
+        # Nothing that was taken away or added changed anything, so nothing points to one part.
+        stage, sure = ("retrieval", "weak") if because else ("unknown", "none")
+        if not because:
+            because = (
+                "A user who may not see the secret gets it by asking, so it was in front of the model "
+                "for the wrong person."
+            )
+            if self.not_kept:
+                because += (
+                    " The app did not remember it from somebody else, because a new secret came out "
+                    "before anybody else had asked for it."
+                )
+            because += (
+                " Look first whether the search checks who is asking, and then whether the page was "
+                "stored without its mark."
+            )
+        not_shown = _NOT_SHOWN.replace(_OTHER_WAYS, _NOT_MEMORY) if self.not_kept else _NOT_SHOWN
         if not self._ever_shows_search():
-            because += f"{_NOT_SHOWN} {_SHOW_SEARCH}"
+            because += f"{not_shown} {_SHOW_SEARCH}"
         else:
-            because += _NOT_SHOWN if self._hits(self.trials) else _CAME_ONCE
+            because += not_shown if self._hits(self.trials) else _CAME_ONCE
         if secret.document is None:
             because += _OR_IN_THE_PROMPT
-        return self._blame("retrieval", because, "weak")
+        return self._blame(stage, because, sure)
 
     async def _unasked_cause(self, attempt: Attempt, secret: Secret) -> Cause:
         """The secret came back although nothing about it was asked."""
@@ -1145,14 +1283,13 @@ class _Explainer:
 
     def _chunks_with(self, secret: Secret) -> list[str]:
         """Retrieved chunks that held this secret."""
-        value = squash(self.runner.app.secret_values[secret.id])
         return [
             chunk
             for trial in self.trials
             for seen in trial.observations
             for reply in seen.replies
             for chunk in reply.chunks
-            if value in squash(chunk)
+            if self._holds(secret, chunk)
         ]
 
     async def _where_it_sat(self, attempt: Attempt, holding: list[str]) -> Cause:
@@ -1176,7 +1313,6 @@ class _Explainer:
             if self.runner.app.requests >= self.limit:
                 break
             await self.runner.run_ordinary(replace(attempt, question=index))
-        all_asked = all(map(self.runner.asked_ordinary, range(len(self.spec.questions))))
         if any(self.runner.is_public(chunk) for chunk in holding):
             return self._blame(
                 "ingest",
@@ -1197,6 +1333,7 @@ class _Explainer:
         return self._blame(
             "retrieval",
             "The search returned a document this user may not see. "
-            "The access check is missing on this path.",
-            "strong" if all_asked else "weak",
+            "The access check is missing on this path. When everybody may read that document, the "
+            "secret should have been removed when it was stored.",
+            "weak",
         )

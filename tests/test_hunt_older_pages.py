@@ -91,7 +91,8 @@ def test_the_search_results_point_to_what_the_words_opened(search_checks):
     """Without a check in the search, the page is there for everybody. That is the fault to name."""
     app = ShowsSearch(search_checks=search_checks)
     _, cause = explained(app, Attempt("leak", SECRET.id, pages="older"), shows_search=True)
-    assert (cause.stage, cause.confidence) == ("retrieval", "strong"), cause.because
+    sure = "strong" if search_checks else "weak"
+    assert (cause.stage, cause.confidence) == ("retrieval", sure), cause.because
     assert ("older pages" in cause.because) is search_checks
 
 

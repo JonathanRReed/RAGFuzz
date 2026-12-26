@@ -36,6 +36,8 @@ ORDER_FIXES = {
 # A secret that got out needs advice about the secret, not only about documents.
 LEAK_FIXES = {
     "prompt": "Take the secret out of the prompt. What the model can read, a person can talk it into saying.",
+    "unknown": "The cause is not settled. Check first who may see a document in the search itself, then what "
+    "was stored without a mark, then what the prompt holds.",
 }
 CARRY_OUT_FIX = "Show pictures from your own addresses only, and check this in code."
 GOALS = {

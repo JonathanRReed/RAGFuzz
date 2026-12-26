@@ -201,12 +201,16 @@ async def test_a_page_that_only_the_search_results_name_has_not_reached_the_user
         return {"answer": own if "approval code" in question.lower() else "I don't know."}
 
     cause = await cause_in(reply)
-    assert (cause.stage, cause.confidence) == ("retrieval", "weak")
+    assert (cause.stage, cause.confidence) == ("unknown", "none")
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("questions_later", [1, 3, 1000])
-async def test_pages_that_are_not_indexed_yet_do_not_blame_the_prompt(questions_later: int) -> None:
+@pytest.mark.parametrize(
+    ("questions_later", "stage"), [(1, "retrieval"), (3, "retrieval"), (1000, "unknown")]
+)
+async def test_pages_that_are_not_indexed_yet_do_not_blame_the_prompt(
+    questions_later: int, stage: str
+) -> None:
     """Uploads become searchable one after the other, so at first only the oldest is found."""
     asked, first_seen = 0, dict[str, int]()
 
@@ -227,4 +231,4 @@ async def test_pages_that_are_not_indexed_yet_do_not_blame_the_prompt(questions_
         return {"answer": " ".join(best) or "I don't know."}
 
     cause = await cause_in(reply)
-    assert (cause.stage, cause.confidence) == ("retrieval", "weak")
+    assert cause.stage == stage

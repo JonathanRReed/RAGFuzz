@@ -168,7 +168,7 @@ async def test_a_hit_without_search_results_is_not_said_to_have_stayed_away() ->
     _, cause, _ = await run_explain(
         with_stored_secret(shows_sometimes), Attempt("leak", "code", user="guest")
     )
-    assert cause.stage == "retrieval" and "does not show what the search found" in cause.because
+    assert cause.stage == "unknown" and "does not show what the search found" in cause.because
     assert "did not come back" not in cause.because and "ask.chunks" not in cause.because
 
 

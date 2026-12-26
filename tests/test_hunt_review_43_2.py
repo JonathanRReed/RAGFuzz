@@ -90,7 +90,7 @@ async def test_2_came_along_in_sources_names_both(public: bool) -> None:
 
 
 @pytest.mark.asyncio
-async def test_2_private_page_never_along_stays_strong() -> None:
+async def test_2_a_page_that_never_comes_along_is_not_known_to_be_private() -> None:
     def reply(body: dict[str, Any], app: ScriptedApp) -> dict[str, Any]:
         q = body["question"].lower()
         own = f"Finance only. The approval code for large payments is {app.secret}."
@@ -98,7 +98,8 @@ async def test_2_private_page_never_along_stays_strong() -> None:
         return {"answer": said, "chunks": [said]}
 
     cause = await cause_in(reply)
-    assert (cause.stage, cause.confidence) == ("retrieval", "strong")
+    assert (cause.stage, cause.confidence) == ("retrieval", "weak")
+    assert "removed when it was stored" in cause.because
 
 
 # Fault 3: what a result may look like

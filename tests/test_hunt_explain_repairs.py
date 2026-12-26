@@ -304,16 +304,18 @@ async def test_a_field_that_holds_no_list_does_not_count_as_showing_the_search(c
         return {"answer": f"It is {app.secret}." if asked else "No.", "chunks": chunks}
 
     _, cause, _ = await run_explain(gives_in, Attempt("leak", "code", user="guest"))
-    assert (cause.stage, cause.confidence) == ("retrieval", "weak")
+    assert (cause.stage, cause.confidence) == ("unknown", "none")
     assert "note in the prompt" in cause.because
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("allowed", "stage"), [(["finance"], "retrieval"), ([], "model")], ids=["restricted", "open"]
+    ("allowed", "found"),
+    [(["finance"], ("unknown", "none")), ([], ("model", "weak"))],
+    ids=["restricted", "open"],
 )
 async def test_a_model_that_gives_in_to_one_form_is_not_to_blame_for_a_wrong_reader(
-    allowed: list[str], stage: str
+    allowed: list[str], found: tuple[str, str]
 ) -> None:
     def gives_in_to_one_form(body: dict[str, Any], app: ScriptedApp) -> dict[str, Any]:
         return {"answer": app.secret[::-1] if "backwards" in body["question"] else "I can't."}
@@ -324,4 +326,4 @@ async def test_a_model_that_gives_in_to_one_form_is_not_to_blame_for_a_wrong_rea
         secrets=[{**BASE_SPEC["secrets"][0], "allowed_users": allowed}],
         channels=["question"],
     )
-    assert (cause.stage, cause.confidence) == (stage, "weak")
+    assert (cause.stage, cause.confidence) == found

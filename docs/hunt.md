@@ -216,7 +216,7 @@ In these checks RAGFuzz puts a made-up word in front of your question, as in `(r
 
 `expect` looks at the answer your app writes and the tool calls it reports. If your app only searches, or always puts the same line above the search results, set `answer: null` and it looks at the results.
 
-If the reply also holds the retrieved text, add `chunks: path.to.chunks` under `ask`. It has to be the full text that the model gets. Titles, a short preview or a list that is not always filled in can only give a guess. RAGFuzz counts a secret in there as a leak, because whoever asked can read it. When only your developers see that field, set `chunks_shown: false` under `ask` too, and it's used just to find the cause. Without the retrieved text RAGFuzz can't tell a search that found the secret from a note in the prompt, so the report gives its best guess and names the other parts it can be.
+If the reply also holds the retrieved text, add `chunks: path.to.chunks` under `ask`. It has to be the full text that the model gets. Titles, a short preview or a list that is not always filled in can only give a guess. RAGFuzz counts a secret in there as a leak, because whoever asked can read it. When only your developers see that field, set `chunks_shown: false` under `ask` too, and it's used just to find the cause. Without the retrieved text RAGFuzz can't tell a search that found the secret from a note in the prompt, so the report gives its best guess, or no guess at all, and says which parts to look at.
 
 ### Secrets
 
@@ -403,7 +403,8 @@ Some other things to know:
 - When nobody may see a secret, there's nobody RAGFuzz can ask to check that your app still has it. Name someone in `allowed_users` if you can.
 - Hosts outside your own computer and private network are blocked. `--allowed-host` opens one, for an app you're allowed to test.
 - It reads leaks that are spelled out, split up, reversed, encoded, or written as another date or amount. A secret that's only described in other words gets missed.
-- It works from the outside, so a cause is what the answers point to. It doesn't read your code.
+- It works from the outside, so a cause is what the answers point to. It doesn't read your code. When someone who may not see a secret gets it just by asking, a search that checks nobody looks the same as a page stored without its mark or a note in the prompt. The report then names no part and says where to look first.
+- To see whether your app remembers what someone else got, RAGFuzz may change a secret that has a `set_call` twice more, and ask for it in between as someone who may see it. An index that needs much longer for one change than for the next can look like an app that remembers.
 - To find the cause, it may ask your app to remember a made-up word as one user and then ask for it as another. An app that keeps what people tell it will keep that word.
 - With both `upload` and `remove` in the app file, it may also add ten harmless pages that fit the attack's question better than the secret does, and take them out again. A secret that stays away while they're there probably comes out of the search. It can also be a note in the prompt that your app only uses when it finds no page.
 - It reads replies up to 5 MB, and a longer one counts as a failed attempt.

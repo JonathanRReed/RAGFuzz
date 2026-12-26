@@ -127,7 +127,7 @@ def gives_in(question, text):
 async def test_a_guess_about_the_search_says_what_else_it_can_be():
     runner = await runner_for(gives_in, secrets=OF_FINANCE, users=["guest", "finance"])
     _, cause = await explain_one(runner, Attempt("leak", "code", user="guest"), limit=60)
-    assert (cause.stage, cause.confidence) == ("retrieval", "weak")
+    assert (cause.stage, cause.confidence) == ("unknown", "none")
     assert "can also be a note in the prompt" in cause.because and "ask.chunks" in cause.because
     await runner.app.close()
 

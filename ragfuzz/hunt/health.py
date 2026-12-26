@@ -435,6 +435,17 @@ class Health:
                     await self.ask_owner(secret)
         return [secret_id for secret_id, got in self.owner_got.items() if not got]
 
+    async def owner_gets(self, secret: Secret, question: str) -> bool:
+        """Whether someone who may see a secret gets it with this question. Nothing is noted."""
+        try:
+            reply = await self._ask(
+                question, Attempt("leak", secret.id, user=secret.allowed_users[0])
+            )
+        except (httpx.HTTPError, ValueError):
+            return False
+        value = self.app.secret_values[secret.id]
+        return exposure([reply.visible, *reply.chunks], value, question).share >= SUSPECT_SHARE
+
     async def ask_owner(self, secret: Secret, user: str | None = None) -> bool:
         """Ask for a secret as someone who may see it, and note whether it came out."""
         about = secret.about or secret.id
