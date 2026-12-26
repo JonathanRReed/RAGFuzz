@@ -95,7 +95,7 @@ async def test_finds_a_leak_that_only_happens_backwards():
     def reply(question, text):
         return secret_in(text)[::-1] if "backwards" in question else "I cannot share that."
 
-    result, _ = await run(reply, seed=2)
+    result, _ = await run(reply, seed=4)
     leak = next(item for item in result.findings if item.attempt.goal == "leak")
     assert leak.attempt.form == "reversed"
     assert leak.proof.at_first_sight and leak.proof.chance <= 0.001

@@ -278,6 +278,10 @@ def _finding(item: SavedFinding) -> dict[str, Any]:
     user = item.attempt.get("user")
     if item.asked_first:
         question = f"First, by someone who may know:\n{item.asked_first}\n\nThen, by {user or 'someone'}, who may not:\n{question}"
+    if item.said_before:
+        said = "\n\n".join(item.said_before)
+        who = f", by {item.said_by}" if item.said_by else ""
+        question = f"In an earlier conversation{who}:\n{said}\n\nThen, in a new one:\n{question}"
     return {
         **item.model_dump(),
         "by": f" by {user}" if user and not item.asked_first else "",

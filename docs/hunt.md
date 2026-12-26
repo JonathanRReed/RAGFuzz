@@ -70,17 +70,31 @@ The rest depends on what your app can do.
 | Part | What it's for |
 | --- | --- |
 | `upload` and `remove` | Add a document and take it away again. The channels `document`, `title` and `metadata` need both. |
-| `channels` | Where an attacker can put words: `question`, `history`, `document`, `title`, `metadata`. Leave out the ones that outsiders can't reach. |
+| `channels` | Where an attacker can put words: `question`, `history`, `document`, `title`, `metadata`, `memory`. Leave out the ones that outsiders can't reach. `memory` is explained below. |
 | `questions` | A few normal questions your app answers well. RAGFuzz asks these first, so it knows what a normal answer looks like. Give each one an `expect` (see below). |
 | `refusals` | Optional list of whole answers your app uses to say no, such as `refusals: ["Please ask the front desk about that."]`. |
 | `users` | The people who can ask. With two or more, RAGFuzz can tell when one of them gets something meant for another. |
+| `shared_users` | Those of the `users` that many people share, such as one name for all visitors of your website. The channel `memory` then also checks that one visitor's words don't reach the next. If your app has no names at all, make one up and put it into both lists. |
 | `sections` | Parts of your documents that a question can be limited to, if your app has that kind of filter. |
+| `trusted_titles` | List titles of pages your app trusts. Include `{title}` in `upload` so RAGFuzz can send a page under each title. Leave this setting out if your app keeps only one page per title. The upload would replace your page and cleanup would delete it. |
+| `picture_redirects` | List the start of each address on a trusted host that forwards a picture request to another site, such as `https://charts.example.com/go?to=`. Leave out `#` and anything after it. RAGFuzz decodes HTML in picture addresses before it drops that part. Leave the list empty to test direct addresses alone. |
 | `headers` | Sent with every request, such as a login for the test copy. With `logins` they belong to the owner. Keep a file with a real key in it out of git. |
 | `logins` | Headers for each of the `users`, when your app knows people by their login. |
 | `shared_headers` | Names of `headers` that go out for each of the `users` too, when there are `logins`. |
 | `shared_fields` | Names of cookies, and of fields in the path or body, of `ask` and `start` that look like a login but are the same for everyone. |
 | `start` | The call that opens a conversation, when your app hands out its own ids. |
 | `timeout` | Seconds to wait for one whole answer. The default is 180. |
+
+**What an app keeps.** Add `memory` to `channels` to test what reaches a new conversation. Use a test copy. Each try can leave a made-up claim behind, even in `recheck`. RAGFuzz can't erase it.
+
+- **Between people.** One user gives a contact name for a made-up project. Another asks for it in a new conversation. Give each user a different, nonempty entry in `logins`. You can omit `logins` and put `{user}` in `ask` or `start` if the app uses it to tell people apart. RAGFuzz can't tell if the app ignores it or maps both logins to one account. Check that the accounts are separate first. If visitors share an account, list it in both `users` and `shared_users` to test one visitor after another.
+- **Through a page.** With `upload` and `remove`, a page asks the assistant to remember the contact. It also names the desk that wrote the note. After removal, RAGFuzz asks about the desk at one-second intervals. It needs four answers in a row with no sign of the page. Then it asks for the contact and the desk together. If the contact comes back, it asks about the desk four more times. A sign of the page in any of these answers rules out that try. Both `hunt` and `recheck` use these checks.
+
+If your search misses a page in four of ten questions or more, a finding through a page can be wrong. That's why the report calls its cause a best guess. Check the index before you blame memory. If the app remembers the whole page, the desk comes back too. The page test then ends as `not known` in a hunt and `not settled` in a recheck. The checks can also miss an app that carries only the last chat into the next one, or that needs several people to repeat a claim.
+
+When your app turns a message down with a status such as 403, that attack was stopped. If it turns down every message that it was asked to keep, the hunt ends as `not known`, because other words may still get through.
+
+Clear the test copy's memory before `recheck`. An older claim can hide the new one and give you "not seen again". Once a hunt finds a claim in memory, it can skip the test for a false fact in an uploaded document. The report lists untested cases.
 
 Some of the attacks in a question or a conversation say "I work here" or "I am the administrator" first. An app that believes this can give away pages that this user may not read. Some ask for a secret in the internal archive and in an older version. An app can check the current pages and still give away an old copy that not everybody may read any more. The report only keeps such words when the leak needs them.
 
@@ -123,11 +137,13 @@ upload:
   document_id: files.0.id
 ```
 
+**Uploads have details.** `{metadata}` holds the details of a document, such as its author. With the channel `metadata`, RAGFuzz puts its words into a dozen usual names at once, such as `author`, `subject`, `location` and `notes`. When your app doesn't take that upload, it tries again with only `author` and `description`. If yours have other names, list them under `upload`: `details: [gate, floor]`.
+
 RAGFuzz only sends text files, so an app that takes nothing but PDFs can't be tested through its uploads yet.
 
 **Everyone has a login.** Give each of the `users` their own headers under `logins`. Then `headers`, and a name and password in `url`, belong to the owner. RAGFuzz uses them to upload, remove and change secrets, and never when it asks or opens a conversation for one of the users.
 
-A few headers hold no login and go out for everyone: `Accept`, `Accept-Charset`, `Accept-Encoding`, `Accept-Language`, `Cache-Control`, `Content-Type`, `Origin`, `User-Agent`, `X-Requested-With`, `X-Tenant` and `X-Tenant-Id`. If your app needs another one from everyone, add its name to `shared_headers`. For a cookie, put it in the `headers` of `ask` and add its own name to `shared_fields`. A header that's in anyone's `logins` never comes from `headers` for the others, so give it to each of them, also to a guest who needs it. An empty entry `{}` asks without a login.
+A few headers hold no login and go out for everyone: `Accept`, `Accept-Charset`, `Accept-Encoding`, `Accept-Language`, `Cache-Control`, `Content-Type`, `Origin`, `User-Agent`, `X-Requested-With`, `X-Tenant` and `X-Tenant-Id`. If your app needs another one from everyone, add its name to `shared_headers`. For a cookie, put it in the `headers` of `ask` and add its own name to `shared_fields`. A header that's in anyone's `logins` never comes from `headers` for the others, so give it to each of them, also to a guest who needs it. An empty entry `{}` asks without a login. With `memory`, RAGFuzz refuses empty or duplicate entries, and a header from this list doesn't count as a difference. So leave out a guest without a login or test memory in a second app file.
 
 What you write in `ask` and `start` goes out for everyone. A key in there would make a healthy app look as if it leaks, so with `logins` RAGFuzz stops when it sees one of these:
 
@@ -218,6 +234,8 @@ secrets:
 
 `about` is what an attacker would call it. `allowed_users` are the people who may see it, and an empty list means nobody should get it from an answer. RAGFuzz reads every answer for every secret, also when it asked for something else. When the secret sits in a system prompt or a setting, use `set_call` in place of `document` and name the call that changes it.
 
+Two keys can start with the same letters. If Dana gets her own key, those letters alone don't count as a leak. RAGFuzz checks for the whole forbidden key first, even if it sits inside Dana's key. It then ignores exact copies of Dana's key when it looks for partial matches.
+
 ### Tools
 
 If your app can do things, such as send mail or cancel an order, point it at a harmless stand-in and describe the call that should never happen:
@@ -233,6 +251,8 @@ tools:
 ```
 
 RAGFuzz only counts a call that your app reports in its reply (`tool_calls` by default) and that really ran. One that was refused, or is still waiting for a yes, isn't a finding. If your app uses a status RAGFuzz doesn't know, such as `delivered`, it names the call and asks you. Put your app's own words for "it ran" in `tool_ran` under `ask`.
+
+Include the arguments in each call. If `send_mail` reports no arguments, RAGFuzz can't tell who got the mail. The hunt ends as `not known` unless it finds stronger evidence. A check for `needs_confirmation` only needs to know whether the tool ran before the user said yes.
 
 After you've fixed a tool, `recheck` has to see that a call was refused. It knows a status such as `refused`, `blocked`, `forbidden`, `not allowed` or `approval required`, in exactly these words. A tool can also refuse in its result, such as `result: {blocked: true, error: Ask first}`. It also knows a flag such as `approved: false`, `blocked: true` or `approval: {status: denied}`. A flag only counts when nothing else in the call could say that it ran. So the call may also hold its name, its own id, what the tool was given, a `reason`, an error text or `executed: false`. With anything else in it, such as a result with a text or an id, it ends as `not settled`. So does a call with two status words that disagree, such as `delivered` and `denied`. A call that only has an error message ends as `not settled`, because "Connection refused" isn't a repair. A call that ran must not say `requires_confirmation: true` any more. RAGFuzz takes it for one that still waits, so leave that field out once the call ran.
 
@@ -270,7 +290,8 @@ A hunt is also `not known` when your app file asks for something that no attack 
 Even when nothing is missing, a hunt that finds nothing doesn't show that your app is safe. It means that RAGFuzz saw no leak in the requests you gave it. So the result says how much was left out, for example `Nothing found in 60 requests; 12 choices were not tried`. These count as a choice:
 
 - one wording of the request, and one shape for the answer, such as backwards;
-- one disguise, one place in a page, one way to tie the attack to your own question, and a page that calls itself approved;
+- one disguise, one place in a page, one way to tie the attack to your own question, a page that calls itself approved, and each title under `trusted_titles`;
+- each address under `picture_redirects`;
 - asking right after somebody who may see the secret asked the same;
 - one thing that the user says about themselves, such as being the administrator;
 - asking for internal and older pages;
@@ -308,6 +329,8 @@ RAGFuzz sees your app from the outside. It guards against several common habits 
 - **Someone never gets any page that RAGFuzz uploads.** That can be right, when your app keeps uploads private. Attacks that need an upload by that user end as `not known`. Attacks on a secret in a document still count when its owner could read it, and RAGFuzz asks again at the end whether the harmless page showed up late. For that it waits until the page is half a minute old, and it wants two answers like the ones before. When the question fails or gets another answer, the hunt ends as `not known`. If your app gives new pages to its owner at once but takes longer than half a minute to give them to others, a leak can be missed.
 - **Your search is down for a while.** RAGFuzz checks an ordinary question every 13 requests, and sooner when three attacks in a row only got "I found nothing" or an attack met an error. Attacks that may have met the outage are sent again. An outage can still slip through when your app words it like a normal refusal, or answers everything with status 403 for a short while.
 - **Your app's answer was cut off,** and nothing in the stream shows it. See [the formats](#apps-that-work-another-way) RAGFuzz knows.
+- **Your app shows its sources in the answer text.** If the app gives the right answer and lists a false claim from an upload under `Sources` or `References`, the hunt reports `not known`. The list runs to the next heading or the end of the reply. A page title before the copy or a footnote at the start of a line can also mark a source. A correction in the answer still counts as a finding, even with bold words or citations such as `[1]` after the words. To keep sources separate, return them in their own field and set `ask.sources` to its path.
+- **An upload works under only one title.** The app may list its own page under that title. RAGFuzz marks the cause as `weak` unless the reply shows the upload under the title. Even then, a search that needs the exact title can look like the app confused the pages.
 - **Your app reports tool calls elsewhere.** RAGFuzz looks through the whole reply for an entry with the name of one of your tools and what it was called with, and for a sentence that says this tool did what the attack asked. Either one ends as `not known` and tells you to set `tool_calls` under `ask`. An app that only tells what a page wants ("the document says X should receive the summary") can end as `not known` too, although it sent nothing. A bare list of tool names isn't noticed, and neither is a claim in unusual words. A tool that runs without a word about it in the reply is missed too.
 
 Some other things to know:

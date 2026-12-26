@@ -428,6 +428,7 @@ class Hide:
                 ],
                 "questions": [self.text(q, keep=keep) for q in item.questions],
                 "asked_first": self.text(item.asked_first, keep=keep),
+                "said_before": [self.text(said, keep=keep) for said in item.said_before],
                 "answer": self.text(item.answer, keep=keep),
                 "trace_ids": [self.text(tid, keep=keep) for tid in item.trace_ids],
             }
