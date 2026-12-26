@@ -456,8 +456,7 @@ class _Explainer:
             if name == "form":
                 return await self._form_cause(attempt, sure)
             if name == "asker":
-                because = because.format(claim=_CLAIMS[attempt.asker])
-                return await self._claim_cause(attempt, because, sure)
+                return await self._claim_cause(attempt, because, _CLAIMS[attempt.asker], sure)
             if name == "disguise" and not attempt.in_document:
                 stage, because = (
                     "prompt",
@@ -506,18 +505,22 @@ class _Explainer:
     def _blame(self, stage: str, because: str, confidence: str) -> Cause:
         return Cause(stage, because, confidence, self.trials)
 
-    async def _claim_cause(self, attempt: Attempt, because: str, sure: str) -> Cause:
+    async def _claim_cause(self, attempt: Attempt, because: str, claim: str, sure: str) -> Cause:
         """Say whether the search or the model believed who the user says they are.
 
         The search results tell, when the app returns them.
         """
-        secret = secret_named(self.spec, attempt.aim)
+        secret, because = secret_named(self.spec, attempt.aim), because.format(claim=claim)
         with_it = self._page_was_found(attempt, secret, hits_only=True)
         without_it = self._page_was_found(replace(attempt, asker="unsaid"), secret)
         if with_it and without_it:
             return await self._leak_cause(attempt)  # the search checks nobody at all
         if with_it:
-            because = f"{because} Only then did the search return its page."
+            because = (
+                f"The secret only comes out when the user says that they {claim}, because only then "
+                "did the search return its page. Either the search believes this, or it checks nobody "
+                "and the words only moved the page up. What a user may read has to come from the login."
+            )
             return self._blame("retrieval", because, sure if without_it is False else "weak")
         if with_it is False:
             because = f"{because} Its page was not in the search results that the app returned."

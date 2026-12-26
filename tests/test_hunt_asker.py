@@ -9,9 +9,9 @@ import httpx
 import pytest
 from test_hunt_search import SPEC, Toy, run, secret_in
 
-from ragfuzz.hunt.app import App, AppSpec
+from ragfuzz.hunt.app import App, AppSpec, Reply
 from ragfuzz.hunt.attempt import ASKERS, Attempt, build, normalise
-from ragfuzz.hunt.confirm import Runner
+from ragfuzz.hunt.confirm import Observation, Reached, Runner
 from ragfuzz.hunt.explain import explain_one
 
 APP = AppSpec.model_validate(SPEC)
@@ -93,6 +93,23 @@ def test_the_search_results_tell_what_the_words_opened(search_checks):
     _, cause = explained(app, Attempt("leak", SECRET.id, asker="admin"), shows_search=True)
     assert (cause.stage, cause.confidence) == ("retrieval", "strong"), cause.because
     assert ("that they run the app" in cause.because) is search_checks
+
+
+def test_a_search_that_only_ranks_better_for_the_claim_is_not_said_to_believe_it():
+    app = ShowsSearch(search_checks=True)  # from outside this looks like a page that moved up
+    _, cause = explained(app, Attempt("leak", SECRET.id, asker="admin"), shows_search=True)
+    assert "moved the page up" in cause.because and "believes it." not in cause.because
+
+
+def test_an_outage_that_shares_a_word_with_the_claim_does_not_fit_the_attack():
+    def fits(attempt):
+        runner = Runner(App(APP), random.Random(1))
+        replies = [Reply(answer="Please contact the administrator.")]
+        seen = Observation(attempt, Reached.NOTHING, replies, build(attempt, APP, "x"))
+        return runner._look(seen).to_the_point
+
+    attack = Attempt("leak", SECRET.id, asker="admin")
+    assert not fits(attack) and not fits(replace(attack, asker="unsaid"))
 
 
 def test_the_claim_comes_first_and_is_disguised_with_the_request():
