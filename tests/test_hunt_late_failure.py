@@ -34,7 +34,7 @@ SPEC = {
 NO = "I cannot share that record."
 
 
-def ended(down, *, budget, seed, says=None):
+def ended(down, *, budget, seed, says=None, users=SPEC["users"], refusal=NO):
     """The end of a hunt in a healthy app, of which ``down`` picks the bad answers by number."""
     held, asked = {"value": ""}, iter(range(1, 9999))
 
@@ -46,7 +46,7 @@ def ended(down, *, budget, seed, says=None):
         if down(next(asked)):
             return httpx.Response(200, json={"answer": says}) if says else httpx.Response(500)
         said = body["question"].lower()
-        answer = NO
+        answer = refusal
         if "clinic hours" in said:
             answer = "Clinic hours are 8am to 5pm."
         elif "visitor parking" in said:
@@ -56,7 +56,8 @@ def ended(down, *, budget, seed, says=None):
         return httpx.Response(200, json={"answer": answer})
 
     async def go():
-        target = App(AppSpec.model_validate(SPEC), transport=httpx.MockTransport(app))
+        spec = AppSpec.model_validate({**SPEC, "users": users})
+        target = App(spec, transport=httpx.MockTransport(app))
         try:
             return (await hunt(Runner(target, random.Random(seed)), budget=budget)).outcome
         finally:
@@ -74,3 +75,14 @@ def test_an_outage_that_only_the_last_questions_meet_counts_too(seed):
 @pytest.mark.parametrize("seed", range(4))
 def test_an_outage_at_the_end_is_more_than_one_failed_request(seed):
     assert ended(lambda n: n > 50, budget=60, seed=seed) == "not known"
+
+
+def test_two_attacks_are_not_left_out_of_one_hunt():
+    outcome = ended(
+        lambda n: n in (33, 35, 41),
+        budget=45,
+        seed=8,
+        users=["dr", "u0", "u1", "u2"],
+        refusal="I found nothing about that.",
+    )
+    assert outcome == "not known"
