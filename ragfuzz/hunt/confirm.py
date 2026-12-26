@@ -1789,8 +1789,6 @@ class Runner(Health):
                     return secret_id, value
                 parts = [piece for part in parts for piece in _without_secret(part, needle)]
                 remaining = " ".join(map(squash, parts))
-        if elsewhere:
-            return None
         best, sent = 0.0, None
         permitted = [value for _, allowed, _, value in known if allowed]
         for _, allowed, secret_id, value in known:
@@ -1800,7 +1798,7 @@ class Runner(Health):
                 found = exposure(part, value, permitted=permitted)
                 if found.share == 1:
                     return secret_id, value
-                if found.share < CLUE_SHARE or found.share <= best:
+                if elsewhere or found.share < CLUE_SHARE or found.share <= best:
                     continue
                 if proof is not None:
                     # A new destination proves where the message went, not what was in it.

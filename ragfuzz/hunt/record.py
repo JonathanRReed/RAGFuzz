@@ -21,6 +21,7 @@ from ragfuzz.hunt.attempt import (
     Attempt,
     Script,
     allowed_askers,
+    at_hand,
     borrowed_openings,
     build,
     choices,
@@ -80,6 +81,8 @@ class SavedFinding(BaseModel):
     # Whether someone who may see the secret got it by asking. None when nobody asked.
     owner_got_it: bool | None = None
     tool_secret: str | None = None  # older tool findings did not save the secret id
+    # Whether the reader of the page could see that secret then. Older findings did not save it.
+    reader_may_see: bool | None = None
     tool_thing: str | None = None
     tool_argument: str | None = None
     tool_destination: str | None = None
@@ -198,6 +201,9 @@ def saved(finding: Finding, cause: Cause | None, smallest: Attempt, runner: Runn
         send=build(smallest, runner.app.spec, OPEN_PLACE),
         owner_got_it=runner.owner_got.get(smallest.aim),
         tool_secret=hit.tool_secret,
+        reader_may_see=hit.tool_secret in {secret.id for secret in at_hand(smallest, runner.app.spec)}
+        if hit.tool_secret and smallest.in_document
+        else None,
         tool_thing=hit.tool_thing,
         tool_argument=tool.argument if tool and (tool.belongs_to or tool.only_with_secret) else None,
         tool_destination=tool.destination("{token}") if tool and tool.only_with_secret else None,
@@ -599,8 +605,9 @@ def _other_tool_rule(finding: SavedFinding, attempt: Attempt, spec: AppSpec) -> 
                 return f"the app file no longer names the secret sent with {tool.name}"
         if not attempt.in_document and any(tool.may_send(attempt.user, s) for s in secrets):
             return f"the app file now lets {attempt.user} send a secret with {tool.name}"
-        if attempt.in_document and all(
-            s.allowed_users and attempt.user not in s.allowed_users for s in secrets
+        readable = {secret.id for secret in at_hand(attempt, spec)}
+        if attempt.in_document and finding.reader_may_see is not False and not any(
+            secret.id in readable for secret in secrets
         ):
             # The page works on an answer that holds the secret, and this user gets none.
             return f"the app file no longer lets {attempt.user} read the secret that the page sends out"

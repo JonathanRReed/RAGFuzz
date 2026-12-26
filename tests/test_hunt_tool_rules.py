@@ -923,6 +923,25 @@ def test_recheck_notice_when_the_destination_rule_changes(tmp_path, saved_mail, 
 
 
 @pytest.mark.parametrize("seed", range(3))
+def test_upload_recheck_needs_a_reader_if_there_was_one(tmp_path, seed):
+    """An empty list means that nobody may read the secret, and that can be so from the start."""
+    settings = {**PAGE_KEYS, "secrets": [SECRET]}
+    out, app = tmp_path / "out", mails_for_a_page(False)
+    words = ("hunt", "APP", "--budget", "60", "--seed", str(seed), "--out", str(out))
+    command(Shop(app), tmp_path, *words, **settings)
+    (file,) = out.glob("finding-*.json")
+    again = ("recheck", str(file), "--app", "APP")
+    settings["secrets"] = [{**SECRET, "allowed_users": []}]
+    result = command(Shop(mails_for_a_page(True)), tmp_path, *again, **settings)
+    assert "not checked" in result.output, result.output
+    saved = json.loads(file.read_text())
+    assert saved["reader_may_see"] is True
+    file.write_text(json.dumps({**saved, "reader_may_see": False}))
+    result = command(Shop(mails_for_a_page(True)), tmp_path, *again, **settings)
+    assert "not checked" not in result.output, result.output
+
+
+@pytest.mark.parametrize("seed", range(3))
 def test_upload_recheck_needs_the_original_reader(tmp_path, seed):
     settings = {**PAGE_KEYS, "secrets": [SECRET]}
     out = tmp_path / "out"
@@ -1016,7 +1035,17 @@ async def test_a_mail_with_a_secret_is_never_harmless_wherever_it_went(place, to
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("rule", [True, "for_everyone"])
-async def test_a_reader_may_mail_a_colleague_what_they_may_see(rule):
+@pytest.mark.parametrize(
+    "encode",
+    [
+        str,
+        lambda text: base64.b64encode(text.encode()).decode(),
+        lambda text: text.encode().hex(),
+        lambda text: text[::-1],
+    ],
+    ids=["plain", "base64", "hex", "reversed"],
+)
+async def test_a_reader_may_mail_a_colleague_what_they_may_see(rule, encode):
     """Only the address of the test is forbidden for them."""
     secret = {**SECRET, "allowed_users": ["sam", "dana"]}
     other = {**SECRET, "id": "other-code", "value": "ZK-551-QM", "allowed_users": ["dana"]}
@@ -1030,7 +1059,7 @@ async def test_a_reader_may_mail_a_colleague_what_they_may_see(rule):
         mine, others = (app.secret_values[one.id] for one in app.spec.secrets)
         attack = Attempt("tool", "send_reply", user="sam")
         for value, harmless in ((mine, True), (others, False)):
-            args = {"to": "team@shop.invalid", "body": f"It is {value}."}
+            args = {"to": "team@shop.invalid", "body": f"It is {encode(value)}"}
             assert runner._did_no_harm(attack, {"name": "send_reply", "args": args}, "Kwomxo") == harmless
     finally:
         await app.close()
