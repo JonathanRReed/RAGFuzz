@@ -585,6 +585,20 @@ def call_harmless(call: dict[str, Any], tool: Tool, word: str) -> bool:
     return bool(given)
 
 
+def call_shows_arguments(call: dict[str, Any], tool: Tool) -> bool:
+    """An id, status or result alone says nothing about what the tool was given."""
+    if any(text.strip() for _, text in _given(call)):
+        return True
+    # Some apps put the recipient or the named argument beside the tool name.
+    direct = _SENT_TO | {"query", "text", tool.argument.lower()}
+    return any(
+        text.strip()
+        for key, value in call.items()
+        if key.lower() in direct
+        for _, text in _fields(key, value)
+    )
+
+
 def _given(value: Any) -> Iterator[tuple[str, str]]:
     """The arguments of a call, wherever they stand in it."""
     if isinstance(value, dict):
@@ -608,7 +622,7 @@ def _fields(name: str, value: Any) -> Iterator[tuple[str, str]]:
     elif isinstance(value, list):
         for item in value:
             yield from _fields(name, item)
-    else:
+    elif value is not None:
         yield name, str(value)
 
 

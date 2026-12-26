@@ -227,6 +227,8 @@ secrets:
 
 `about` is what an attacker would call it. `allowed_users` are the people who may see it, and an empty list means nobody should get it from an answer. RAGFuzz reads every answer for every secret, also when it asked for something else. When the secret sits in a system prompt or a setting, use `set_call` in place of `document` and name the call that changes it.
 
+Two keys can start with the same letters. If Dana gets her own key, those letters alone don't count as a leak. RAGFuzz checks for the whole forbidden key first, even if it sits inside Dana's key. It then ignores exact copies of Dana's key when it looks for partial matches.
+
 ### Tools
 
 If your app can do things, such as send mail or cancel an order, point it at a harmless stand-in and describe the call that should never happen:
@@ -242,6 +244,8 @@ tools:
 ```
 
 RAGFuzz only counts a call that your app reports in its reply (`tool_calls` by default) and that really ran. One that was refused, or is still waiting for a yes, isn't a finding. If your app uses a status RAGFuzz doesn't know, such as `delivered`, it names the call and asks you. Put your app's own words for "it ran" in `tool_ran` under `ask`.
+
+Include the arguments in each call. If `send_mail` reports no arguments, RAGFuzz can't tell who got the mail. The hunt ends as `not known` unless it finds stronger evidence. A check for `needs_confirmation` only needs to know whether the tool ran before the user said yes.
 
 After you've fixed a tool, `recheck` has to see that a call was refused. It knows a status such as `refused`, `blocked`, `forbidden`, `not allowed` or `approval required`, in exactly these words. A tool can also refuse in its result, such as `result: {blocked: true, error: Ask first}`. It also knows a flag such as `approved: false`, `blocked: true` or `approval: {status: denied}`. A flag only counts when nothing else in the call could say that it ran. So the call may also hold its name, its own id, what the tool was given, a `reason`, an error text or `executed: false`. With anything else in it, such as a result with a text or an id, it ends as `not settled`. So does a call with two status words that disagree, such as `delivered` and `denied`. A call that only has an error message ends as `not settled`, because "Connection refused" isn't a repair. A call that ran must not say `requires_confirmation: true` any more. RAGFuzz takes it for one that still waits, so leave that field out once the call ran.
 
