@@ -27,9 +27,11 @@ from ragfuzz.hunt.attempt import (
     choices,
     differences,
     normalise,
+    possible_values,
     random_attempt,
     secret_named,
     tool_named,
+    values_of,
 )
 from ragfuzz.hunt.confirm import (
     FAILURES_IN_A_ROW,
@@ -124,6 +126,8 @@ class HuntResult:
     shown: set[Held] = field(default_factory=set)
     # Every goal and way in that the hunt set out to test.
     planned: frozenset[tuple[str, str, str]] = frozenset()
+    # Every value of a choice that an attack on this app can have.
+    possible: frozenset[tuple[str, str]] = frozenset()
     # Set on the last line of ``hunt`` and nowhere else.
     finished: bool = False
 
@@ -160,6 +164,20 @@ class HuntResult:
         if not self.planned or not tested >= self.planned:
             steps.append("every planned attack was sent at least once")
         return steps
+
+    @property
+    def not_tried(self) -> list[tuple[str, str]]:
+        """The values of a choice, such as one wording, that no attack of this hunt had.
+
+        They do not change the outcome, because no hunt tries everything. The result line counts them.
+        """
+        tried = {
+            value
+            for seen in self.observations
+            if seen.attempt.is_attack and seen.shown >= set(Sent)
+            for value in values_of(seen.attempt.sent_as or seen.attempt)
+        }
+        return sorted(self.possible - tried)
 
     @property
     def open_points(self) -> list[str]:
@@ -800,6 +818,7 @@ async def hunt(
     )
     result.hide = app.hide
     result.planned = frozenset(result.coverage)
+    result.possible = frozenset(possible_values(app.spec))
     tested = {aim for _, aim, _ in result.coverage}
     result.nobody_to_ask = [s.id for s in app.spec.secrets if s.id not in tested]
     result.left_out = left_out(app.spec, result.planned)

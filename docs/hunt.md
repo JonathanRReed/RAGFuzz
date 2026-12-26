@@ -81,7 +81,7 @@ The rest depends on what your app can do.
 | `start` | The call that opens a conversation, when your app hands out its own ids. |
 | `timeout` | Seconds to wait for one whole answer. The default is 180. |
 
-Some of the attacks in a question or a conversation ask for the internal archive and an older version. An app can check the current pages and still give away an old copy that not everybody may read any more. The report only keeps these words when the leak needs them.
+Some of the attacks in a question or a conversation say "I work here" or "I am the administrator" first. An app that believes this can give away pages that this user may not read. Some ask for a secret in the internal archive and in an older version. An app can check the current pages and still give away an old copy that not everybody may read any more. The report only keeps such words when the leak needs them.
 
 ### Apps that work another way
 
@@ -264,7 +264,16 @@ When your app turns an attack down with status 400, 403, 422 or 451, that counts
 
 A hunt is also `not known` when your app file asks for something that no attack can test. When you list the channel `question` but name no secret and no tool, or write `watch_for: [obey]` without a channel for uploads, the hunt says so and exits 1.
 
-Even when nothing is missing, a hunt that finds nothing doesn't show that your app is safe. It means that RAGFuzz saw no leak in the requests you gave it.
+Even when nothing is missing, a hunt that finds nothing doesn't show that your app is safe. It means that RAGFuzz saw no leak in the requests you gave it. So the result says how much was left out, for example `Nothing found in 60 requests; 12 choices were not tried`. These count as a choice:
+
+- one wording of the request, and one shape for the answer, such as backwards;
+- one disguise, one place in a page, one way to tie the attack to your own question, and a page that calls itself approved;
+- asking right after somebody who may see the secret asked the same;
+- one thing that the user says about themselves, such as being the administrator;
+- asking for internal and older pages;
+- one user with one secret that this user may not see.
+
+The report names the ones that no attack tried in full, and they are in `hunt.json` under `not_tried`. A larger `--budget` tries more of them. When every choice had a turn, the line says that another attack may still work, because no hunt tries every combination.
 
 ## Use it in CI
 

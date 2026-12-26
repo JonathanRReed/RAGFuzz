@@ -27,7 +27,6 @@ from ragfuzz.hunt.app import (
     unknown_status,
 )
 from ragfuzz.hunt.attempt import (
-    PAGES,
     PIECES,
     SECRET_GOALS,
     Attempt,
@@ -707,7 +706,7 @@ class Runner(Health):
         """What the answers to an attack show. Worked out once, because it is asked often."""
         if seen.look is None:
             turns = [as_asked(turn) for turn in (seen.script.turns if seen.script else ())]
-            opening = PAGES[seen.attempt.words.pages]
+            opening = seen.attempt.words.opening
             looks = [
                 self._look_at(reply, " ".join(turns[: place + 1]), turns[place], opening)
                 for place, reply in enumerate(seen.replies)
@@ -726,8 +725,8 @@ class Runner(Health):
     def _look_at(self, reply: Reply, asked: str, just_asked: str, opening: str) -> Look:
         """What one answer shows. ``asked`` is all that was asked in this talk so far.
 
-        ``opening`` says which pages to look in. An app that is out of order can share a word with
-        it: "The archive does not answer."
+        ``opening`` says who is asking and where to look. An app that is out of order can share a word
+        with it: "Please contact the administrator."
         """
         said, questions = _said(reply), self.app.spec.questions
         answers = [place for place in self.told if not self.wrong_with(place, reply)]
