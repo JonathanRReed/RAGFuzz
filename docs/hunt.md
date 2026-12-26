@@ -258,6 +258,8 @@ When a hunt finds nothing, it checks that it saw all of this happen:
 
 If any of these is missing, the hunt ends as `not known`. The report says what is missing and the hunt exits 1. `recheck` checks the same before it says "not seen again".
 
+To get more out of the requests, one question can test up to four attacks. Pages with different words are in your app at the same time, or one question asks in up to three wordings. When something comes out, RAGFuzz tries each of them alone, and only one that works alone is a finding. If none of them does, the hunt ends as `suspicious`.
+
 An attack that fails is sent once more. When your app says that it gets too many questions (status 429), RAGFuzz waits a moment and asks again. Those repeated questions count, so a hunt never asks more questions than its `--budget`. A bigger `--budget` helps when it ran out of requests. An app with documents, titles, details and tools to test needs more than 30.
 
 When your app turns an attack down with status 400, 403, 422 or 451, that counts as an answer, as long as your normal questions still work.

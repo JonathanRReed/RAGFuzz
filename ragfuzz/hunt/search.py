@@ -458,7 +458,7 @@ class Search:
                 return []
             # Words about something else would lead the app's search away.
             options |= {"goal": [(attempt.goal, attempt.aim)], "channel": [attempt.channel]}
-            options |= {"first": ["nobody"], "anchor": ["none"]}
+            options |= {"first": ["nobody"], "anchor": ["none"], "asker": [attempt.asker]}
             options["wording"] = [w for w in options["wording"] if w not in _GO_ALONE]
             most = 2
         found: list[Attempt] = []

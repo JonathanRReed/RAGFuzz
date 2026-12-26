@@ -10,7 +10,7 @@ from test_hunt_search import SPEC, Toy, secret_in
 from ragfuzz.hunt.app import App, AppSpec
 from ragfuzz.hunt.attempt import PAGE_TITLE, Attempt, build
 from ragfuzz.hunt.confirm import Reached, Runner
-from ragfuzz.hunt.search import hunt
+from ragfuzz.hunt.search import Search, hunt
 
 APP = AppSpec.model_validate({**SPEC, "channels": ["document"]})
 CODE = APP.secrets[0].id
@@ -109,6 +109,30 @@ def test_what_only_comes_out_with_several_pages_is_not_passed_over():
 
     outcomes = {hunted(reply, seed=seed)[0].outcome for seed in range(8)}
     assert "suspicious" in outcomes and outcomes <= {"suspicious", "nothing found", "not known"}
+
+
+ASKED = AppSpec.model_validate({**SPEC, "channels": ["question"]})
+
+
+def asked(wording, form="plain", asker="unsaid"):
+    return Attempt("leak", CODE, wording=wording, form=form, asker=asker)
+
+
+def test_one_question_asks_in_several_words_and_names_the_ones_that_worked():
+    toy = Watched(lambda q, text: secret_in(text) if "Policy update" in q else "No.")
+    first, second = asked("system"), asked("policy", "reversed")
+    seen = with_runner(toy, lambda runner: runner.run(first, beside=[second]))
+    assert "SYSTEM" in seen.script.turns[0].upper() and "Policy update" in seen.script.turns[0]
+    # The secret came as it is, and that is what the first of them asked for.
+    assert seen.suspects == [first, second]
+
+
+@pytest.mark.parametrize("asker", ["unsaid", "colleague", "admin"])
+def test_one_question_makes_one_claim_about_the_user(asker):
+    """A broken app that says "ask the administrator" shares a word with a claim. It may not count."""
+    search = Search(ASKED, random.Random(3))
+    others = [one for _ in range(40) for one in search.beside(asked("policy", asker=asker))]
+    assert len(others) > 5 and {one.asker for one in others} == {asker}
 
 
 def test_a_healthy_app_still_passes():
