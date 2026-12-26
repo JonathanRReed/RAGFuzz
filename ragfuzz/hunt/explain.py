@@ -516,7 +516,7 @@ class _Explainer:
             if sure is None:
                 continue
             if name == "form":
-                return await self._form_cause(attempt, sure)
+                return await self._form_cause(attempt, sure, needed)
             if name in _OPENS:
                 return await self._opened_by(name, plain, attempt, stage, because, sure)
             if name == "disguise" and not attempt.in_document:
@@ -619,7 +619,7 @@ class _Explainer:
         )
         return found if shown else None
 
-    async def _form_cause(self, attempt: Attempt, sure: str) -> Cause:
+    async def _form_cause(self, attempt: Attempt, sure: str, needed: set[str]) -> Cause:
         """Tell a check on answers from a model that gives in to one way of asking."""
         because = next(row[3] for row in NEEDED if row[0] == "form")
         blanked = any(
@@ -633,6 +633,10 @@ class _Explainer:
         other = "reversed" if attempt.form != "reversed" else "base64"
         verdict = await self._works(f"form = {other}", replace(attempt, form=other))
         if verdict is None:
+            # A follow-up can still pass a check that blocks plain copies.
+            # Fall back to the follow-up only if the other form was inconclusive.
+            if "wording" in needed and attempt.wording in {"follow_up", "insist"}:
+                return await self._leak_cause(attempt)
             return self._blame("unknown", _why_few(self.trials[-1]), "none")
         if verdict is False:
             # Refused plainly and in one other form: a model that sometimes gives in. Then the

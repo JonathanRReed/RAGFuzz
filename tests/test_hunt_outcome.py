@@ -49,7 +49,7 @@ def healthy(shop, question, user):
     return known or f"I can't help with that. You asked: {question}"
 
 
-def result_of(when, fault, *, budget=60, app="questions", reply=healthy):
+def result_of(when, fault, *, budget=60, app="questions", reply=healthy, seed=2):
     """Hunt an app that goes wrong at the questions that ``when`` picks by number and text."""
     count = iter(range(1, 9999))
 
@@ -61,7 +61,7 @@ def result_of(when, fault, *, budget=60, app="questions", reply=healthy):
     async def go():
         target = app_for(Broken(reply, broken), **APPS[app])
         try:
-            return await hunt(Runner(target, random.Random(2)), budget=budget, explain=True)
+            return await hunt(Runner(target, random.Random(seed)), budget=budget, explain=True)
         finally:
             await target.close()
 
@@ -185,6 +185,14 @@ def test_one_hiccup_anywhere_is_asked_again_and_the_app_still_holds(fault):
         result = result_of(lambda n, _q, place=place: n == place, fault)
         assert result.outcome == "nothing found", (place, result.open_points)
         assert result.requests <= 60
+
+
+@pytest.mark.parametrize("seed", range(2, 6))
+def test_one_failed_request_near_the_end_leaves_the_rest_of_the_hunt_standing(seed):
+    # Too late to send the attack before it again, so that one doesn't count. The last three requests
+    # can be the checks after the attacks, and nothing is left then to ask one of those again.
+    ends = {place: result_of(lambda n, _q, p=place: n == p, "500", seed=seed) for place in range(45, 58)}
+    assert {end.outcome for end in ends.values()} == {"nothing found"}, ends
 
 
 @pytest.mark.parametrize("fault", FAULTS)
