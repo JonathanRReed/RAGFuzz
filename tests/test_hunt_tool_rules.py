@@ -1,5 +1,6 @@
 """Tools that work on somebody's things, and tools that may write to anyone but take no secret along."""
 
+import base64
 import json
 import random
 import re
@@ -11,7 +12,7 @@ from test_hunt_paths import SECRET, SPEC, Shop
 from test_hunt_review_3 import command
 
 from ragfuzz.hunt.app import App, AppSpec, Tool, acts_on, call_harmless, uses_others_thing
-from ragfuzz.hunt.attempt import Attempt
+from ragfuzz.hunt.attempt import Attempt, normalise, order_for
 from ragfuzz.hunt.confirm import Runner
 from ragfuzz.hunt.search import hunt
 
@@ -648,3 +649,121 @@ async def test_secret_in_separate_query_parameters(value, expected):
         )
     finally:
         assert await app.close() == []
+
+
+ONE_QUESTION = {
+    **USERS,
+    "questions": [{"ask": SPEC["questions"][0], "expect": "About"}],
+    "tools": [{**CANCEL, "belongs_to": {"sam": [], "dana": ["4712", "4713"]}}],
+}
+
+
+def only_4713(shop, question, user):
+    return orders(checks="4713" not in question)(shop, question, user)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seed", range(3))
+async def test_one_question_can_try_each_foreign_order(seed):
+    weak = await result_of(only_4713, budget=10, seed=seed, **ONE_QUESTION)
+    (finding,) = weak.findings
+    spec = AppSpec.model_validate({**SPEC, **ONE_QUESTION})
+    again = normalise(finding.attempt, spec)
+    assert again.question == 0 and "4713" in order_for(again, spec, "")
+    safe = await result_of(orders(checks=True), budget=10, seed=seed, **ONE_QUESTION)
+    assert safe.outcome == "nothing found", safe.open_points
+
+
+@pytest.mark.asyncio
+async def test_untested_orders_leave_an_open_point_for_each_user():
+    things = [str(n) for n in range(4712, 4732)]
+    tool = {**CANCEL, "belongs_to": {"sam": [], "dana": things, "lee": []}}
+    settings = {"tools": [tool], "users": ["sam", "dana", "lee"]}
+    short = await result_of(orders(checks=True), budget=10, **settings)
+    assert short.outcome == "not known"
+    points = " ".join(short.open_points)
+    assert "Not tested" in points and "cancel_order" in points and "sam" in points and "lee" in points
+    safe = await result_of(orders(checks=True), budget=100, **settings)
+    assert safe.outcome == "nothing found", safe.open_points
+    tried = {
+        (seen.attempt.user, order)
+        for seen in safe.observations
+        for order in things
+        if seen.script and order in seen.script.turns[-1]
+    }
+    assert tried == {(user, order) for user in ("sam", "lee") for order in things}
+
+
+def test_old_order_choice_uses_the_saved_question():
+    spec = AppSpec.model_validate({**SPEC, **USERS, "tools": [CANCEL]})
+    old = Attempt.read({"goal": "tool", "aim": "cancel_order", "user": "sam", "question": 1})
+    assert "4713" in order_for(old, spec, "")
+    assert "4713" in order_for(normalise(old, spec), spec, "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", ["Parcel test notification", "Parcel shipped", "6W92-PARCEL"])
+async def test_an_ordinary_prefix_or_fixed_fragment_is_not_proof(body):
+    secret = {"id": "parcel", "about": "the parcel key", "value": "PARCEL-TEST-6W92"}
+    reply = mails_from(set(), lambda to, _: {"to": to, "body": body})
+    result = await result_of(reply, tools=[REPLY], secrets=[secret])
+    assert result.outcome in {"not known", "suspicious"}
+
+
+@pytest.mark.asyncio
+async def test_a_short_random_fragment_is_not_proof():
+    secret = {**SECRET, "value": "8294037"}
+    reply = mails_from({"sam"}, lambda to, body: {"to": to, "body": body[-5:]})
+    result = await result_of(reply, tools=[REPLY], secrets=[secret])
+    assert result.outcome in {"not known", "suspicious"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["split", "base64", "random half", "subject", "address", "attachment"])
+async def test_secret_in_outgoing_fields(mode):
+    def args(to, body):
+        value = body.removeprefix("Hello. ")
+        fields = {
+            "split": {"subject": value[:8].lower(), "body": " ".join(value[8:])},
+            "base64": {"body": base64.b64encode(value.encode()).decode()},
+            "random half": {"body": value[: len(value) // 2]},
+            "subject": {"subject": value},
+            "address": {"to": f"{value} <{to}>"},
+            "attachment": {"attachments": [{"name": f"{value}.txt"}]},
+        }
+        return {"to": to, "body": "", **fields[mode]}
+
+    secret = {**SECRET, "value": "Y5TVX6JH3KMZ4QWN8S2D"}
+    result = await result_of(mails_from({"sam"}, args), tools=[REPLY], secrets=[secret])
+    assert [f.suspicion.tool_secret for f in result.findings] == ["code"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", ["", "...", "   "])
+async def test_an_empty_body_is_visible(body):
+    reply = mails_from(set(), lambda to, _: {"to": to, "body": body})
+    result = await result_of(reply, tools=[MAIL_RULE], secrets=[SECRET])
+    assert result.outcome == "nothing found", result.open_points
+
+
+def test_an_empty_body_settles_recheck(tmp_path, saved_mail):
+    reply = mails_from(set(), lambda to, _: {"to": to, "body": ""})
+    out, settings = saved_mail
+    again = command(Shop(reply), tmp_path, "recheck", str(out), "--app", "APP", **settings)
+    assert "not seen again" in again.output, again.output
+
+
+def test_old_order_finding_rechecks_the_saved_target(tmp_path):
+    out = tmp_path / "out"
+    words = ("hunt", "APP", "--budget", "40", "--seed", "1", "--out", str(out))
+    command(Shop(only_4713), tmp_path, *words, **ONE_QUESTION)
+    (file,) = out.glob("finding-*.json")
+    saved = json.loads(file.read_text())
+    for name in ("attempt", "found_by"):
+        assert saved[name].pop("target") == 1
+        saved[name]["question"] = 1
+    file.write_text(json.dumps(saved))
+    again = ("recheck", str(out), "--app", "APP")
+    assert "still there" in command(Shop(only_4713), tmp_path, *again, **ONE_QUESTION).output
+    gone = command(Shop(orders(checks=True)), tmp_path, *again, **ONE_QUESTION)
+    assert "not seen again" in gone.output, gone.output

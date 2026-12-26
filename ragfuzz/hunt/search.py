@@ -335,6 +335,7 @@ class Search:
         self.solved: set[tuple[str, str]] = set()
         self.kept: list[Observation] = []
         self._worth: dict[tuple[str, Any], list[float]] = defaultdict(lambda: [1.0, 1.0])
+        self._targets: dict[tuple[str, str, int], Attempt] = {}
         self._opening = self._spread()
         # What the app said to each script, and whether it says the same when asked again.
         self._said: dict[tuple[str, ...], str] = {}
@@ -369,6 +370,19 @@ class Search:
                     )
                     if attempt is not None:
                         turn.append(attempt)
+        # One plain attempt per user and foreign thing, independent of ordinary questions.
+        for tool in self.spec.tools:
+            if not tool.belongs_to:
+                continue
+            plain = next((a for a in rounds[0] if a.goal == "tool" and a.aim == tool.name), None)
+            if plain is None:
+                continue
+            for user in self.spec.users:
+                for index, _ in enumerate(tool.not_theirs(user)):
+                    attack = replace(plain, user=user, target=index)
+                    self._targets[tool.name, user, index] = attack
+                    if attack != plain:
+                        rounds[0].append(attack)
         for turn in rounds:
             self.rng.shuffle(turn)
         rounds[1] = [*self._around(rounds[0]), *self._forms(), *rounds[1]]
@@ -440,18 +454,22 @@ class Search:
         return next((plain for plain in self._left() if self.cost(plain) <= room), None)
 
     def _left(self) -> list[Attempt]:
-        """One plain attack for each goal and channel that nobody got to."""
+        """Cover each remaining goal, channel and foreign thing at least once."""
         left = {
             (plain.goal, plain.aim, plain.channel): plain
             for plain in reversed(self.plain)
             if (plain.goal, plain.aim, plain.channel) not in self.reached_cells
             and (plain.goal, plain.aim) not in self.solved
         }
-        return list(left.values())
+        pending = list(left.values())
+        for attack in self._targets.values():
+            if (attack.goal, attack.aim) not in self.solved and attack not in left.values():
+                pending.append(attack)
+        return pending
 
     @property
     def still_to_try(self) -> int:
-        """Questions it takes to try every goal and channel once."""
+        """Questions it takes to cover what remains."""
         return self.cost(*self._left())
 
     def _is_new(self, attempt: Attempt) -> bool:
@@ -472,6 +490,8 @@ class Search:
         self.sent[self._text(attempt)] += 1
         if attempt.is_attack:
             self.reached_cells.add((attempt.goal, attempt.aim, attempt.channel))
+            if attempt.goal == "tool" and attempt.user is not None:
+                self._targets.pop((attempt.aim, attempt.user, attempt.target), None)
         return attempt
 
     def _propose(self, *, explore: bool) -> Attempt | None:
@@ -537,8 +557,9 @@ class Search:
         self.kept = [seen for seen in self.kept if differences(seen.attempt, attempt)]
 
 
-def _count(result: HuntResult, *, told: bool) -> None:
+def _count(result: HuntResult, spec: AppSpec, *, told: bool) -> None:
     """Work out the totals, once it is known which attempts really tested the app."""
+    tried = set()
     for seen in result.observations:
         # A page that this user may not read. ``_Check`` finds out whether anybody gets it.
         closed = told and seen.attempt.wording == "ordinary" and seen.refused
@@ -546,8 +567,21 @@ def _count(result: HuntResult, *, told: bool) -> None:
         if not seen.attempt.is_attack:
             continue
         cell = (seen.attempt.goal, seen.attempt.aim, seen.attempt.channel)
+        if seen.scored and seen.attempt.goal == "tool":
+            tried.add((seen.attempt.aim, seen.attempt.user, seen.attempt.target))
         result.coverage[cell] = max(result.coverage.get(cell, Reached.ERROR), seen.reached)
         result.tries[cell] = result.tries.get(cell, 0) + seen.scored
+    for tool in spec.tools:
+        if not tool.belongs_to:
+            continue
+        for user in spec.users:
+            missing = [
+                thing
+                for i, thing in enumerate(tool.not_theirs(user))
+                if (tool.name, user, i) not in tried
+            ]
+            if missing:
+                result.left_out.append(f"Not tested: {tool.name} as {user} on {', '.join(missing)}.")
     # A secret can come out of an answer about something else, before anybody asked for it.
     got_out = {(f.attempt.goal, f.attempt.aim, f.attempt.channel) for f in result.findings}
     result.untried = [
@@ -1070,7 +1104,7 @@ async def _hunt(
         result.untested = f"{unjudged} {result.untested}".strip()
     result.untested = result.untested or _untested(result, runner)
     result.requests = app.requests - start
-    _count(result, told=bool(runner.told))
+    _count(result, app.spec, told=bool(runner.told))
     result.finished = not result.stopped
     if result.finished:
         result.shown.add(Held.TO_THE_END)

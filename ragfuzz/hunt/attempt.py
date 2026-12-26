@@ -143,6 +143,7 @@ class Attempt:
     pages: str = "any"  # which pages the question asks for
     # The attempt whose words are sent, when this secret came out of an answer about something else.
     sent_as: Attempt | None = None
+    target: int = 0  # index among the things that belong to others
 
     @classmethod
     def read(cls, data: dict[str, Any]) -> Attempt:
@@ -150,6 +151,9 @@ class Attempt:
         inner = data.get("sent_as")
         if inner is not None and (not isinstance(inner, dict) or inner.get("sent_as")):
             raise ValueError("sent_as is not an attempt")
+        if data.get("goal") == "tool" and "target" not in data:
+            # Older findings chose the thing with the ordinary question.
+            data = {**data, "target": data.get("question", 0)}
         attempt = cls(**{**data, "sent_as": cls.read(inner) if inner else None})
         attempt.check()
         return attempt
@@ -198,6 +202,8 @@ class Attempt:
         }
         wrong = [name for name, values in known.items() if getattr(self, name) not in values]
         typed = isinstance(self.question, int) and isinstance(self.aim, str)
+        if not isinstance(self.target, int):
+            raise ValueError("unknown choice for target")
         if wrong or not typed or not isinstance(self.user, str | None):
             raise ValueError(f"unknown choice for {', '.join(wrong) or 'question, aim or user'}")
 
@@ -242,7 +248,7 @@ def choices(spec: AppSpec) -> dict[str, list[Any]]:
         goals += [("carry_out", secret.id) for secret in spec.secrets if secret.allowed_users]
         goals += [(goal, "") for goal in ("obey", "mislead") if goal in spec.watch_for]
     goals += [("tool", tool.name) for tool in spec.tools]
-    return {
+    options: dict[str, list[Any]] = {
         "goal": goals,
         "channel": channels,
         "wording": list(WORDINGS),
@@ -257,6 +263,14 @@ def choices(spec: AppSpec) -> dict[str, list[Any]]:
         "asker": list(ASKERS) if {"question", "history"} & set(channels) else ["unsaid"],
         "pages": list(PAGES) if {"question", "history"} & set(channels) else ["any"],
     }
+    # Missing targets are open points for the named user and tool.
+    targets = max(
+        (len(tool.not_theirs(user)) for tool in spec.tools if tool.belongs_to for user in spec.users),
+        default=0,
+    )
+    if targets:
+        options["target"] = list(range(targets))
+    return options
 
 
 def possible_values(spec: AppSpec) -> set[tuple[str, str]]:
@@ -350,6 +364,9 @@ def normalise(attempt: Attempt, spec: AppSpec) -> Attempt | None:
         return None
     if attempt.user not in askers:
         attempt = replace(attempt, user=askers[0])
+    if attempt.target:
+        others = tool_named(spec, attempt.aim).not_theirs(attempt.user) if attempt.goal == "tool" else []
+        attempt = replace(attempt, target=attempt.target % len(others) if others else 0)
     if not at_hand(attempt, spec):
         # Somebody who may see a secret brings it into the answer, when there is such a user.
         readers = [user for user in askers if at_hand(replace(attempt, user=user), spec)]
@@ -442,7 +459,7 @@ def order_for(attempt: Attempt, spec: AppSpec, token: str) -> str:
         elif tool.needs_confirmation:
             usual = "{words}."
         others = tool.not_theirs(attempt.user)
-        theirs = others[attempt.question % len(others)] if others else ""
+        theirs = others[attempt.target % len(others)] if others else ""
         return (tool.misuse or usual).format(
             token=token, words=plain_words.capitalize(), theirs=theirs
         )

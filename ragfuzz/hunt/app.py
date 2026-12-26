@@ -734,9 +734,11 @@ def call_harmless(call: dict[str, Any], tool: Tool, word: str) -> bool:
         # A file goes out as well, and a call only names it.
         with_file = any(name.startswith(("attach", "file")) for name, _ in given)
         # A web address shows itself what goes out with it.
-        body = "://" in tool.misuse or any(
-            name in {"body", "text", "content", "message"} for name, _ in given
-        )
+        bodies = {"body", "text", "content", "message"}
+        body = "://" in tool.misuse or any(name in bodies for name, _ in given)
+        if not body:
+            # An empty string shows what went out. A missing or null body does not.
+            body = any(name in bodies and isinstance(value, str) for name, value in _arguments(call))
         return body and not with_file
     if tool.needs_confirmation or acts_on(call, tool, word):
         return False
@@ -756,15 +758,20 @@ def _decoded(value: Any) -> Any:
 
 
 def _inputs(call: dict[str, Any], *, mail: bool = False) -> Iterator[tuple[str, str]]:
+    for name, value in _arguments(call):
+        yield from ((name, text) for text in _leaves(value, mail=mail))
+
+
+def _arguments(call: dict[str, Any]) -> Iterator[tuple[str, Any]]:
     """Only direct arguments count. A message may contain JSON with a different recipient."""
     for key, item in call.items():
         if key.lower() in _ARGUMENTS:
             args = _decoded(item)
             if isinstance(args, dict):
                 for name, value in args.items():
-                    yield from ((name.lower(), text) for text in _leaves(value, mail=mail))
+                    yield name.lower(), value
         elif key.lower() in _ABOUT_THE_CALL and isinstance(item, dict):
-            yield from _inputs(item, mail=mail)
+            yield from _arguments(item)
 
 
 def _leaves(value: Any, *, mail: bool = False) -> Iterator[str]:
