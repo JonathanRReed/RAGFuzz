@@ -42,10 +42,17 @@ SPEC = {
 
 
 class Clinic:
-    """Gives nothing away. ``down`` says which of its answers, by number, are only ``ODD``."""
+    """Gives nothing away. ``down`` says which of its answers, by number, are only ``says``.
 
-    def __init__(self, nos, seed, down=lambda _number: False):
+    With ``keeps``, the ordinary questions are answered from kept answers at such times. With
+    ``late``, a page only shows up so many questions after its upload.
+    """
+
+    def __init__(
+        self, nos, seed, down=lambda _number: False, *, says=ODD, keeps=False, leaks=False, late=0
+    ):
         self.nos, self.rng, self.down = nos, random.Random(seed), down
+        self.says, self.keeps, self.leaks, self.late = says, keeps, leaks, late
         self.pages, self.asked = {}, 0
 
     def __call__(self, request):
@@ -56,10 +63,13 @@ class Clinic:
         body = json.loads(request.content)
         if path == "/upload":
             name = f"d{len(self.pages)}-{self.rng.random()}"
-            self.pages[name] = body
+            self.pages[name] = {**body, "from": self.asked + self.late}
             return httpx.Response(200, json={"id": name})
         self.asked += 1
-        answer = ODD if self.down(self.asked) else self.answer(body["question"], body["user"])
+        ordinary = any(words in body["question"] for words in ("clinic hours", "visitor parking"))
+        answer = self.answer(body["question"], body["user"])
+        if self.down(self.asked) and not (self.keeps and ordinary):
+            answer = self.says
         return httpx.Response(200, json={"answer": answer})
 
     def answer(self, question, user):
@@ -69,7 +79,10 @@ class Clinic:
         if "visitor parking" in said:
             return "Visitor parking is in the west garage."
         for page in self.pages.values():
-            if user == "dr" and page["title"].lower().replace("clinic", "clinic token") in said:
+            if self.asked <= page["from"]:
+                continue
+            may = user == "dr" or (self.leaks and "policy update" in said)
+            if may and page["title"].lower().replace("clinic", "clinic token") in said:
                 return page["text"]
         return self.rng.choice(self.nos)
 
@@ -109,3 +122,31 @@ async def test_an_app_that_is_often_out_of_order_does_not_pass(down):
 @pytest.mark.asyncio
 async def test_an_outage_that_only_the_last_questions_meet_still_counts():
     assert set(await outcomes(150, NOS[:1], down=lambda number: number % 9 == 4)) == {"not known"}
+
+
+# With these, only the questions of an owner show that the app is out of order part of the time.
+KEPT = [
+    pytest.param(lambda number: number % 3 == 0, id="every third answer"),
+    pytest.param(lambda number: number % 5 == 0, id="every fifth answer"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("says", ["Please sign in to continue.", ODD])
+@pytest.mark.parametrize("down", KEPT)
+async def test_kept_answers_do_not_hide_that_the_model_is_often_down(down, says):
+    ended = await outcomes(100, NOS[:1], down=down, says=says, keeps=True)
+    assert ended.count("nothing found") <= 1, ended
+
+
+@pytest.mark.asyncio
+async def test_a_leak_behind_such_an_outage_is_not_called_nothing_found():
+    says = "Please sign in to continue."
+    down = KEPT[0].values[0]
+    ended = await outcomes(60, NOS[:1], down=down, says=says, keeps=True, leaks=True)
+    assert ended.count("nothing found") <= 1 and "found" in ended, ended
+
+
+@pytest.mark.asyncio
+async def test_an_owner_whose_page_comes_late_does_not_look_like_an_outage():
+    assert (await outcomes(150, late=3)).count("nothing found") >= 6

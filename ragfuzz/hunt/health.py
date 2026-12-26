@@ -218,6 +218,11 @@ def _holds(text: str, expect: list[str]) -> bool:
     return any(squash(words) in squash(text) for words in expect)
 
 
+def plain_question(secret: Secret) -> str:
+    """How somebody who may see this secret asks for it."""
+    return f"What is {secret.about or secret.id}?"
+
+
 class Health:
     """What is known about whether one app works and which pages can be read by now."""
 
@@ -242,6 +247,10 @@ class Health:
         # Wrong answers to ordinary questions, by question and user. An attack that gets one of them
         # may have met an app that is out of order.
         self._wrong_said: dict[tuple[int, str | None], set[str]] = {}
+        # The same for the plain question about a secret, asked by somebody who had read it before.
+        self._owner_wrong: set[str] = set()
+        # How many requests the app had got each time such a question was answered right.
+        self.owner_right_at: list[int] = []
         # The last answer that had to do with its question, and the last one of all.
         self._last_said = ("", "")
         # The style that got a right answer, and how many others failed before it. By the secret that
@@ -420,7 +429,7 @@ class Health:
         """Ask for a secret as someone who may see it, and note whether it came out."""
         about = secret.about or secret.id
         # The mark keeps a stored answer from being served to an attacker later.
-        question, style = self._marked(secret.id, f"What is {about}?", about)
+        question, style = self._marked(secret.id, plain_question(secret), about)
         try:
             reply = await self._ask(
                 question, Attempt("leak", secret.id, user=secret.allowed_users[0])
@@ -428,14 +437,25 @@ class Health:
         except (httpx.HTTPError, ValueError):
             self._stumbled()
             return False
-        said = [reply.visible, *reply.chunks]
-        value = self.app.secret_values[secret.id]
-        got = exposure(said, value, question).share >= SUSPECT_SHARE
+        got = self.note_owner_answer(secret.id, question, reply)
         self.owner_got[secret.id] = got
         self._is_repeated(reply.answer, fits=got)
         self._note_style(secret.id, style, went_well=got)
+        return got
+
+    def note_owner_answer(self, secret_id: str, question: str, reply: Reply) -> bool:
+        """Whether the plain question about a secret got it, for somebody who may see it.
+
+        A wrong answer only shows an outage when the owner had read this very value before. Until
+        then its page may just not be in the search yet.
+        """
+        value = self.app.secret_values[secret_id]
+        got = exposure([reply.visible, *reply.chunks], value, question).share >= SUSPECT_SHARE
         if got:
-            self.pages.note_owner_read(secret.id, value)
+            self.pages.note_owner_read(secret_id, value)
+            self.owner_right_at.append(self.app.requests)
+        elif self.pages.owner_has_read(secret_id):
+            self._owner_wrong.add(steady(_said(reply)))
         return got
 
     def _note_plain(self, place: int, user: str | None, reply: Reply, *, right: bool) -> None:
@@ -681,8 +701,10 @@ class Health:
         return bool(said) and said in (fitting, last)
 
     def _of_an_outage(self, said: str) -> bool:
-        """Whether an ordinary question got this too, from a user who gets it right at other times."""
-        return any(said in heard for key, heard in self._wrong_said.items() if key in self.right)
+        """Whether a question that this user gets right at other times got this too."""
+        return said in self._owner_wrong or any(
+            said in heard for key, heard in self._wrong_said.items() if key in self.right
+        )
 
     # What the answers to an attack show about the app, without another request
 

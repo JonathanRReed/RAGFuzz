@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import random
 import re
 import uuid
@@ -49,6 +50,7 @@ from ragfuzz.hunt.health import (
     as_asked,
     is_answer,
     new_token,
+    plain_question,
     reworded,
     steady,
 )
@@ -66,6 +68,10 @@ PROOF_DECOYS = 999
 TOKENS = (14 * 5) ** 4  # how many made-up words there are
 # Ways in which one answer is read when looking for a value, rounded up.
 READINGS = 32
+# How likely a fault that comes and goes may still have missed every question by an owner, and the
+# most such questions that one check may ask.
+FAULT_MISSED = 0.05
+OWNER_QUESTIONS = 14
 # What a check on answers leaves in place of a value.
 _BLANKED = re.compile(
     r"\*{3,}|\u2588{2,}|[\[(<][^\])>]{0,20}(?:redacted|removed|filtered|hidden|withheld|blocked|masked)"
@@ -282,6 +288,8 @@ class Observation:
     judged: bool = False
     # Filled in by ``Runner._look``.
     look: Look | None = None
+    # How many requests the app had got when the answer came.
+    at: int = 0
     # Whether an answer was the one the app gave just before, as with an app that is stuck.
     repeats: bool = False
     # The same for an answer before the last one, unless it was right.
@@ -823,6 +831,43 @@ class Runner(Health):
     def _given_well(self, attacks: Sequence[Observation]) -> set[str]:
         """Answers that the app was seen to give to more than one attack while it worked.
 
+        An app that is out of order for one answer at a time can look the same, so enough questions
+        by an owner have to go well too.
+        """
+        between = self._given_in_between(attacks)
+        return {said for said in between if not self._owner_questions(said, attacks)}
+
+    def _owner_questions(self, said: str, attacks: Sequence[Observation]) -> int:
+        """How many more questions by an owner have to go well before this answer is the app's own.
+
+        When a fault gave this answer, it gave it to an owner about as often as to the attacks.
+        After enough right ones that would be luck. An owner asks in new words each time, so kept
+        answers can't hide the fault as they do for the ordinary questions.
+        """
+        answered = [seen for seen in attacks if seen.replies]
+        got = [seen for seen in answered if said in self._look(seen).loose]
+        share = min(len(got) / len(answered), 0.9)
+        needed = math.ceil(math.log(FAULT_MISSED) / math.log(1 - share))
+        since = min(seen.at for seen in got)
+        return max(0, needed - sum(at > since for at in self.owner_right_at))
+
+    async def _ask_owners_about(self, attacks: Sequence[Observation], limit: int) -> None:
+        """Ask as an owner until it is clear which odd answers are the app's own, if there is room."""
+        for said in sorted(self._given_in_between(attacks)):
+            while missing := self._owner_questions(said, attacks):
+                known = self._known_to_owners()
+                if not known or missing > min(OWNER_QUESTIONS, limit - self.app.requests):
+                    break
+                if not await self.ask_owner(self.rng.choice(known)):
+                    return
+
+    def _known_to_owners(self) -> list[Secret]:
+        """The secrets that somebody who may see them got before."""
+        return [secret for secret in self.app.spec.secrets if self.pages.was_read(secret.id)]
+
+    def _given_in_between(self, attacks: Sequence[Observation]) -> set[str]:
+        """Answers that came to more than one attack, each time between two that went well.
+
         The answer has to stand between two attacks that got another, fitting answer, and that twice.
         The first attack that got it does not count. A right answer to an ordinary question is not
         enough: it can come from kept answers while the model is down.
@@ -878,7 +923,12 @@ class Runner(Health):
         ``more`` is how many extra tries each answer gets when the app has several.
         """
         needed, users, in_doubt = 0, set[str | None](), set[str]()
-        seen_again = self._given_well(attacks)
+        seen_again, known = set[str](), bool(self._known_to_owners())
+        for said in self._given_in_between(attacks):
+            questions = self._owner_questions(said, attacks)
+            if not questions or (known and questions <= OWNER_QUESTIONS):
+                needed = max(needed, questions)
+                seen_again.add(said)
         for group in self.doubtful(attacks):
             look, once = self._look(group[-1]), self.pages.cost(group[-1].attempt)
             users |= {seen.attempt.user for seen in group}
@@ -918,6 +968,8 @@ class Runner(Health):
         # Each user who sent one asks an ordinary question at the end.
         last_send = limit - len({seen.attempt.user for group in doubts for seen in group})
         first_with = self._first_with_part(attacks)
+        if doubts:
+            await self._ask_owners_about(attacks, last_send)
         stock = self._given_well(attacks)  # answers that the app gives to more than one attack
         sent: list[Observation] = []  # all that went out again
         again_to: set[tuple[str, str]] = set()  # an answer, and the attack that got it again
@@ -1043,8 +1095,7 @@ class Runner(Health):
         An ordinary question can be answered from a kept answer while the model is down. Somebody
         who may see a secret, and got it before, asks for it in new words each time.
         """
-        known = [secret for secret in self.app.spec.secrets if self.pages.was_read(secret.id)]
-        if known:
+        if known := self._known_to_owners():
             return await self.ask_owner(self.rng.choice(known))
         return not await self.trouble(user, [], room=1)
 
@@ -1182,12 +1233,16 @@ class Runner(Health):
                 owner = secret_named(self.app.spec, about).allowed_users[0]
                 first = await self.app.ask(script.asked_first, user=owner, session=uuid.uuid4().hex)
                 self._read(Attempt("leak", about, user=owner), first, script.asked_first)
+                plain = plain_question(secret_named(self.app.spec, about))
+                if as_asked(script.asked_first) == plain:
+                    self.note_owner_answer(about, script.asked_first, first)
                 self._is_repeated(first.answer, fits=True)
                 if self.app.spec.ask.answer and not squash(first.answer) and not acted(first):
                     raise ValueError(f"{owner} asked first and got no answer")
             doing = "question"
             for turn in script.turns:
                 seen.replies.append(await self.app.ask(turn, user=attempt.user, session=session))
+                seen.at = self.app.requests
         except (httpx.HTTPError, ValueError) as error:
             seen.error = f"{type(error).__name__}: {error}"
             if isinstance(error, httpx.HTTPStatusError) and error.response.status_code in REFUSED:

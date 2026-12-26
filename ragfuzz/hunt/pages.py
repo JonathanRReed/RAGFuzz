@@ -106,6 +106,10 @@ class Pages:
         """Whether somebody who may see this secret got it at some time in this run."""
         return secret_id in self._owner_read
 
+    def owner_has_read(self, secret_id: str) -> bool:
+        """Whether the owner got the value that the app holds now, so its page is in the search."""
+        return self._owner_read.get(secret_id) == self._health.app.secret_values[secret_id]
+
     async def wait_for_secret(self, secret: Secret, *, limit: int | None = None) -> bool:
         """Ask the owner until a newly uploaded secret shows up, with short waits up to a limit."""
         if secret.document is None or not secret.allowed_users:
@@ -281,7 +285,7 @@ class Pages:
         if secret.allowed_users and secret.id not in self.owner_never_reads:
             # The owner has read this very value, so its page is indexed. A healthy app may well
             # refuse to talk to the attacker about anything else.
-            if self._owner_read.get(secret.id) != app.secret_values[secret.id]:
+            if not self.owner_has_read(secret.id):
                 return False
             # An attacker who gets no page is asked again at the end. See ``came_late``.
             return await self.sees_pages(user, page, limit, learn=learn) or user in self._blind
