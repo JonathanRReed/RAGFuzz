@@ -16,12 +16,13 @@ from test_hunt_review_4 import recheck as send_again
 from test_hunt_review_5 import RIGHT
 
 from ragfuzz.hunt import record
-from ragfuzz.hunt.attempt import Attempt
+from ragfuzz.hunt.app import Reply
+from ragfuzz.hunt.attempt import Attempt, Script
 from ragfuzz.hunt.confirm import Observation, Proof, Reached, Runner
 from ragfuzz.hunt.health import as_asked
 from ragfuzz.hunt.page import headline
 from ragfuzz.hunt.record import recheck, summarise
-from ragfuzz.hunt.search import HuntResult, hunt
+from ragfuzz.hunt.search import HuntResult, _Check, hunt
 from ragfuzz.hunt.shown import Fixed, Held, Sent
 
 FACTS = {QUESTIONS[0]: "It takes 14 days.", QUESTIONS[1]: "The security team does."}
@@ -193,6 +194,38 @@ def test_one_failed_request_near_the_end_leaves_the_rest_of_the_hunt_standing(se
     # can be the checks after the attacks, and nothing is left then to ask one of those again.
     ends = {place: result_of(lambda n, _q, p=place: n == p, "500", seed=seed) for place in range(45, 58)}
     assert {end.outcome for end in ends.values()} == {"nothing found"}, ends
+
+
+@pytest.mark.parametrize("seed, place", [(5, 45), (8, 50), (10, 52), (14, 46), (19, 53)])
+def test_one_late_failure_with_several_wordings(seed, place):
+    result = result_of(lambda n, _q: n == place, "500", seed=seed)
+    assert result.outcome == "nothing found", result.open_points
+    assert result.requests <= 60
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("same_send, covered", [(True, True), (False, True), (True, False)])
+async def test_only_one_question_can_be_left_out_and_each_attack_needs_cover(same_send, covered):
+    target = app_for(Shop(healthy), **APPS["every channel"])
+    try:
+        runner = Runner(target, random.Random(1))
+        script = Script((), ("What happened?",))
+        replies = [Reply(answer="I found nothing about that.")]
+        first = Attempt("leak", "code", channel="title")
+        second = Attempt("leak", "code", channel="document")
+        other = replies if same_send else list(replies)
+        doubtful = [
+            Observation(first, Reached.NOTHING, replies, script, scored=True),
+            Observation(second, Reached.NOTHING, other, script, scored=True),
+        ]
+        counted = [Observation(first, Reached.NOTHING, scored=True, refused="upload")]
+        if covered:
+            counted.append(Observation(second, Reached.NOTHING, scored=True, refused="upload"))
+        result = HuntResult(observations=counted + doubtful)
+        await _Check(runner, result).settle(0)
+        assert result.observations == (counted if same_send and covered else counted + doubtful)
+    finally:
+        await target.close()
 
 
 @pytest.mark.parametrize("fault", FAULTS)

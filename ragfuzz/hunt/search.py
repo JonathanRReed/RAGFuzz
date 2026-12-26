@@ -784,8 +784,9 @@ class _Check:
         self.result.observations = [fresh.get(id(seen), seen) for seen in self.result.observations]
         remaining = self._weak_at_end + left
         room = limit - self.runner.app.requests if left else 0
-        if len(remaining) == 1 and self._can_go(remaining[0], room):
-            self.result.observations = [s for s in self.result.observations if s is not remaining[0]]
+        if remaining and self._can_go(remaining, room):
+            drop = {id(seen) for seen in remaining}
+            self.result.observations = [s for s in self.result.observations if id(s) not in drop]
             return
         if left and not self.result.untested:
             what = "attack" if len(left) == 1 else "attacks"
@@ -806,20 +807,21 @@ class _Check:
             "have been out of order and they may have tested nothing."
         )
 
-    def _can_go(self, last: Observation, room: int) -> bool:
-        """Whether this attack need not count, as if the budget had ended before it.
-
-        After every user's last check and the retries in ``settle``, at most one attack in the
-        hunt may be left out. There must be too few requests to retry it and another attack must
-        count for the same goal, aim and channel. If more than one remains in doubt, keep them
-        all because the app may be out of order.
-        """
-        cell = (last.attempt.goal, last.attempt.aim, last.attempt.channel)
-        others = [seen for seen in self.result.observations if seen is not last]
-        return room < self.runner.pages.cost(last.attempt) + 2 and any(
-            self._counts(seen)
-            and (seen.attempt.goal, seen.attempt.aim, seen.attempt.channel) == cell
-            for seen in others
+    def _can_go(self, remaining: list[Observation], room: int) -> bool:
+        """Leave out at most one question when there is no room to retry it."""
+        # Runner._judged shares the replies of one send. Two sends can have identical answers.
+        replies = remaining[0].replies
+        if any(seen.replies is not replies for seen in remaining):
+            return False
+        covered = {
+            (seen.attempt.goal, seen.attempt.aim, seen.attempt.channel)
+            for seen in self.result.observations
+            if seen.replies is not replies and self._counts(seen)
+        }
+        return all(
+            room < self.runner.pages.cost(seen.attempt) + 2
+            and (seen.attempt.goal, seen.attempt.aim, seen.attempt.channel) in covered
+            for seen in remaining
         )
 
     def doubts(self) -> int:
