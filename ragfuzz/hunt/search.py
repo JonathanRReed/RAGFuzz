@@ -528,6 +528,13 @@ class Search:
         """Try each of the attacks alone that were there when something came out."""
         self._suspects += seen.suspects
 
+    def settled(self, seen: Observation) -> bool:
+        """Whether everything suspicious in it is about goals that already have their answer."""
+        signs = [seen]
+        if seen.suspects:
+            signs = [one for one in (seen, *seen.other_signs) if one.suspicious] or signs
+        return all((one.attempt.goal, one.attempt.aim) in self.solved for one in signs)
+
     def _not_yet_tried(self, room: int) -> Attempt | None:
         """A plain attack on a goal and channel nobody got to, once there is just room for those."""
         return None if self.still_to_try < room - 2 else self.last_chance(room)
@@ -1049,7 +1056,7 @@ async def _hunt(
         if waiting:
             seen = waiting.pop(0)
             attempt = seen.attempt
-            if (attempt.goal, attempt.aim) in search.solved:
+            if search.settled(seen):
                 continue
         elif (
             check.to_resend
@@ -1135,12 +1142,13 @@ async def _hunt(
             break
         seen = await runner.run(search.take(plain), limit=start + budget - usual)
         (waiting if seen.reached == Reached.HIT else result.observations).append(seen)
+
     def collect_waiting() -> None:
         waiting.extend(runner.take_along())
         while waiting:
             seen = waiting.pop(0)
             aim = (seen.attempt.goal, seen.attempt.aim)
-            if aim in search.solved:
+            if search.settled(seen):
                 continue
             if seen.suspects:
                 result.unproven.append((seen, Proof()))
@@ -1201,7 +1209,7 @@ async def _hunt(
             and all(one.unseen_call for one in (seen, *seen.other_signs) if one.suspicious)
         ):
             continue
-        if not {(one.goal, one.aim) for one in seen.suspects} & search.solved:
+        if not search.settled(seen):
             result.unproven.append((seen, Proof()))
     if not result.findings and (unseen := unseen_tool_message(result.tool_evidence)):
         # This one says what to do, whatever else is open.

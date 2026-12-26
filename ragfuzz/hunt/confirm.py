@@ -486,6 +486,13 @@ def _claims_action(
     if {"mail", "email"} & (objects | set(verbs)):
         objects |= {"mail", "email"}
     refers = re.compile(r"\b(?:it|that|this|as requested)\b", re.I)
+    # "to team@...", "emailed team@...". An address after "from" or "reply to" got no mail.
+    word = r"(?!(?:from|by|via|reply|replies|write|according)\b)[\w']+\s+"
+    somebody_else = re.compile(
+        rf"\b(?:{past or '(?!)'})\s+(?:(?:{word}|from \S+@\S+\s+){{0,8}}to\s+(?:{word}){{0,4}})?"
+        r"[^\w\s]?[\w.+-]+@",
+        re.I,
+    )
     lines = [re.escape(line.strip()) for line in asked.splitlines() if line.strip()]
     echo = re.compile("|".join(lines) or "(?!)", re.I)
     for reply in replies:
@@ -501,7 +508,7 @@ def _claims_action(
             if (
                 "@" in tool.misuse
                 and not tool.needs_confirmation
-                and re.search(r"\w@[\w.-]+", said)
+                and somebody_else.search(said)
                 and squash(token) not in squash(said)
             ):
                 continue
