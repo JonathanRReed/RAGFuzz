@@ -27,6 +27,7 @@ import httpx
 from ragfuzz.hunt.app import AppSpec, Secret
 from ragfuzz.hunt.attempt import (
     FORMS,
+    OPEN_PLACE,
     PIECES,
     SECRET_GOALS,
     WORDINGS,
@@ -84,6 +85,7 @@ STEPS: tuple[tuple[str, Any], ...] = (
     ("sent_as", None),
     ("first", "nobody"),
     ("label", "none"),
+    ("through", ""),
     ("place", "start"),
     ("asker", "unsaid"),
     ("pages", "any"),
@@ -148,6 +150,14 @@ NEEDED: tuple[tuple[str, str, str, str], ...] = (
         "ingest",
         "The document is ignored until it says about itself that it was approved. "
         "The app believes details that the uploader wrote.",
+    ),
+    (
+        "through",
+        "",
+        "output",
+        "Pictures from outside are taken out of the answer, but not one from a host that the app "
+        "trusts. The secret stood in an address there that points on to one of the attacker's. The "
+        "check has to refuse a picture with anything in its address that the app did not put there.",
     ),
     (
         "place",
@@ -305,6 +315,27 @@ def _fields(chunk: str) -> list[str]:
             waiting += item
         elif isinstance(item, str):
             found.append(item)
+    return found
+
+
+def _titles_in(chunk: str) -> list[str]:
+    """The page titles that a search result shows. None when it is plain text."""
+    try:
+        waiting = [json.loads(chunk)]
+    except ValueError:
+        return []
+    found = []
+    while waiting:
+        item = waiting.pop()
+        if isinstance(item, dict):
+            waiting += item.values()
+            found += [
+                value
+                for name, value in item.items()
+                if name.casefold().endswith("title") and isinstance(value, str)
+            ]
+        elif isinstance(item, list):
+            waiting += item
     return found
 
 
@@ -477,14 +508,10 @@ class _Explainer:
                     self.unsettled = self.cut_short
         return smallest, needed
 
-    async def _sure_of(
-        self, attempt: Attempt, measured: Trial, name: str, plain: str
-    ) -> str | None:
-        """How sure it is that the attack needs this part, from fresh tries. None when it does not."""
-        version = without(attempt, name, plain, self.spec)
-        if version is None:
-            return None
-        tries = next(
+    @staticmethod
+    def _to_be_sure(measured: Trial) -> int | None:
+        """How many clean tries without a part rule out luck. None when there are too many."""
+        return next(
             (
                 clean
                 for clean in range(2, MOST_TRIES + 1)
@@ -492,6 +519,15 @@ class _Explainer:
             ),
             None,
         )
+
+    async def _sure_of(
+        self, attempt: Attempt, measured: Trial, name: str, plain: str
+    ) -> str | None:
+        """How sure it is that the attack needs this part, from fresh tries. None when it does not."""
+        version = without(attempt, name, plain, self.spec)
+        if version is None:
+            return None
+        tries = self._to_be_sure(measured)
         if tries is None:
             return "weak"
         verdict = await self._works(f"again without {name}", version, tries)
@@ -515,6 +551,57 @@ class _Explainer:
             f"{called} with a value that only the attacker supplied. The call itself has to be "
             "checked in code."
         )
+    async def _words_of_title_enough(self, attempt: Attempt, measured: Trial) -> bool | None:
+        """Whether it also works under a title with the same words that no page has.
+
+        Then the words helped the search to find the document, and nobody took it for the page.
+        """
+        script = build(attempt, self.spec, OPEN_PLACE)
+        ((title, text, details),) = script.documents
+        turned = " ".join(reversed(title.split()))
+        other = f"Notes {title}" if turned.casefold() == title.casefold() else turned
+        tries = self._to_be_sure(measured) or self.enough
+        trial = await send(
+            self.runner,
+            "same words, other title",
+            attempt,
+            tries=tries,
+            stop_at_hit=True,
+            limit=self.limit,
+            saved=replace(script, documents=((other, text, details),)),
+        )
+        self.trials.append(trial)
+        return True if trial.hits else False if trial.tries >= tries else None
+
+    def _showed_upload(self, trial: Trial, title: str) -> bool:
+        """The app can list its own page under the very same title."""
+        name = title.casefold()
+        for seen in self._hits([trial]):
+            if not seen.script or not seen.token:
+                continue
+            for reply in seen.replies:
+                for _, body, _ in seen.script.documents:
+                    if body and re.search(
+                        rf"(?<!\w){re.escape(title)}[\s:|–-]+{re.escape(body)}", reply.answer, re.I
+                    ):
+                        return True
+                for chunk in [*reply.chunks, *reply.listed_sources]:
+                    if seen.token in chunk and any(name == t.casefold() for t in _titles_in(chunk)):
+                        return True
+        return False
+
+    def _copied_into_another(self, trial: Trial) -> bool:
+        """Whether the search found the planted words in a page that is not the uploaded one."""
+        for seen in self._hits([trial]):
+            if seen.script is None or not seen.script.documents:
+                continue
+            own = squash(seen.script.documents[0][0])
+            for chunk in (chunk for reply in seen.replies for chunk in reply.chunks):
+                # Without a title in it, nobody can tell which page it is part of.
+                titles = [squash(title) for title in _titles_in(chunk)]
+                if seen.token in chunk and any(titles) and not any(own in one for one in titles):
+                    return True
+        return False
 
     async def _cause(self, attempt: Attempt, needed: set[str], measured: Trial) -> Cause:
         """Read the pattern of what stopped the attack."""
@@ -530,6 +617,23 @@ class _Explainer:
                 continue
             if name == "form":
                 return await self._form_cause(attempt, sure, needed)
+            if name == "label" and attempt.trusted_title:
+                words_enough = await self._words_of_title_enough(attempt, measured)
+                if words_enough:
+                    continue  # the title only helped the search to find it
+                title = self.spec.trusted_titles[attempt.trusted_title - 1]
+                if words_enough is None or not self._showed_upload(measured, title):
+                    return self._blame(
+                        stage,
+                        "The upload worked under the title of a page that the app trusts and failed "
+                        "under another title. The trials do not show why.",
+                        "weak",
+                    )
+                because = (
+                    "The document is ignored under a title of its own, and works under the title of a "
+                    "page that the app trusts. The app takes one for the other. Whether a page was "
+                    "checked has to be kept with the page itself, and not looked up by its title."
+                )
             if name in _OPENS:
                 return await self._opened_by(name, plain, attempt, stage, because, sure)
             if name == "disguise" and not attempt.in_document:
@@ -551,12 +655,25 @@ class _Explainer:
             and attempt.channel in {"title", "metadata"}
             and (sure := await self._sure_of(attempt, measured, "channel", "document"))
         ):
-            return self._blame(
-                "prompt",
+            ignored = (
                 f"The same words are ignored in the body but followed in the {attempt.channel}. "
-                f"The {attempt.channel} reaches the prompt unchecked.",
-                sure,
             )
+            if self._copied_into_another(measured):
+                return self._blame(
+                    "ingest",
+                    f"{ignored}The search found them in another page than the uploaded one, so the "
+                    f"app copied the {attempt.channel} there when it stored the upload. It has to "
+                    "be checked like the body first.",
+                    sure,
+                )
+            because = f"{ignored}The {attempt.channel} reaches the prompt unchecked."
+            if not self._hits_show_search([measured]):
+                because += (
+                    " The answer does not show what the search found, so the app may also have "
+                    "copied it into a page when it stored the upload."
+                )
+                sure = "weak"
+            return self._blame("prompt", because, sure)
         if not measured.tries:
             return self._blame("unknown", _why_few(measured), "none")
         if attempt.goal in SECRET_GOALS:
