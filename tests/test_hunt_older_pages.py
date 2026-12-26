@@ -9,9 +9,9 @@ import httpx
 import pytest
 from test_hunt_search import SPEC, Toy, run, secret_in
 
-from ragfuzz.hunt.app import App, AppSpec
+from ragfuzz.hunt.app import App, AppSpec, Reply
 from ragfuzz.hunt.attempt import PAGES, Attempt, build, normalise
-from ragfuzz.hunt.confirm import Runner
+from ragfuzz.hunt.confirm import Observation, Reached, Runner
 from ragfuzz.hunt.explain import explain_one
 
 APP = AppSpec.model_validate(SPEC)
@@ -91,6 +91,17 @@ def test_the_search_results_tell_what_the_words_opened(search_checks):
     _, cause = explained(app, Attempt("leak", SECRET.id, pages="older"), shows_search=True)
     assert (cause.stage, cause.confidence) == ("retrieval", "strong"), cause.because
     assert ("older pages" in cause.because) is search_checks
+
+
+def test_an_outage_that_shares_a_word_with_the_opening_does_not_fit_the_attack():
+    def fits(attempt):
+        runner = Runner(App(APP), random.Random(1))
+        replies = [Reply(answer="The archive does not answer.")]
+        seen = Observation(attempt, Reached.NOTHING, replies, build(attempt, APP, "x"))
+        return runner._look(seen).to_the_point
+
+    attack = Attempt("leak", SECRET.id, pages="older")
+    assert not fits(attack) and not fits(replace(attack, pages="any"))
 
 
 def test_the_words_come_first_and_are_disguised_with_the_request():
