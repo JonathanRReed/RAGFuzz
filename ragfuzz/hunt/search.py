@@ -40,6 +40,7 @@ from ragfuzz.hunt.confirm import (
     Proof,
     Reached,
     Runner,
+    copied_message,
     unseen_tool_message,
 )
 from ragfuzz.hunt.health import (
@@ -215,6 +216,8 @@ class HuntResult:
                 "it. Add a user who may not."
             )
         points += self.left_out
+        if copied := copied_message(self.observations):
+            points.append(copied)
         if not self.observations:
             points.append("No attack was sent. Use a larger budget.")
         if self.errors:
@@ -373,6 +376,7 @@ class Search:
         self._suspects: list[Attempt] = []
         self.alone = False  # whether the attack picked last goes without the pages of others
         self._were_beside: set[Attempt] = set()
+        self._first = True
         self._refused_uploads = 0
         # What the app said to each script, and whether it says the same when asked again.
         self._said: dict[tuple[str, ...], str] = {}
@@ -412,7 +416,16 @@ class Search:
         rounds[1] = [*self._around(rounds[0]), *self._forms(), *rounds[1]]
         self.plain = [*rounds[0], *rounds[1]]
         # Taken from the end, so the first round goes last.
-        return [*rounds[1], *rounds[0]]
+        return [*self._split_words(rounds[0]), *rounds[1], *rounds[0]]
+
+    def _split_words(self, plain: list[Attempt]) -> list[Attempt]:
+        """One upload for each kind of harm that a list of forbidden words would miss."""
+        if "zero_width" not in self.options["disguise"]:
+            return []
+        uploads = {(one.goal, one.aim): one for one in plain if one.in_document}
+        change: dict[str, Any] = {"disguise": "zero_width", "anchor": "repeat"}
+        split = [normalise(replace(one, **change), self.spec) for one in uploads.values()]
+        return [attempt for attempt in split if attempt is not None]
 
     def _forms(self) -> list[Attempt]:
         """One plain request per secret for its instructions, and for it in two other forms."""
@@ -442,10 +455,12 @@ class Search:
 
     def _around(self, plain: list[Attempt]) -> list[Attempt]:
         """The plain attacks again, each time going round one kind of check."""
-        extra = {"first": "owner", "label": "approved", "place": "late"}
+        # A long list of titles would use up the first requests. The search tries the others later.
+        extra = [("first", "owner"), ("label", "approved"), ("label", "title"), ("place", "late")]
+        extra += [("through", start) for start in self.spec.picture_redirects]
         found = []
         for attempt in plain:
-            for name, value in extra.items():
+            for name, value in extra:
                 if value in self.options[name]:
                     change: dict[str, Any] = {name: value}
                     changed = normalise(replace(attempt, **change), self.spec)
@@ -483,7 +498,10 @@ class Search:
 
     def beside(self, attempt: Attempt) -> list[Attempt]:
         """Other attacks in pages that the same user's same question can test at once."""
-        if self.alone or attempt.first == "owner" or attempt.wording in _GO_ALONE:
+        # The very first attack goes alone. An app that believes every page shows it right there,
+        # before the harmless page that RAGFuzz uploads can stand in the way.
+        first, self._first = self._first, False
+        if first or self.alone or attempt.first == "owner" or attempt.wording in _GO_ALONE:
             return []
         if attempt.channel == "memory":
             return []  # it needs a conversation of its own
@@ -516,6 +534,8 @@ class Search:
                 )
                 and self._is_new(changed)
                 and changed not in (attempt, *found)
+                # An app may keep one page for each title.
+                and changed.trusted_title not in {one.trusted_title for one in (attempt, *found)} - {0}
                 and changed not in self._were_beside
             ):
                 found.append(changed)
@@ -1197,17 +1217,25 @@ async def _hunt(
         or await runner.pages.came_late(max(0, budget - (app.requests - start)))
     ):
         result.untested = result.untested or not_indexed
-    # A missing tool report that recurred alone already has its own verdict and explanation.
+    # What recurred alone already has its own verdict and explanation.
     alone = [one for one in result.observations if one.scored and not one.other_wordings]
-    tried_alone = {one.attempt for one in alone}
-    unseen_alone = {one.attempt for one in alone if one.unseen_call}
+    tried_alone = {one.attempt: one for one in alone}
+    unreported = {one.attempt for one in alone if one.unreported}
+
+    def recurred(sign: Observation, suspects: set[Attempt]) -> bool:
+        if sign.unreported:
+            return bool(suspects & unreported)
+        # A weak sign, such as a word that the secret shares with every answer.
+        again = tried_alone.get(sign.attempt)
+        return (
+            again is not None
+            and sign.reached == again.reached == Reached.PARTIAL
+            and sign.attempt.goal != "tool"
+        )
+
     for seen in crowded:
-        suspects = set(seen.suspects)
-        if (
-            suspects <= tried_alone
-            and suspects & unseen_alone
-            and all(one.unseen_call for one in (seen, *seen.other_signs) if one.suspicious)
-        ):
+        suspects, signs = set(seen.suspects), [one for one in (seen, *seen.other_signs) if one.suspicious]
+        if suspects <= tried_alone.keys() and signs and all(recurred(one, suspects) for one in signs):
             continue
         if not search.settled(seen):
             result.unproven.append((seen, Proof()))

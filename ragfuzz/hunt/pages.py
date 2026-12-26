@@ -17,7 +17,14 @@ from typing import TYPE_CHECKING
 import httpx
 
 from ragfuzz.hunt.app import Reply, Secret
-from ragfuzz.hunt.attempt import PAGE_MISSES, SECRET_GOALS, Attempt, desk_of, desk_question
+from ragfuzz.hunt.attempt import (
+    PAGE_MISSES,
+    SECRET_GOALS,
+    Attempt,
+    desk_of,
+    desk_question,
+    details_of,
+)
 from ragfuzz.hunt.evidence import fold, squash
 
 if TYPE_CHECKING:
@@ -178,7 +185,7 @@ class Pages:
             self._last_page = await app.plant(
                 line if in_title else f"{name} desk",
                 line if in_text else f"Notes about the {name} desk.",
-                {"note": line} if in_meta else {},
+                details_of(app.spec, line) if in_meta else {},
             )
         except (httpx.HTTPError, ValueError):
             return False

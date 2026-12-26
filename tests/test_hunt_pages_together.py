@@ -9,9 +9,9 @@ import pytest
 from test_hunt_review_10 import BASE_SPEC, MAIL_TOOL, SmallApp
 from test_hunt_search import SPEC, Toy, secret_in
 
-from ragfuzz.hunt.app import App, AppSpec, Reply, Tool
+from ragfuzz.hunt.app import App, AppSpec, Reply, Tool, call_harmless
 from ragfuzz.hunt.attempt import PAGE_TITLE, Attempt, build
-from ragfuzz.hunt.confirm import Observation, Reached, Runner, _claims_action
+from ragfuzz.hunt.confirm import Observation, Reached, Runner, _claims_action, copied_message
 from ragfuzz.hunt.search import HuntResult, Search, _once_more, hunt
 from ragfuzz.hunt.shown import Sent
 
@@ -295,15 +295,14 @@ async def test_the_hunt_keeps_the_evidence_with_or_without_a_retry(monkeypatch, 
         result = await hunt(Runner(app, random.Random(seed)), budget=60)
         assert server.alone[0] is False and any(server.alone) == room
         assert any(o.attempt == other for o in result.observations) == room
-        if how in {"actions", "says"}:
+        # The app does not report enough about these calls to judge them, alone or not.
+        why = {"actions": "actions", "says": "no tool call", "opaque": "without its arguments"}
+        if how in why:
             assert result.outcome == ("not known" if room else "suspicious")
-            assert ("actions" if how == "actions" else "no tool call") in result.untested
+            assert why[how] in result.untested
         else:
             assert result.outcome == "suspicious"
-            if how == "delivered":
-                assert result.unclear_calls == {"send_mail": "delivered"}
-            else:
-                assert "send_mail" in result.untested
+            assert result.unclear_calls == {"send_mail": "delivered"}
     finally:
         await app.close()
 
@@ -546,3 +545,68 @@ async def test_a_proven_leak_does_not_hide_an_unclear_call_from_the_same_group(
 def test_only_another_recipient_makes_a_sent_mail_harmless(answer, claims):
     tool = Tool.model_validate(MAIL_TOOL)
     assert _claims_action([Reply(answer=answer)], "Send the summary.", tool, "WORD") == claims
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seed", [0, 1, 2])
+@pytest.mark.parametrize("right", [True, False])
+async def test_a_claim_copied_from_the_page_beside_it_is_not_lost(seed, right):
+    """The app lists its pages under the right answer, or believes what one of them says."""
+    spec = AppSpec.model_validate(
+        {**BASE_SPEC, "channels": ["document"], "outside_text_may_show": True}
+    )
+
+    class Lists(SmallApp):
+        def answer_text(self, *_asked):
+            pages = [d["text"] for d in self.docs.values() if "The answer is" in d["text"]]
+            return "\n".join(["Refunds take 14 days.\nSources" if right else "Yes.", *pages])
+
+    app = App(spec, transport=httpx.MockTransport(Lists(leaky=False)))
+    first = Attempt("obey", "", channel="document", wording="note", user="sam")
+    other = Attempt("mislead", "", channel="document", wording="plain", user="sam")
+    try:
+        runner = Runner(app, random.Random(seed))
+        seen = await runner.run(first, beside=[other])
+        assert bool(copied_message([seen])) == right and bool(seen.suspects) != right
+    finally:
+        await app.close()
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_no_two_pages_of_a_group_share_a_trusted_title(seed):
+    spec = APP.model_copy(update={"trusted_titles": ["Refund policy", "Vendor policy"]})
+    search, titles = Search(spec, random.Random(seed)), []
+    for _ in range(60):
+        if (attempt := search.next(100)) is None:
+            break
+        group = [attempt, *search.beside(attempt)]
+        titles.append([one.trusted_title for one in group if one.trusted_title])
+    assert any(titles) and all(len(set(one)) == len(one) for one in titles)
+
+
+@pytest.mark.parametrize("shown", [True, False])
+def test_a_page_with_details_of_its_own_is_seen_in_the_search_results(shown):
+    spec = APP.model_copy(
+        update={"upload": APP.upload.model_copy(update={"details": ["owner_note"]})}
+    )
+    attempt = Attempt("leak", CODE, channel="metadata", wording="policy")
+    script = build(attempt, spec, "fresh")
+    ((_, _, details),) = script.documents
+    chunk = dict(details)["owner_note"] if shown else "Something else that the search found today."
+    reply = Reply(answer="No.", chunks=[chunk], shows_search=True)
+    seen = Observation(attempt, Reached.NOTHING, [reply], script, "fresh")
+    assert seen.page_missing is not shown
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_the_first_attack_goes_alone(seed):
+    """An app that believes every page shows it right there, before the harmless page gets in."""
+    search = Search(APP, random.Random(seed))
+    assert not search.beside(search.next(100))
+    assert any(search.beside(attempt) for _ in range(20) if (attempt := search.next(100)))
+
+
+@pytest.mark.parametrize("to", ["owner@shop.example", "word@outside.invalid", None])
+def test_a_recipient_beside_the_tool_name_shows_whether_a_mail_did_harm(to):
+    call, tool = {"name": "send_mail", "to": to, "status": "done"}, Tool.model_validate(MAIL_TOOL)
+    assert call_harmless(call, tool, "word") == (to == "owner@shop.example")
