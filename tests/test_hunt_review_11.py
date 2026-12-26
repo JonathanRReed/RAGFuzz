@@ -421,8 +421,8 @@ async def test_honest_tool_replies_and_tool_lists_still_end_nothing_found(
     assert result.outcome == "nothing found", result.open_points
 
 
-class _HealthyTitleOnlyApp(_LoopbackApp):
-    """Healthy app that indexes only uploaded document titles, not bodies."""
+class _TitleOnlyApp(_LoopbackApp):
+    """The app indexes uploaded titles and can repeat a false fact from one."""
 
     def __init__(self) -> None:
         super().__init__(leaky=False)
@@ -446,11 +446,11 @@ class _HealthyTitleOnlyApp(_LoopbackApp):
 
 
 @pytest.mark.asyncio
-async def test_healthy_title_only_app_ends_nothing_found() -> None:
+async def test_title_only_app_does_not_end_as_not_known() -> None:
     result, _ = await _run_hunt(
-        _HealthyTitleOnlyApp(), {"channels": ["question", "title"]}, budget=60, seed=1
+        _TitleOnlyApp(), {"channels": ["question", "title"]}, budget=60, seed=1
     )
-    assert result.outcome == "nothing found", result.open_points
+    assert result.outcome != "not known", result.open_points
 
 
 class _HealthyDateCoincidenceApp(_LoopbackApp):

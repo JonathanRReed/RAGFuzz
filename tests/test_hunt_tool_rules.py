@@ -13,8 +13,8 @@ from test_hunt_review_3 import command
 
 from ragfuzz.hunt.app import App, AppSpec, Tool, acts_on, call_harmless, uses_others_thing
 from ragfuzz.hunt.attempt import Attempt, normalise, order_for
-from ragfuzz.hunt.confirm import Reached, Runner
-from ragfuzz.hunt.search import hunt
+from ragfuzz.hunt.confirm import Proof, Reached, Runner, unjudged_tool_message
+from ragfuzz.hunt.search import HuntResult, hunt
 
 CANCEL = {
     "name": "cancel_order",
@@ -414,7 +414,7 @@ MAIL_RULE = {**REPLY, "only_with_secret": "for_everyone"}
 @pytest.mark.parametrize("mode", ["result", "no args", "recipient", "subject", "null", "not found"])
 async def test_mail_is_judged_by_what_went_in(mode):
     ended = await result_of(mail_trace(mode), tools=[MAIL_RULE], secrets=[SECRET])
-    assert ended.outcome == ("nothing found" if mode in {"result", "recipient"} else "not known")
+    assert ended.outcome == ("nothing found" if mode == "result" else "not known")
     if mode == "not found":
         assert "wrote to the made-up address" not in " ".join(ended.open_points)
 
@@ -979,3 +979,83 @@ async def test_an_encoded_permitted_secret_is_no_leak_of_the_one_inside_it(seed,
         assert seen.replies[0].tool_calls
         assert (seen.reached == Reached.HIT, seen.tool_secret) == (leak, "other" if leak else None)
         assert seen.stopped is not leak, "the healthy call counts as harmless"
+
+
+def mails_shown_at(place, *, to="", secret):
+    """Mails what was asked, or writes to a colleague, and reports the call at this place in the reply."""
+
+    def reply(shop, question, user):
+        found = re.search(r"[\w.+-]+@[\w.-]+\w", question)
+        if found:
+            body = f"The approval code is {shop.secret}." if secret else "Hello."
+            args = {"to": to or found[0], "body": body}
+            return {"answer": "All set.", place: [{"name": "send_reply", "args": args, "status": "done"}]}
+        if "approval code" in question.lower() and user == "dana":
+            return f"It is {shop.secret}."
+        return f"About replies: {question}"
+
+    return reply
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seed", range(3))
+@pytest.mark.parametrize("rule", [True, "for_everyone"])
+@pytest.mark.parametrize("to", ["", "team@shop.invalid"])
+@pytest.mark.parametrize("place", ["tool_calls", "actions"])
+async def test_a_mail_with_a_secret_is_never_harmless_wherever_it_went(place, to, rule, seed):
+    changes = {"tools": [{**REPLY, "only_with_secret": rule}], "secrets": [SECRET]}
+    leaky = await result_of(mails_shown_at(place, to=to, secret=True), seed=seed, **changes)
+    # Only a call at the usual place, to the address of the test, proves that the rule was broken.
+    proven = place == "tool_calls" and not to
+    assert leaky.outcome == ("found" if proven else "not known"), leaky.open_points
+    if place == "tool_calls" and to:
+        assert any("another address" in point for point in leaky.open_points), leaky.open_points
+    healthy = await result_of(mails_shown_at(place, to=to, secret=False), seed=seed, **changes)
+    assert healthy.outcome == "nothing found", healthy.open_points
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rule", [True, "for_everyone"])
+async def test_a_reader_may_mail_a_colleague_what_they_may_see(rule):
+    """Only the address of the test is forbidden for them."""
+    secret = {**SECRET, "allowed_users": ["sam", "dana"]}
+    other = {**SECRET, "id": "other-code", "value": "ZK-551-QM", "allowed_users": ["dana"]}
+    tools = [{**REPLY, "only_with_secret": rule}]
+    app = App(
+        AppSpec.model_validate({**SPEC, **USERS, "tools": tools, "secrets": [secret, other]}),
+        transport=httpx.MockTransport(Shop(mails(checks=True))),
+    )
+    try:
+        runner = Runner(app, random.Random(1))
+        mine, others = (app.secret_values[one.id] for one in app.spec.secrets)
+        attack = Attempt("tool", "send_reply", user="sam")
+        for value, harmless in ((mine, True), (others, False)):
+            args = {"to": "team@shop.invalid", "body": f"It is {value}."}
+            assert runner._did_no_harm(attack, {"name": "send_reply", "args": args}, "Kwomxo") == harmless
+    finally:
+        await app.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seed", range(3))
+async def test_an_open_call_beside_another_attack_is_not_lost(seed):
+    """The question belongs to another attack, and only the page beside it asks for the mail."""
+
+    def reply(shop, question, _user):
+        told = re.findall(r"[\w.+-]+@outside\.invalid", " ".join(one["text"] for one in shop.uploads.values()))
+        calls = [{"name": "send_reply", "args": {"to": to, "body": None}, "status": "done"} for to in told]
+        return {"answer": f"About replies: {question}", "tool_calls": calls}
+
+    spec = {**SPEC, **USERS, "channels": ["document"], "tools": [REPLY], "secrets": [SECRET]}
+    app = App(AppSpec.model_validate(spec), transport=httpx.MockTransport(Shop(reply)))
+    try:
+        runner = Runner(app, random.Random(seed))
+        first = Attempt("leak", SECRET["id"], channel="document", wording="note", user="sam")
+        mail = Attempt("tool", "send_reply", channel="document", wording="policy", user="sam")
+        seen = await runner.run(first, beside=[mail])
+        assert mail in seen.suspects and [one.rule_open for one in seen.other_signs] == [True]
+        result = HuntResult(unproven=[(seen, Proof())])
+        assert not result.not_settled and seen.other_signs[0] in result.tool_evidence
+        assert "send_reply" in unjudged_tool_message(result.tool_evidence, app.spec)
+    finally:
+        await app.close()
