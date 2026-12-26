@@ -630,7 +630,8 @@ def call_harmless(call: dict[str, Any], tool: Tool, word: str) -> bool:
         return any(name == named for name, _ in given)
     if ADDRESS_MISUSE.search(tool.misuse):
         return any(name in _SENT_TO and _only_addresses(text, word) for name, text in given)
-    return bool(given)
+    # The word can be in what went out, and a recipient beside the tool name does not show that.
+    return any(squash(text) for _, text in _given(call))
 
 
 def call_shows_arguments(call: dict[str, Any], tool: Tool) -> bool:
