@@ -166,8 +166,7 @@ def hunt_command(
             )
             _say(f"       Where: {where}. {escape(finding.because)}", hide)
     if not findings:
-        nothing = "Nothing was tested" if result.nothing_to_test else "Nothing proven"
-        _say(f"[bold]{nothing}.[/bold]", hide)
+        _say(f"[bold]{escape(summary['result'])}.[/bold]", hide)
         if meaning := what_it_means(summary):
             _say(escape(meaning), hide)
     if result.not_repeated:
@@ -181,6 +180,9 @@ def hunt_command(
             hide,
         )
     _say(f"\n{result.requests} requests spent.", hide)
+    if result.outcome == "nothing found":
+        # Whoever reads only the last lines must not read "safe".
+        _say(f"{escape(summary['result'])}.", hide)
     try:
         _say(f"Read {escape(str(write(out, result, findings, spec.name, left)))}", hide)
     except OSError as error:
