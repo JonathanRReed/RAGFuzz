@@ -836,6 +836,11 @@ class Runner(Health):
             ),
         )
 
+    def met_an_outage(self, attacks: Sequence[Observation]) -> list[Observation]:
+        """Attacks that got what an ordinary question got in place of a right answer."""
+        looks = [(seen, self._look(seen)) for seen in attacks if seen.replies and not seen.refused]
+        return [seen for seen, look in looks if not look.right and self._of_an_outage(look.said)]
+
     def requests_to_settle(self, attacks: Sequence[Observation]) -> int:
         """How many requests ``settle`` takes for these attacks, if all goes well."""
         needed, seen_again, users = 0, set[str](), set[str | None]()

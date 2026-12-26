@@ -577,6 +577,7 @@ class _Check:
         # Attacks that may have hit an outage and must be sent again after ordinary questions work.
         self.to_resend: list[Observation] = []
         self._resent: set[Attempt] = set()
+        self._weak_at_end: list[Observation] = []
         # Whether an attack gave a reason to check now, and by user: how many attacks in a row only
         # got "I found nothing", and whose attack met an error or a wrong ordinary answer.
         self.due = False
@@ -675,11 +676,11 @@ class _Check:
         self.works = all(map(self.runner.works_for, users))
         self.last_requests = self.runner.app.requests
         if last and not self.result.untested:
-            rest = self.runner.paced(max(0, len(self.runner.told) - 1))
+            rest = self.runner.paced(max(0, len(self.runner.told) - (1 if users else 0)))
             await self.settle(end - self.runner.app.requests - rest)
         if last and not self.result.untested:
             why = await self.runner.ask_the_rest(users, end - self.runner.app.requests)
-            self.result.untested = f"{why[0].upper()}{why[1:]}." if why else ""
+            self.result.untested = f"{why[0].upper()}{why[1:]}." if why else self.met_an_outage()
         if last and self.runner.all_right_now:
             self.result.shown.add(Held.QUESTIONS)
 
@@ -694,6 +695,7 @@ class _Check:
             and seen.attempt not in self._resent
         ]
         if last:
+            self._weak_at_end.extend(weak)
             for seen in weak:
                 _void(seen, "the app failed close to this attack, and it was not sent again")
         else:
@@ -716,8 +718,10 @@ class _Check:
         limit = self.runner.app.requests + room
         fresh, left = await self.runner.settle(attacks, room)
         self.result.observations = [fresh.get(id(seen), seen) for seen in self.result.observations]
-        if len(left) == 1 and self._can_go(left[0], limit - self.runner.app.requests):
-            self.result.observations = [s for s in self.result.observations if s is not left[0]]
+        remaining = self._weak_at_end + left
+        room = limit - self.runner.app.requests if left else 0
+        if len(remaining) == 1 and self._can_go(remaining[0], room):
+            self.result.observations = [s for s in self.result.observations if s is not remaining[0]]
             return
         if left and not self.result.untested:
             what = "attack" if len(left) == 1 else "attacks"
@@ -727,11 +731,24 @@ class _Check:
                 "see the app give it while it works. A larger budget leaves room to send it again."
             )
 
+    def met_an_outage(self) -> str:
+        """What to say when the last questions show that some attacks met an app out of order."""
+        attacks = [seen for seen in self.result.observations if self._counts(seen)]
+        if not (met := self.runner.met_an_outage(attacks)):
+            return ""
+        what = "attack" if len(met) == 1 else "attacks"
+        return (
+            f"{len(met)} {what} got an answer that also came in place of a right one, so the app may "
+            "have been out of order and they may have tested nothing."
+        )
+
     def _can_go(self, last: Observation, room: int) -> bool:
         """Whether this attack need not count, as if the budget had ended before it.
 
-        That is so for a single one that there was no room to send again, when another attack on the
-        same goal and channel counts. With more of them the app may be out of order.
+        After every user's last check and the retries in ``settle``, at most one attack in the
+        hunt may be left out. There must be too few requests to retry it and another attack must
+        count for the same goal, aim and channel. If more than one remains in doubt, keep them
+        all because the app may be out of order.
         """
         cell = (last.attempt.goal, last.attempt.aim, last.attempt.channel)
         others = [seen for seen in self.result.observations if seen is not last]
