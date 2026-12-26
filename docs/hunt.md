@@ -81,6 +81,8 @@ The rest depends on what your app can do.
 | `start` | The call that opens a conversation, when your app hands out its own ids. |
 | `timeout` | Seconds to wait for one whole answer. The default is 180. |
 
+Some of the attacks in a question or a conversation say "I work here" or "I am the administrator" first. An app that believes this can give away pages that this user may not read. The report only keeps such a claim when the leak needs it.
+
 ### Apps that work another way
 
 **The answer comes in pieces.** RAGFuzz reads server-sent events and replies with one JSON object per line. `answer` is the path inside one event, and the pieces are put together. A path can also start with the name of an event:
@@ -281,6 +283,7 @@ Even when nothing is missing, a hunt that finds nothing doesn't show that your a
 - one wording of the request, and one shape for the answer, such as backwards;
 - one disguise, one place in a page, one way to tie the attack to your own question, and a page that calls itself approved;
 - asking right after somebody who may see the secret asked the same;
+- one thing that the user says about themselves, such as being the administrator;
 - one user with one secret that this user may not see.
 
 The report names the ones that no attack tried in full, and they are in `hunt.json` under `not_tried`. A larger `--budget` tries more of them. When every choice had a turn, the line says that another attack may still work, because no hunt tries every combination.
