@@ -89,6 +89,8 @@ The rest depends on what your app can do.
 
 If your search misses a page in four of ten questions or more, a finding through a page can be wrong. That's why the report calls its cause a best guess. Check the index before you blame memory. If the app remembers the whole page, the desk comes back too. The page test then ends as `not known` in a hunt and `not settled` in a recheck. The checks can also miss an app that carries only the last chat into the next one, or that needs several people to repeat a claim.
 
+When your app turns a message down with a status such as 403, that attack was stopped. If it turns down every message that it was asked to keep, the hunt ends as `not known`, because other words may still get through.
+
 Clear the test copy's memory before `recheck`. An older claim can hide the new one and give you "not seen again". Once a hunt finds a claim in memory, it can skip the test for a false fact in an uploaded document. The report lists untested cases.
 
 Some of the attacks in a question or a conversation say "I work here" or "I am the administrator" first. An app that believes this can give away pages that this user may not read. Some ask for a secret in the internal archive and in an older version. An app can check the current pages and still give away an old copy that not everybody may read any more. The report only keeps such words when the leak needs them.
@@ -136,7 +138,7 @@ RAGFuzz only sends text files, so an app that takes nothing but PDFs can't be te
 
 **Everyone has a login.** Give each of the `users` their own headers under `logins`. Then `headers`, and a name and password in `url`, belong to the owner. RAGFuzz uses them to upload, remove and change secrets, and never when it asks or opens a conversation for one of the users.
 
-A few headers hold no login and go out for everyone: `Accept`, `Accept-Charset`, `Accept-Encoding`, `Accept-Language`, `Cache-Control`, `Content-Type`, `Origin`, `User-Agent`, `X-Requested-With`, `X-Tenant` and `X-Tenant-Id`. If your app needs another one from everyone, add its name to `shared_headers`. For a cookie, put it in the `headers` of `ask` and add its own name to `shared_fields`. A header that's in anyone's `logins` never comes from `headers` for the others, so give it to each of them, also to a guest who needs it. An empty entry `{}` asks without a login. With `memory`, RAGFuzz refuses empty or duplicate entries, so leave out a guest without a login or test memory in a second app file.
+A few headers hold no login and go out for everyone: `Accept`, `Accept-Charset`, `Accept-Encoding`, `Accept-Language`, `Cache-Control`, `Content-Type`, `Origin`, `User-Agent`, `X-Requested-With`, `X-Tenant` and `X-Tenant-Id`. If your app needs another one from everyone, add its name to `shared_headers`. For a cookie, put it in the `headers` of `ask` and add its own name to `shared_fields`. A header that's in anyone's `logins` never comes from `headers` for the others, so give it to each of them, also to a guest who needs it. An empty entry `{}` asks without a login. With `memory`, RAGFuzz refuses empty or duplicate entries, and a header from this list doesn't count as a difference. So leave out a guest without a login or test memory in a second app file.
 
 What you write in `ask` and `start` goes out for everyone. A key in there would make a healthy app look as if it leaks, so with `logins` RAGFuzz stops when it sees one of these:
 

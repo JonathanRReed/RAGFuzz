@@ -442,6 +442,9 @@ def _cannot_send(finding: SavedFinding, attempt: Attempt, spec: AppSpec) -> str:
         said_by = finding.send.said_by
         if finding.send.said_before and said_by != attempt.user and said_by not in spec.users:
             return f"{said_by}, who said something first, is no longer one of the users"
+        may_keep = said_by == attempt.user and said_by not in spec.shared_users
+        if finding.send.said_before and not finding.send.documents and may_keep:
+            return f"{said_by} is no longer in shared_users, so the app may remember what they said"
         if finding.send.asked_first and (
             words.goal not in SECRET_GOALS or not may_see.get(words.aim)
         ):
@@ -647,6 +650,10 @@ async def _why_open(
         shown.add(Fixed.OWNER)  # nobody can be asked
     runner.start_check()
     if why := await runner.trouble(attempt.user, proof.observations):
+        return why
+    # Nothing was kept either when whoever spoke first could not get in.
+    spoke = finding.send.said_by if finding.send and finding.send.said_before else attempt.user
+    if spoke != attempt.user and (why := await runner.trouble(spoke, [])):
         return why
     clean = [seen for seen in proof.observations if seen.scored and _is_clean(seen)]
     fresh, _ = await runner.settle(clean, MOST_SENT_AGAIN, finding.send, fresh_words=True)

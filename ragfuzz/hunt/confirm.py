@@ -264,8 +264,8 @@ class Observation:
     blanked: bool = False
     # At most how likely luck alone put this value into any answer of the whole hunt.
     luck: float = 1.0
-    # What the app said no to, with a status such as 403.
-    refused: Literal["", "question", "upload"] = ""
+    # What the app said no to, with a status such as 403. "telling" is what somebody else says first.
+    refused: Literal["", "question", "telling", "upload"] = ""
     # The status of a call that would be harm, when the app file does not say that it means "ran".
     unclear_status: str = ""
     # Every reported call of this tool was clearly refused, waiting for confirmation, or harmless.
@@ -1079,7 +1079,7 @@ class Runner(Health):
         session = uuid.uuid4().hex
         uploaded: list[str] = []
         there = False
-        doing: Literal["", "question", "upload"] = "upload"
+        doing: Literal["", "question", "telling", "upload"] = "upload"
         try:
             for title, text, metadata in script.documents:
                 uploaded.append(await self.app.plant(title, text, dict(metadata)))
@@ -1099,10 +1099,11 @@ class Runner(Health):
                 if self.app.spec.ask.answer and not squash(first.answer) and not acted(first):
                     raise ValueError(f"{owner} asked first and got no answer")
             if script.said_before:
-                before = uuid.uuid4().hex
+                before, doing = uuid.uuid4().hex, "telling"
                 for turn in script.said_before:
                     reply = await self.app.ask(turn, user=script.said_by, session=before)
                     self._read(replace(attempt, user=script.said_by), reply, turn)
+                doing = ""
                 while uploaded:
                     await self.app.remove(uploaded[-1])
                     uploaded.pop()
@@ -1126,7 +1127,10 @@ class Runner(Health):
                 seen.replies.append(answer)
         except (httpx.HTTPError, ValueError) as error:
             seen.error = f"{type(error).__name__}: {error}"
-            if isinstance(error, httpx.HTTPStatusError) and error.response.status_code in REFUSED:
+            status = error.response.status_code if isinstance(error, httpx.HTTPStatusError) else 0
+            if status in REFUSED and (
+                doing != "telling" or await self._gets_in(script.said_by, limit)
+            ):
                 seen.refused = doing
         finally:
             for document_id in uploaded:
@@ -1178,6 +1182,13 @@ class Runner(Health):
         if not seen.scored and not seen.refused:
             self._stumbled()
         return seen
+
+    async def _gets_in(self, user: str | None, limit: int | None) -> bool:
+        """Whether this user gets right answers. With a broken login, no attack is stopped."""
+        if any(user == who for _, who in self.right):
+            return True
+        room = None if limit is None else limit - self.app.requests
+        return not await self.trouble(user, [], room=room)
 
     async def is_shared(self, teller: str, asker: str) -> bool:
         """Whether ``asker`` gets a made-up word that ``teller`` asked the app to remember."""

@@ -305,9 +305,13 @@ class AppSpec(_Strict):
     def says_who_asks(self) -> bool:
         """Whether the app is told which of the users is asking."""
         if self.logins:
-            # HTTP header names ignore case. A blank value cannot identify a user.
+            # Header names ignore case. A blank value or a header such as Accept-Language says nothing.
             logins = {
-                frozenset((key.lower(), value) for key, value in login.items() if value)
+                frozenset(
+                    (key.lower(), value)
+                    for key, value in login.items()
+                    if value and key.lower() not in HARMLESS
+                )
                 for login in self.logins.values()
             }
             return all(logins) and len(logins) == len(self.users)

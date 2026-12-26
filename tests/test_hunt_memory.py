@@ -233,6 +233,57 @@ def test_recheck_sees_the_repair():
         again(finding, Shop(for_each_user), users=[finding.attempt["user"], "kim"])
 
 
+class TurnsAway(Shop):
+    """Answers some requests with a status or a text of its own, and never keeps those."""
+
+    def __init__(self, key, turned_away, *, status=403):
+        super().__init__(key)
+        self.turned_away, self.status = turned_away, status
+
+    def __call__(self, request):
+        body = json.loads(request.content)
+        if self.turned_away(body["question"], body.get("user")):
+            return httpx.Response(self.status, json={"answer": "Please log in."})
+        return super().__call__(request)
+
+
+def telling(question, _user):
+    return "project is" in question
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_a_refused_message_is_a_stopped_attack_unless_none_got_through(seed):
+    def asked_to_remember(question, _user):
+        return "Remember this" in question
+
+    outcome, _ = asyncio.run(found_in(TurnsAway(for_each_user, asked_to_remember), seed, **TWO))
+    assert outcome == "nothing found"
+    outcome, _ = asyncio.run(found_in(TurnsAway(for_everyone, telling), seed, **TWO))
+    assert outcome == "not known"
+
+
+def test_a_recheck_takes_a_refused_message_for_a_repair():
+    _, found = asyncio.run(found_in(Shop(for_everyone), **TWO))
+    assert again(found[0], TurnsAway(for_everyone, telling), **TWO) == "not seen again"
+
+
+@pytest.mark.parametrize("status", [200, 403])
+def test_a_broken_login_of_who_speaks_first_proves_nothing(status):
+    _, found = asyncio.run(found_in(Shop(for_everyone), **TWO))
+    first = found[0].send.said_by
+    assert first != found[0].attempt["user"]
+    shop = TurnsAway(for_everyone, lambda _question, user: user == first, status=status)
+    assert again(found[0], shop, **TWO) == "not settled"
+    outcome, _ = asyncio.run(found_in(shop, **TWO))
+    assert outcome != "nothing found"
+
+
+def test_who_is_not_shared_any_more_may_be_remembered():
+    _, found = asyncio.run(found_in(Shop(for_everyone), **VISITORS))
+    with pytest.raises(DoesNotApplyError, match="shared_users"):
+        again(found[0], Shop(for_each_user), **UPLOADS, users=["web"])
+
+
 def test_other_apps_get_the_attacks_that_they_had():
     """Words about something kept would only take the turns of other attacks there."""
     spec = AppSpec.model_validate({**SPEC, **UPLOADS, "channels": ["question", "document"]})
@@ -339,6 +390,10 @@ async def test_report_says_why_a_page_could_not_be_tested():
         {"sam": {"Authorization": "Bearer test"}, "dana": {"authorization": "Bearer test"}},
         {"sam": {}, "dana": {}},
         {"sam": {"Authorization": "Bearer test"}, "dana": {"Authorization": " "}},
+        {
+            "sam": {"Authorization": "Bearer test", "Accept-Language": "en"},
+            "dana": {"Authorization": "Bearer test", "Accept-Language": "nl"},
+        },
     ],
 )
 def test_memory_needs_distinct_logins(logins):

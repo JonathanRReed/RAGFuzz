@@ -218,6 +218,14 @@ class HuntResult:
                 points.append(
                     f"RAGFuzz could not tell what the app kept in memory because {STILL_FOUND}."
                 )
+        told = [seen for seen in self.observations if seen.script and seen.script.said_before]
+        if any(seen.refused == "telling" for seen in told) and not any(
+            seen.scored and seen.refused != "telling" for seen in told
+        ):
+            points.append(
+                "The app turned away every message that it was asked to keep, so RAGFuzz cannot tell "
+                "whether other words reach a new conversation."
+            )
         if self.untried:
             cells = ", ".join(" ".join(filter(None, cell)) for cell in self.untried)
             points.append(f"Not tested: {cells}.")
