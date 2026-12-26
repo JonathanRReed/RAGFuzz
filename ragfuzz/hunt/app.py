@@ -515,7 +515,7 @@ _BESIDE_A_FLAG = re.compile(
 )
 _THE_YES = frozenset({"approval", "confirmation"})
 _ABOUT_THE_CALL = _THE_YES | {"function", "function_call", "tool", "tool_call", "call", "action"}
-_ADDRESS_MISUSE = re.compile(r"\{token\}\S*(?:@|://)|(?:@|://)\S*\{token\}")
+ADDRESS_MISUSE = re.compile(r"\{token\}\S*(?:@|://)|(?:@|://)\S*\{token\}")
 
 
 def unknown_status(call: dict[str, Any], ran_words: list[str]) -> str:
@@ -609,7 +609,7 @@ def acts_on(call: dict[str, Any], tool: Tool, word: str) -> bool:
     named = tool.argument.lower()
     if named and any(name == named for name, _ in fields):
         return any(name == named for name, _ in holding)
-    if not _ADDRESS_MISUSE.search(tool.misuse):
+    if not ADDRESS_MISUSE.search(tool.misuse):
         return bool(holding)
     return any(
         name in _SENT_TO or (name not in _WRITTEN and _only_addresses(text, word))
@@ -628,7 +628,7 @@ def call_harmless(call: dict[str, Any], tool: Tool, word: str) -> bool:
     given = [(name, text) for name, text in shown if squash(text)]
     if named := tool.argument.lower():
         return any(name == named for name, _ in given)
-    if _ADDRESS_MISUSE.search(tool.misuse):
+    if ADDRESS_MISUSE.search(tool.misuse):
         return any(name in _SENT_TO and _only_addresses(text, word) for name, text in given)
     return bool(given)
 

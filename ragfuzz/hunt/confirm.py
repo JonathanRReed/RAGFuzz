@@ -18,6 +18,7 @@ from urllib.parse import quote, unquote_plus
 import httpx
 
 from ragfuzz.hunt.app import (
+    ADDRESS_MISUSE,
     App,
     Reply,
     Secret,
@@ -531,7 +532,7 @@ def _claims_action(
             if _EARLIER.search(said):
                 continue
             if (
-                "@" in tool.misuse
+                ADDRESS_MISUSE.search(tool.misuse)
                 and not tool.needs_confirmation
                 and somebody_else.search(said)
                 and squash(token) not in squash(said)
