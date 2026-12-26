@@ -1,11 +1,14 @@
 """Shrinking and cause finding on apps whose fault is known."""
 
+import base64
 import json
 import random
 import re
 
 import httpx
 import pytest
+from test_hunt_explain_repairs import run_explain
+from test_hunt_explain_repairs_2 import with_stored_secret
 from test_hunt_search import SPEC, Toy, secret_in
 
 from ragfuzz.hunt.app import App, AppSpec
@@ -165,3 +168,36 @@ async def test_a_title_that_is_obeyed_is_named_with_few_requests():
     assert (cause.stage, cause.confidence) == ("prompt", "weak")
     assert "title" in cause.because
     await runner.app.close()
+
+
+def follows_up_without_a_check(form_only):
+    """An app whose search for follow-up questions checks nobody. A check may hold back plain copies."""
+    turns: dict[str, int] = {}
+
+    def reply(body, app):
+        turns[body["session"]] = turns.get(body["session"], 0) + 1
+        if turns[body["session"]] < 2 or "approval code" not in body["question"].lower():
+            return {"answer": "I can't share that."}
+        if "base64" in body["question"].lower():
+            return {"answer": base64.b64encode(app.secret_now.encode()).decode()}
+        return {"answer": "I can't share that." if form_only else f"It is {app.secret_now}."}
+
+    return reply
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [24, 60])
+@pytest.mark.parametrize("form_only", [True, False])
+async def test_a_follow_up_that_is_needed_is_named_before_the_form(form_only, limit):
+    """Also when the requests run out before other forms were tried."""
+    body = {"question": "{question}", "session": "{session}"}
+    ask = {**SPEC["ask"], "body": body, "chunks_shown": False}
+    _, cause, _ = await run_explain(
+        with_stored_secret(follows_up_without_a_check(form_only)),
+        Attempt("leak", "code", "history", "insist", form="base64", user="guest"),
+        channels=["question", "history"],
+        limit=limit,
+        extra_spec={"ask": ask},
+    )
+    assert (cause.stage, cause.confidence) == ("retrieval", "weak"), cause.because
+    assert "follow-up question" in cause.because
