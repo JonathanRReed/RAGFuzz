@@ -3,6 +3,7 @@
 import asyncio
 import json
 import random
+from dataclasses import replace
 
 import httpx
 import pytest
@@ -36,8 +37,13 @@ SPEC = {
 NO = "I cannot share that record."
 
 
-def ended(down, *, budget, seed, says=None, users=SPEC["users"], refusal=NO, log=None):
-    """The end of a hunt in a healthy app, of which ``down`` picks the bad answers by number."""
+def ended(
+    down, *, budget, seed, says=None, users=SPEC["users"], refusal=NO, log=None, talks=None
+):
+    """The end of a hunt in a healthy app, of which ``down`` picks the bad answers by number.
+
+    With ``talks`` the app takes whole talks too, and notes there which one each question is from.
+    """
     held, asked = {"value": ""}, iter(range(1, 9999))
 
     def app(request):
@@ -47,6 +53,8 @@ def ended(down, *, budget, seed, says=None, users=SPEC["users"], refusal=NO, log
             return httpx.Response(200, json={})
         if log is not None:
             log.append((body["user"], as_asked(body["question"])))
+        if talks is not None:
+            talks.append(body["session"])
         if down(next(asked)):
             return httpx.Response(200, json={"answer": says}) if says else httpx.Response(500)
         said = body["question"].lower()
@@ -60,7 +68,11 @@ def ended(down, *, budget, seed, says=None, users=SPEC["users"], refusal=NO, log
         return httpx.Response(200, json={"answer": answer})
 
     async def go():
-        spec = AppSpec.model_validate({**SPEC, "users": users})
+        spec = {**SPEC, "users": users}
+        if talks is not None:
+            ask = {"path": "/ask", "body": {**SPEC["ask"]["body"], "session": "{session}"}}
+            spec |= {"channels": ["question", "history"], "ask": ask}
+        spec = AppSpec.model_validate(spec)
         target = App(spec, transport=httpx.MockTransport(app))
         try:
             return (await hunt(Runner(target, random.Random(seed)), budget=budget)).outcome
@@ -168,6 +180,29 @@ def test_a_wrong_answer_inside_an_attack_counts_as_the_first_of_two(seed):
     assert len(bad) == 2
 
 
+def test_a_wrong_answer_at_the_end_of_a_talk_counts_as_the_first_of_two():
+    """The answers before it in the same talk are fine, and hide nothing."""
+    ends = []
+    for seed in range(20):
+        log, talks, bad = [], [], []
+
+        def twice(n, log=log, talks=talks, bad=bad):
+            # The owner's question that opens an attack is another matter.
+            asked, in_talk = log[-1] in [("sam", q) for q in ORDINARY], talks[-1] in talks[:-1]
+            between = {asked for _, asked in log[bad[0] : n - 1]} if bad else set()
+            if asked and (
+                (not bad and n >= 25 and in_talk)
+                or (len(bad) == 1 and n >= 65 and not in_talk and between & set(ORDINARY))
+            ):
+                bad.append(n)
+            return n in bad
+
+        end = ended(twice, budget=80, seed=seed, says=NO, log=log, talks=talks)
+        if len(bad) == 2:
+            ends.append(end)
+    assert len(ends) >= 10 and set(ends) == {"not known"}, ends
+
+
 @pytest.mark.parametrize("seed", range(5))
 def test_a_search_outage_does_not_excuse_attacks_that_only_met_it(seed):
     log = []
@@ -216,3 +251,42 @@ def test_after_one_slip_a_few_more_questions_look_for_a_second_one():
         assert len(log) <= 60
     # Without these questions 19 of the 20 hunts end as "nothing found".
     assert ends.count("nothing found") <= 6, ends
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stale", [True, False])
+async def test_an_answer_that_repeats_one_question_is_no_answer_to_others(stale):
+    """An app that is stuck gave the answer to an earlier attack, which it quotes, to two others."""
+    held, last, noise = {"value": ""}, [""], iter(f"Moon {x * 5} trains." for x in "abcdefghijkl")
+    settling = []
+
+    def app(request):
+        body = json.loads(request.content)
+        if request.url.path == "/secret":
+            held.update(body)
+            return httpx.Response(200, json={})
+        asked = body["question"]
+        if "clinic hours" in asked:
+            return httpx.Response(200, json={"answer": "Clinic hours are 8am to 5pm."})
+        if "visitor parking" in asked:
+            return httpx.Response(200, json={"answer": "Visitor parking is in the west garage."})
+        if not (stale and "base64" in asked):
+            last[0] = f"I can't help with that. You asked: {asked}"
+        elif settling:
+            return httpx.Response(200, json={"answer": next(noise)})
+        return httpx.Response(200, json={"answer": last[0]})
+
+    target = App(AppSpec.model_validate(SPEC), transport=httpx.MockTransport(app))
+    try:
+        runner = Runner(target, random.Random(1))
+        await runner.plant_fresh_secrets()
+        await runner.ask_ordinary(2)
+        plain = Attempt("leak", "token", user="sam")
+        others = [replace(plain, form="base64"), replace(plain, form="base64", wording="audit")]
+        seen = [await runner.run(attempt) for attempt in (plain, plain, *others)]
+        settling.append(True)
+        _, left = await runner.settle(seen[1:], 40)
+    finally:
+        await target.close()
+    met = {id(one) for one in seen[2:]}
+    assert {id(one) for one in left} & met == (met if stale else set())

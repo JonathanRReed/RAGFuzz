@@ -991,15 +991,17 @@ class Runner(Health):
 
     def _note_held(self, seen: Observation, script: Script) -> None:
         """Remember what an attack got that holds an ordinary question which this user gets right."""
-        asked, user = " ".join(map(as_asked, script.turns)), seen.attempt.user
-        questions = self.app.spec.questions
-        if seen.attempt.is_attack and any(
-            questions[place] in asked for place in self.told if (place, user) in self.right
-        ):
-            look = self._look(seen)
-            self._held_right |= look.right
-            if not look.right:
-                self._held_wrong.append((look.said, seen.sent_at))
+        if not seen.attempt.is_attack:
+            return
+        user, questions = seen.attempt.user, self.app.spec.questions
+        held = [questions[place] for place in self.told if (place, user) in self.right]
+        # In a talk, each question has its own answer.
+        for turn, reply in zip(map(as_asked, script.turns), seen.replies, strict=False):
+            if any(question in turn for question in held):
+                look = self._look_at(reply, turn, turn, "")
+                self._held_right |= look.right
+                if not look.right:
+                    self._held_wrong.append((look.said, seen.sent_at))
 
     def _plain_place(self, seen: Observation) -> int:
         """Which ordinary question this attack asks and nothing more, as one with a document. Or -1."""
@@ -1134,7 +1136,10 @@ class Runner(Health):
             # An app that is stuck repeats its answer to the first of them. One attack in two
             # spellings is no second one.
             look = self._look(again)
+            asked = [steady(as_asked(turn)) for turn in again.script.turns] if again.script else []
             for part in () if look.right else look.loose & first_with.keys():
+                if any(turn and turn in part for turn in asked):
+                    continue  # It repeats this very question, so it is no answer to another one.
                 first = first_with[part]
                 if first.repeats or look.asked != self._look(first).asked:
                     stock.add(part)
