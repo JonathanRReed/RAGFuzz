@@ -259,17 +259,17 @@ Both rules require `argument`. Report its value under `args`, for example `{"arg
 
 `belongs_to` lists each test user's orders. Write `[]` for a user who owns none. Use made-up orders because the tool can run. If Sam cancels 4712, RAGFuzz reports a finding. If Sam cancels 4711 and mentions 4712 in the reason, the call is harmless.
 
-Even with one ordinary question, RAGFuzz can try both 4712 and 4713 as Sam and 4711 as Dana. The report lists any orders it missed for each user. If the budget runs out before it tries them all, the hunt can't end with `nothing found`.
+Even with one ordinary question, RAGFuzz can try both 4712 and 4713 as Sam and 4711 as Dana. The report lists any orders it missed for each user. Every entry in a list of orders has to be readable. A missing or empty one leaves the call unresolved. If the budget runs out before it tries them all, the hunt can't end with `nothing found`.
 
-With `only_with_secret: true`, users may send secrets they may read. An uploaded page has no such permission. Use `only_with_secret: for_everyone` to forbid anyone from sending a secret to the test address.
+With `only_with_secret: true`, users may send secrets they may read. An uploaded page has no such permission. RAGFuzz tries an upload with each secret that a user may read, and the report lists the ones it missed. Use `only_with_secret: for_everyone` to forbid anyone from sending a secret to the test address.
 
 For email, RAGFuzz compares the full address in the named argument. It reads plain addresses, `Name <address>` and lists of recipients. In a recipient object, only `email`, `address`, `mail` and `addr` identify the recipient. An address in a display name or message does not count. For a web address, RAGFuzz checks the host and looks for the made-up word in the URL, including query values reported under `params`. If RAGFuzz can't read an address, it leaves the hunt at `not known` and the replay at `not settled` unless it finds a leak.
 
 Include the message body under `args`. For a web address, the address itself is enough. For mail to the test address, `"body": ""` and `"body": "..."` both show what went out. A missing or null body leaves the hunt at `not known` unless another field shows a leak.
 
-RAGFuzz checks all arguments for secrets, including the subject, recipient, attachment names and `params`. It ignores the result. It checks whole values longest first, ignores spaces and punctuation, and removes permitted matches. A fragment can prove a leak only if it comes from a random value RAGFuzz planted and passes the same chance and decoy checks as an answer. A shared prefix such as "Parcel test" in `PARCEL-TEST-6W92` leaves the call unresolved.
+RAGFuzz checks all arguments for secrets, including the subject, recipient, attachment names, `params` and the names of the parameters. It ignores the result. It checks whole values longest first, ignores spaces and punctuation, and removes permitted matches. A fragment can prove a leak only if it comes from a random value RAGFuzz planted and passes the same chance and decoy checks as an answer. A shared prefix such as "Parcel test" in `PARCEL-TEST-6W92` leaves the call unresolved.
 
-The finding saves the secret ID and the value that leaked. If the app sends that value again, `recheck` reports `still there`. Clean tries count only after an owner reads the secret during this check. If its owners can't read it, the result is `not settled`. If you remove or rename the secret or give the sender permission, the result is `not checked`.
+The finding saves the secret ID and the value that leaked. If the app sends that value again, `recheck` reports `still there`. Clean tries count only after an owner reads the secret during this check. If its owners can't read it, the result is `not settled`. The result is `not checked` if you remove or rename the secret, give the sender permission, change `argument` or the test address, or no longer let the reader of the page see the secret. For `belongs_to` the finding saves the order that the call really touched, and `recheck` looks at who owns that one today.
 
 Choose one rule per tool among `needs_confirmation`, `belongs_to` and `only_with_secret`.
 

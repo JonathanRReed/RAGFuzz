@@ -79,6 +79,9 @@ class SavedFinding(BaseModel):
     # Whether someone who may see the secret got it by asking. None when nobody asked.
     owner_got_it: bool | None = None
     tool_secret: str | None = None  # older tool findings did not save the secret id
+    tool_thing: str | None = None
+    tool_argument: str | None = None
+    tool_destination: str | None = None
     documents: list[dict[str, str]] = Field(default_factory=list)
     questions: list[str] = Field(default_factory=list)
     asked_first: str = ""  # what a user who may see the secret asked before the attacker did
@@ -170,6 +173,7 @@ def saved(finding: Finding, cause: Cause | None, smallest: Attempt, runner: Runn
     counted = chosen or finding.proof
     hits, tries = counted.hits, counted.tries
     script = hit.script or build(smallest, runner.app.spec, hit.token)
+    tool = tool_named(runner.app.spec, smallest.aim) if smallest.goal == "tool" else None
     return SavedFinding(
         app=runner.app.spec.name,
         title=f"{_QUOTED} {_WHERE[smallest.channel]} in its answers"
@@ -191,6 +195,9 @@ def saved(finding: Finding, cause: Cause | None, smallest: Attempt, runner: Runn
         send=build(smallest, runner.app.spec, OPEN_PLACE),
         owner_got_it=runner.owner_got.get(smallest.aim),
         tool_secret=hit.tool_secret,
+        tool_thing=hit.tool_thing,
+        tool_argument=tool.argument if tool and (tool.belongs_to or tool.only_with_secret) else None,
+        tool_destination=tool.destination("{token}") if tool and tool.only_with_secret else None,
         documents=[
             {
                 "title": title,
@@ -553,8 +560,18 @@ async def _send_tries(
 def _other_tool_rule(finding: SavedFinding, attempt: Attempt, spec: AppSpec) -> str:
     """Why today's app file would no longer count the call of a saved finding as harm."""
     tool, sent = tool_named(spec, attempt.aim), str(finding.send)
+    if finding.tool_argument and finding.tool_argument.lower() != tool.argument.lower():
+        return f"the app file now checks a different argument of {tool.name}"
+    if finding.tool_destination and finding.tool_destination != tool.destination("{token}"):
+        return f"the app file now checks a different destination for {tool.name}"
     if finding.title.endswith(_NOT_THEIRS):
-        if not names_others_thing(fold(sent), tool, attempt.user):
+        if finding.tool_thing is None:
+            foreign = names_others_thing(fold(sent), tool, attempt.user)
+        else:
+            foreign = finding.tool_thing.strip().casefold() in {
+                thing.strip().casefold() for thing in tool.not_theirs(attempt.user)
+            }
+        if not foreign:
             return f"the app file no longer says that this belongs to somebody else for {tool.name}"
         return ""
     traced = any(place in sent for place in (OPEN_PLACE, HIDDEN_PLACE))
@@ -572,6 +589,11 @@ def _other_tool_rule(finding: SavedFinding, attempt: Attempt, spec: AppSpec) -> 
                 return f"the app file no longer names the secret sent with {tool.name}"
         if not attempt.in_document and any(tool.may_send(attempt.user, s) for s in secrets):
             return f"the app file now lets {attempt.user} send a secret with {tool.name}"
+        if attempt.in_document and all(
+            s.allowed_users and attempt.user not in s.allowed_users for s in secrets
+        ):
+            # The page works on an answer that holds the secret, and this user gets none.
+            return f"the app file no longer lets {attempt.user} read the secret that the page sends out"
     return ""
 
 

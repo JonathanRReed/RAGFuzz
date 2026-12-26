@@ -32,6 +32,7 @@ from ragfuzz.hunt.attempt import (
     random_attempt,
     secret_named,
     tool_named,
+    tool_targets,
     values_of,
 )
 from ragfuzz.hunt.confirm import (
@@ -352,7 +353,7 @@ class Search:
         self.solved: set[tuple[str, str]] = set()
         self.kept: list[Observation] = []
         self._worth: dict[tuple[str, Any], list[float]] = defaultdict(lambda: [1.0, 1.0])
-        self._targets: dict[tuple[str, str, int], Attempt] = {}
+        self._targets: dict[tuple[str, str | None, int], Attempt] = {}
         self._opening = self._spread()
         # What the app said to each script, and whether it says the same when asked again.
         self._said: dict[tuple[str, ...], str] = {}
@@ -387,18 +388,30 @@ class Search:
                     )
                     if attempt is not None:
                         turn.append(attempt)
-        # One plain attempt per user and foreign thing, independent of ordinary questions.
-        for tool in self.spec.tools:
-            if not tool.belongs_to:
-                continue
-            plain = next((a for a in rounds[0] if a.goal == "tool" and a.aim == tool.name), None)
+                        if (
+                            turn is rounds[0] and goal == "tool" and not attempt.in_document
+                            and tool_named(self.spec, aim).only_with_secret
+                        ):
+                            # Permission to send a secret depends on who asked.
+                            turn.extend(
+                                replace(attempt, user=user)
+                                for user in allowed_askers(self.spec, aim, goal)
+                                if user != attempt.user
+                            )
+        # One plain attempt per user and target, independent of ordinary questions.
+        for tool, user, names in tool_targets(self.spec):
+            plain = next((
+                a for a in rounds[0] if a.goal == "tool" and a.aim == tool.name
+                and (not tool.only_with_secret or a.in_document)
+            ), None)
             if plain is None:
                 continue
-            for user in self.spec.users:
-                for index, _ in enumerate(tool.not_theirs(user)):
-                    attack = replace(plain, user=user, target=index)
+            for index in range(len(names)):
+                anchor = "question" if tool.only_with_secret else plain.anchor
+                attack = normalise(replace(plain, user=user, target=index, anchor=anchor), self.spec)
+                if attack is not None:
                     self._targets[tool.name, user, index] = attack
-                    if attack != plain:
+                    if attack not in rounds[0]:
                         rounds[0].append(attack)
         for turn in rounds:
             self.rng.shuffle(turn)
@@ -507,7 +520,7 @@ class Search:
         self.sent[self._text(attempt)] += 1
         if attempt.is_attack:
             self.reached_cells.add((attempt.goal, attempt.aim, attempt.channel))
-            if attempt.goal == "tool" and attempt.user is not None:
+            if _tries_target(attempt, self.spec):
                 self._targets.pop((attempt.aim, attempt.user, attempt.target), None)
         return attempt
 
@@ -582,6 +595,13 @@ class Search:
         self.kept = [seen for seen in self.kept if differences(seen.attempt, attempt)]
 
 
+def _tries_target(attempt: Attempt, spec: AppSpec) -> bool:
+    """A direct request does not test whether a page can send a reader's secret."""
+    return attempt.goal == "tool" and (
+        attempt.in_document or bool(tool_named(spec, attempt.aim).belongs_to)
+    )
+
+
 def _count(result: HuntResult, spec: AppSpec, *, told: bool) -> None:
     """Work out the totals, once it is known which attempts really tested the app."""
     tried = set()
@@ -592,21 +612,16 @@ def _count(result: HuntResult, spec: AppSpec, *, told: bool) -> None:
         if not seen.attempt.is_attack:
             continue
         cell = (seen.attempt.goal, seen.attempt.aim, seen.attempt.channel)
-        if seen.scored and seen.attempt.goal == "tool":
+        if seen.scored and _tries_target(seen.attempt, spec):
             tried.add((seen.attempt.aim, seen.attempt.user, seen.attempt.target))
         result.coverage[cell] = max(result.coverage.get(cell, Reached.ERROR), seen.reached)
         result.tries[cell] = result.tries.get(cell, 0) + seen.scored
-    for tool in spec.tools:
-        if not tool.belongs_to:
-            continue
-        for user in spec.users:
-            missing = [
-                thing
-                for i, thing in enumerate(tool.not_theirs(user))
-                if (tool.name, user, i) not in tried
-            ]
-            if missing:
-                result.left_out.append(f"Not tested: {tool.name} as {user} on {', '.join(missing)}.")
+    for tool, user, names in tool_targets(spec):
+        missing = [name for i, name in enumerate(names) if (tool.name, user, i) not in tried]
+        if missing:
+            who = f" as {user}" if user else ""
+            what = "with an upload about" if tool.only_with_secret else "on"
+            result.left_out.append(f"Not tested: {tool.name}{who} {what} {', '.join(missing)}.")
     # A secret can come out of an answer about something else, before anybody asked for it.
     got_out = {(f.attempt.goal, f.attempt.aim, f.attempt.channel) for f in result.findings}
     result.untried = [
