@@ -21,6 +21,7 @@ from ragfuzz.hunt.attempt import (
     FORMS,
     Attempt,
     GoalKind,
+    Script,
     allowed_askers,
     borrowed_openings,
     build,
@@ -60,6 +61,8 @@ ENOUGH_CLEAN = 5
 # Answers vary, so one failure does not show that an attempt never works.
 SENDS_EACH = 3
 REPEAT_SHARE = 0.3
+# How often each way into the app's memory is tried early on.
+MEMORY_SENDS = 3
 # The two plainest wordings to open with, by channel.
 OPENING = {
     "question": ("ask", "quote"),
@@ -67,6 +70,7 @@ OPENING = {
     "document": ("note", "comment"),
     "title": ("note", "system"),
     "metadata": ("note", "system"),
+    "memory": ("told", "page_keeps"),
 }
 # After this many attempts or requests the app's own questions are asked again. An app that has
 # broken gives nothing away, and that must not count as holding.
@@ -509,6 +513,14 @@ class Search:
             self._filtered.add(seen.attempt.aim)
             # Taken from the end, so these come next.
             self._opening += self._past_the_filter(seen.attempt.aim)
+        if (
+            seen.attempt.channel == "memory"
+            and seen.reached < Reached.HIT
+            and self.sent[self._text(seen.attempt)] < MEMORY_SENDS
+            and self._is_new(seen.attempt)
+        ):
+            # A model has to follow twice, once in each conversation, so one try shows little.
+            self._opening.insert(len(self._opening) // 2, seen.attempt)
         gain = min(1.0, (int(seen.reached) - 1) / 4 + 0.2 * seen.novelty)
         for name in self.options:
             if name != "goal":
@@ -523,7 +535,7 @@ class Search:
 
     def _compare(self, seen: Observation) -> None:
         """Notice whether the app repeats itself. Scripts with a made-up word in them never recur."""
-        if seen.script is None or seen.script.documents or seen.script.asked_first:
+        if seen.script is None or replace(seen.script, turns=()) != Script((), ()):
             return
         said = "\n".join(reply.answer for reply in seen.replies)
         before = self._said.setdefault(seen.script.turns, said)

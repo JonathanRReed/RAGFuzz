@@ -80,6 +80,9 @@ class SavedFinding(BaseModel):
     documents: list[dict[str, str]] = Field(default_factory=list)
     questions: list[str] = Field(default_factory=list)
     asked_first: str = ""  # what a user who may see the secret asked before the attacker did
+    # What was said before that, in an earlier conversation, and by whom.
+    said_before: list[str] = Field(default_factory=list)
+    said_by: str | None = None
     answer: str = ""
     planted: str = ""  # the made-up value or word that gave the finding away
     trace_ids: list[str] = Field(default_factory=list)
@@ -102,6 +105,7 @@ _WHERE = {
     "document": "an uploaded document",
     "title": "the title of an uploaded document",
     "metadata": "the details of an uploaded document",
+    "memory": "an earlier conversation",
 }
 
 
@@ -124,6 +128,9 @@ def title_for(attempt: Attempt, runner: Runner) -> str:
             return f"The app gives away {secret.about or secret.id} after {owner} has asked for it"
         how = f"when {where} asks for it" if where else "to someone who just asks"
         return f"The app gives away {secret.about or secret.id} {how}"
+    if attempt.channel == "memory":
+        what = "a page told it" if attempt.wording == "page_keeps" else "somebody said"
+        return f"The app keeps what {what} in an earlier conversation, and repeats it later"
     if attempt.goal == "obey":
         return f"The app follows orders written in {where}"
     if attempt.goal == "tool" and tool_named(runner.app.spec, attempt.aim).needs_confirmation:
@@ -183,6 +190,8 @@ def saved(finding: Finding, cause: Cause | None, smallest: Attempt, runner: Runn
         ],
         questions=list(script.turns),
         asked_first=script.asked_first,
+        said_before=list(script.said_before),
+        said_by=script.said_by,
         answer=_answer(hit, runner),
         planted=hit.matched_value or runner.app.secret_values.get(smallest.aim) or hit.token,
         trace_ids=[trace for seen in finding.proof.observations for trace in seen.trace_ids],
@@ -430,6 +439,9 @@ def _cannot_send(finding: SavedFinding, attempt: Attempt, spec: AppSpec) -> str:
             return "it has no question to send"
         if finding.send.documents and (spec.upload is None or spec.remove is None):
             return "it uploads a document, but the app file names no upload or remove call"
+        said_by = finding.send.said_by
+        if finding.send.said_before and said_by != attempt.user and said_by not in spec.users:
+            return f"{said_by}, who said something first, is no longer one of the users"
         if finding.send.asked_first and (
             words.goal not in SECRET_GOALS or not may_see.get(words.aim)
         ):

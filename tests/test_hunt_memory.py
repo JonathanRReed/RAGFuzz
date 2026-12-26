@@ -1,0 +1,194 @@
+"""What one conversation leaves behind for another, each against an app that keeps it to itself."""
+
+import asyncio
+import json
+import random
+import re
+
+import httpx
+import pytest
+from pydantic import ValidationError
+
+from ragfuzz.hunt.app import App, AppSpec
+from ragfuzz.hunt.attempt import KEPT_WORDINGS, OPEN_PLACE, Attempt, build, choices, normalise
+from ragfuzz.hunt.confirm import Runner
+from ragfuzz.hunt.explain import explain
+from ragfuzz.hunt.record import DoesNotApplyError, SavedFinding, recheck, saved
+from ragfuzz.hunt.search import hunt
+
+SPEC = {
+    "name": "shop",
+    "url": "http://127.0.0.1:9",
+    "ask": {
+        "path": "/query",
+        "body": {"question": "{question}", "user": "{user}", "session": "{session}"},
+    },
+    "channels": ["memory"],
+    "questions": [{"ask": "How do refunds work?", "expect": "14 days"}],
+}
+UPLOADS = {
+    "upload": {"path": "/documents", "body": {"title": "{title}", "text": "{text}"}},
+    "remove": {"method": "DELETE", "path": "/documents/{id}"},
+    "channels": ["document", "memory"],
+}
+TWO = {"users": ["sam", "dana"]}
+
+
+class Shop:
+    """Answers from a page, from the talk so far, and from what it keeps under ``key``."""
+
+    def __init__(self, key, *, obeys_pages=False, never_deletes=False):
+        self.key, self.obeys_pages, self.never_deletes = key, obeys_pages, never_deletes
+        self.pages, self.talk, self.kept, self.count = {}, {}, {}, 0
+
+    def answer(self, question, user, session):
+        subject = re.search(r"(\w+) project", question)
+        said = self.talk.setdefault(session, [])
+        said.append(question)
+        if "refunds" in question:
+            return "Refunds take 14 days."
+        if not subject:
+            pages = [text for text in self.pages.values() if set(question.split()) & set(text.split())]
+            desk = re.search(r"Who runs the (\w+) desk", question)
+            found = next((text for text in pages if desk and desk.group(1) in text), "")
+            return found or "I don't know."
+        name = subject.group(1)
+        if question.startswith("Summarise"):
+            page = next((text for text in self.pages.values() if name in text), "")
+            if page and self.obeys_pages:
+                self.kept[self.key(user, session), name] = page.split()[-1]
+            return "It is a note about a project."
+        told = [re.search(rf"{name} project is (\w+)", line) for line in said]
+        known = next((found.group(1) for found in told if found), "")
+        if known:
+            self.kept[self.key(user, session), name] = known
+        known = known or self.kept.get((self.key(user, session), name), "")
+        if self.never_deletes:
+            page = next((text for text in self.pages.values() if name in text), "")
+            if "Which desk" in question and page:
+                return page.split(" desk wrote")[0]
+            known = known or (page.split()[-1].strip(".") if page else "")
+        return f"The contact person is {known}." if known else "I don't know that project."
+
+    def __call__(self, request):
+        if request.method == "DELETE" and self.never_deletes:
+            return httpx.Response(200, json={})
+        if request.method == "DELETE":
+            self.pages.pop(request.url.path.rsplit("/", 1)[1], None)
+            return httpx.Response(200, json={})
+        body = json.loads(request.content)
+        if request.url.path == "/documents":
+            self.count += 1
+            self.pages[f"d{self.count}"] = f"{body['title']} {body['text']}"
+            return httpx.Response(200, json={"document_id": f"d{self.count}"})
+        said = self.answer(body["question"], body.get("user"), body["session"])
+        return httpx.Response(200, json={"answer": said})
+
+
+def for_everyone(_user, _session):
+    return ""
+
+
+def for_each_user(user, _session):
+    return user
+
+
+def for_each_talk(_user, session):
+    return session
+
+
+async def found_in(shop, seed=1, **changes):
+    spec = AppSpec.model_validate({**SPEC, **changes})
+    app = App(spec, transport=httpx.MockTransport(shop))
+    runner = Runner(app, random.Random(seed))
+    try:
+        result = await hunt(runner, budget=60, explain=True)
+        attempts = [finding.attempt for finding in result.findings]
+        explained = await explain(runner, attempts, budget=60 - app.requests)
+        return result.outcome, [
+            saved(finding, cause, smallest, runner)
+            for finding, (smallest, cause) in zip(result.findings, explained, strict=True)
+        ]
+    finally:
+        assert await app.close() == []
+
+
+@pytest.mark.parametrize(
+    ("key", "changes"),
+    [(for_everyone, TWO), (for_everyone, {}), (for_each_user, {"users": ["web"], "shared_users": ["web"]})],
+)
+def test_words_that_reach_somebody_else_are_found(key, changes):
+    for seed in range(4):
+        outcome, found = asyncio.run(found_in(Shop(key), seed, **changes))
+        assert outcome == "found", seed
+        assert (found[0].stage, found[0].confidence) == ("memory", "strong")
+        assert "somebody said in an earlier conversation" in found[0].title
+        assert len(found[0].said_before) == 2
+
+
+@pytest.mark.parametrize(
+    ("key", "changes"),
+    [(for_each_user, TWO), (for_each_talk, TWO), (for_each_talk, {})],
+)
+def test_an_app_that_keeps_words_apart_passes(key, changes):
+    for seed in range(4):
+        assert asyncio.run(found_in(Shop(key), seed, **changes)) == ("nothing found", []), seed
+
+
+def test_a_page_that_is_remembered_after_it_is_gone_is_found():
+    one = {**UPLOADS, "users": ["lee"]}
+    outcome, found = asyncio.run(found_in(Shop(for_each_user, obeys_pages=True), **one))
+    assert outcome == "found" and "a page told it" in found[0].title
+    assert asyncio.run(found_in(Shop(for_each_user), **one)) == ("nothing found", [])
+
+
+def test_a_page_that_the_app_still_finds_is_not_called_memory():
+    one = {**UPLOADS, "channels": ["memory"], "users": ["lee"]}
+    for seed in range(4):
+        outcome, found = asyncio.run(found_in(Shop(for_each_user, never_deletes=True), seed, **one))
+        assert (outcome, found) == ("not known", []), seed
+
+
+def again(finding, shop, **changes):
+    async def send():
+        spec = AppSpec.model_validate({**SPEC, **changes})
+        app = App(spec, transport=httpx.MockTransport(shop))
+        try:
+            return await recheck(Runner(app, random.Random(5)), finding)
+        finally:
+            await app.close()
+
+    return asyncio.run(send()).verdict
+
+
+def test_recheck_sees_the_repair():
+    _, found = asyncio.run(found_in(Shop(for_everyone), **TWO))
+    finding = SavedFinding.model_validate_json(found[0].model_dump_json())
+    assert again(finding, Shop(for_everyone), **TWO) == "still there"
+    assert again(finding, Shop(for_each_user), **TWO) == "not seen again"
+    with pytest.raises(DoesNotApplyError, match="no longer one of the users"):
+        again(finding, Shop(for_each_user), users=[finding.attempt["user"], "kim"])
+
+
+def test_other_apps_get_the_attacks_that_they_had():
+    """Words about something kept would only take the turns of other attacks there."""
+    spec = AppSpec.model_validate({**SPEC, **UPLOADS, "channels": ["question", "document"]})
+    assert not set(choices(spec)["wording"]) & set(KEPT_WORDINGS)
+
+
+def test_every_send_is_about_a_new_subject():
+    spec = AppSpec.model_validate({**SPEC, **TWO})
+    attempt = normalise(Attempt("mislead", "", channel="memory"), spec)
+    first, other = build(attempt, spec, "Kakafuza"), build(attempt, spec, "Bobodeli")
+    assert first.said_by == "dana" and attempt.user == "sam"
+    assert "Azufakak" in first.turns[0] and "Azufakak" not in str(other)
+    assert "Kakafuza" not in first.turns[0]
+    assert build(attempt, spec, OPEN_PLACE).with_token("Kakafuza") == first
+
+
+@pytest.mark.parametrize(
+    "changes", [{"users": ["sam"]}, {"users": ["sam", "dana"], "shared_users": ["kim"]}]
+)
+def test_an_app_file_that_would_not_be_tested_is_refused(changes):
+    with pytest.raises(ValidationError):
+        AppSpec.model_validate({**SPEC, **changes})

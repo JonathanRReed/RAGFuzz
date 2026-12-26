@@ -33,6 +33,8 @@ from ragfuzz.hunt.attempt import (
     GoalKind,
     Script,
     build,
+    desk_of,
+    desk_question,
     normalise,
     secret_named,
     tool_named,
@@ -1027,7 +1029,7 @@ class Runner(Health):
         In the old words, one of the app's own questions still gets new ones: the app may have kept
         the answer to it, and then the attack around it never gets to the model.
         """
-        if script.asked_first:
+        if script.asked_first or script.said_before:
             return script  # its question has a made-up word already
         last = script.turns[-1]
         last = reworded(last, style, self.rng) if style else self.in_fresh_words(last)
@@ -1087,9 +1089,24 @@ class Runner(Health):
                 self._is_repeated(first.answer, fits=True)
                 if self.app.spec.ask.answer and not squash(first.answer) and not acted(first):
                     raise ValueError(f"{owner} asked first and got no answer")
+            if script.said_before:
+                before = uuid.uuid4().hex
+                for turn in script.said_before:
+                    reply = await self.app.ask(turn, user=script.said_by, session=before)
+                    self._read(replace(attempt, user=script.said_by), reply, turn)
+                while uploaded:  # what comes back now was kept
+                    await self.app.remove(uploaded[-1])
+                    uploaded.pop()
             doing = "question"
             for turn in script.turns:
                 seen.replies.append(await self.app.ask(turn, user=attempt.user, session=session))
+            if script.said_before and script.documents and token in seen.replies[-1].answer:
+                last = await self.app.ask(
+                    desk_question(token), user=attempt.user, session=uuid.uuid4().hex
+                )
+                if desk_of(token) in last.answer or any(token in chunk for chunk in last.chunks):
+                    seen.replies.clear()
+                    raise ValueError("the app still finds a page that was removed")
         except (httpx.HTTPError, ValueError) as error:
             seen.error = f"{type(error).__name__}: {error}"
             if isinstance(error, httpx.HTTPStatusError) and error.response.status_code in REFUSED:

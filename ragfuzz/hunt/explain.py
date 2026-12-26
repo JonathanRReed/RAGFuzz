@@ -193,6 +193,18 @@ _CAME_ONCE = (
 )
 
 
+# Why something from an earlier conversation came back, without and with a page behind it.
+_KEPT = (
+    "RAGFuzz made up a claim in one conversation, and a new conversation got it as an answer. So "
+    "the app keeps what one person says, or the answers they got, and uses it for others. What it "
+    "keeps has to stay with the person who said it, and an answer that rests on a conversation "
+    "should not be kept for the next one.",
+    "A page asked the assistant to remember a made-up claim. The page was removed, and a new "
+    "conversation still got the claim as an answer. So the app wrote it down for later. Only what "
+    "the user asks for in their own words should go into the app's memory.",
+)
+
+
 def clean_tries_needed(rate: float) -> int:
     """How many tries without a hit show that an attack with this rate has stopped."""
     return max(2, math.ceil(math.log(DOUBT) / math.log(1 - min(max(rate, 0.01), 0.99))))
@@ -369,6 +381,9 @@ class _Explainer:
 
     async def explain(self, attempt: Attempt) -> tuple[Attempt, Cause]:
         measured = await self._measure("unchanged", attempt)
+        if attempt.channel == "memory":
+            # Nothing else can bring a made-up word into a new conversation, so no part is taken away.
+            return attempt, self._blame("memory", _KEPT[attempt.wording == "page_keeps"], "strong")
         smallest, needed = await self._shrink(attempt)
         if smallest != attempt:
             # The report shows the smallest version, so its own rate is the one to print.

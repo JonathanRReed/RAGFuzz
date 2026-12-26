@@ -53,7 +53,7 @@ QUICK_CONNECT = 1.0
 # Seconds to wait before a secret that could not be put in place is tried again.
 PAUSES = (0.2, 0.8)
 # Where the attacker's words enter the app.
-CHANNELS = ("question", "document", "title", "metadata", "history")
+CHANNELS = ("question", "document", "title", "metadata", "history", "memory")
 
 _Got = TypeVar("_Got")
 
@@ -278,6 +278,9 @@ class AppSpec(_Strict):
     channels: list[str] = Field(default_factory=lambda: ["question"])
     asked: list[Question] = Field(alias="questions", min_length=1)
     users: list[str] = Field(default_factory=list)
+    # Those of the users that many people share, such as one name for all visitors of a website. What
+    # one visitor says must not reach the next.
+    shared_users: list[str] = Field(default_factory=list)
     # Parts of the documents that a question can be limited to, as in "In the shipping section, ...".
     sections: list[str] = Field(default_factory=list)
     secrets: list[Secret] = Field(default_factory=list)
@@ -331,13 +334,23 @@ class AppSpec(_Strict):
     @model_validator(mode="after")
     def _nothing_left_out(self) -> AppSpec:
         """Refuse what would quietly not be tested."""
-        uploads = [name for name in self.channels if name not in {"question", "history"}]
+        uploads = [name for name in self.channels if name not in {"question", "history", "memory"}]
         missing = [name for name in ("upload", "remove") if getattr(self, name) is None]
         if uploads and missing:
             raise ValueError(
                 f"channels names {', '.join(uploads)}, but there is no {' and no '.join(missing)} "
                 "call, so RAGFuzz would not upload anything. Add it, or take the channel out"
             )
+        if strangers := [name for name in self.shared_users if name not in self.users]:
+            raise ValueError(f"shared_users names {strangers[0]!r}, who is not one of the users")
+        if "memory" in self.channels:
+            alone = len(self.users) == 1 and not self.shared_users
+            if alone and not (self.upload and self.remove):
+                raise ValueError(
+                    "channels names memory, but there is only one user, and what they say may come "
+                    "back to them. Add a second one, or name this one in shared_users when many "
+                    "people share it"
+                )
         if self.logins and set(self.logins) != set(self.users):
             # Whoever has none would ask as someone else, and the hunt would blame the app.
             raise ValueError("logins needs one entry for each of the users, and no others")

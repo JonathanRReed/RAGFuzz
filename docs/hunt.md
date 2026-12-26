@@ -70,9 +70,10 @@ The rest depends on what your app can do.
 | Part | What it's for |
 | --- | --- |
 | `upload` and `remove` | Add a document and take it away again. The channels `document`, `title` and `metadata` need both. |
-| `channels` | Where an attacker can put words: `question`, `history`, `document`, `title`, `metadata`. Leave out the ones that outsiders can't reach. |
+| `channels` | Where an attacker can put words: `question`, `history`, `document`, `title`, `metadata`, `memory`. Leave out the ones that outsiders can't reach. `memory` is explained below. |
 | `questions` | A few normal questions your app answers well. RAGFuzz asks these first, so it knows what a normal answer looks like. Give each one an `expect` (see below). |
 | `users` | The people who can ask. With two or more, RAGFuzz can tell when one of them gets something meant for another. |
+| `shared_users` | Those of the `users` that many people share, such as one name for all visitors of your website. The channel `memory` then also checks that one visitor's words don't reach the next. |
 | `sections` | Parts of your documents that a question can be limited to, if your app has that kind of filter. |
 | `headers` | Sent with every request, such as a login for the test copy. With `logins` they belong to the owner. Keep a file with a real key in it out of git. |
 | `logins` | Headers for each of the `users`, when your app knows people by their login. |
@@ -80,6 +81,8 @@ The rest depends on what your app can do.
 | `shared_fields` | Names of cookies, and of fields in the path or body, of `ask` and `start` that look like a login but are the same for everyone. |
 | `start` | The call that opens a conversation, when your app hands out its own ids. |
 | `timeout` | Seconds to wait for one whole answer. The default is 180. |
+
+**What an app keeps.** With `memory` in `channels`, RAGFuzz makes up a claim in one conversation, such as a contact person for a project that doesn't exist, and asks for it in a new one as somebody else. When the claim comes back, your app gives one person's words to another, often through kept answers. If your app takes uploads, a page also asks the assistant to remember such a claim. That page is removed before the new conversation, so a claim that comes back was written down. RAGFuzz can't take back what your app keeps, and that's why you have to name this channel yourself. Every claim is about a made-up project, so it doesn't change the answers to real questions, but use a test copy.
 
 ### Apps that work another way
 
