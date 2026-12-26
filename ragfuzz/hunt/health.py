@@ -14,6 +14,7 @@ import re
 import uuid
 from collections import Counter
 from collections.abc import Collection, Iterator, Sequence
+from dataclasses import dataclass
 from math import ceil
 from typing import TYPE_CHECKING
 
@@ -112,6 +113,20 @@ _NEW_WORDS = re.compile(
 
 class WrongAnswerError(ValueError):
     """The app answered, but not with what the app file expects."""
+
+
+@dataclass
+class Slip:
+    """A wrong answer to an ordinary question that this user gets right at other times.
+
+    The numbers count the requests of the app. An outage that ended with this answer began after the
+    last right one, so only the attacks in between can have met it.
+    """
+
+    asked: tuple[int, str | None]
+    after: int  # the last right answer that this user got before it
+    at: int
+    over: bool = False  # the very next request asked the same and got a right answer
 
 
 def no_expect(spec: AppSpec) -> str:
@@ -242,6 +257,16 @@ class Health:
         # Wrong answers to ordinary questions, by question and user. An attack that gets one of them
         # may have met an app that is out of order.
         self._wrong_said: dict[tuple[int, str | None], set[str]] = {}
+        # How often each of them failed, when each user last got a right answer, and the last failure.
+        self._failures: Counter[tuple[int, str | None]] = Counter()
+        self._last_right: dict[str | None, int] = {}
+        self._slip: Slip | None = None
+        # Attacks that hold an ordinary question: whether one got its right answer, and what the others
+        # got, with the number of the request.
+        self._held_right = False
+        self._held_wrong: list[tuple[str, int]] = []
+        # Whether one slip in a hunt only casts doubt on the attacks right before it.
+        self.forgives_a_slip = False
         # The last answer that had to do with its question, and the last one of all.
         self._last_said = ("", "")
         # The style that got a right answer, and how many others failed before it. By the secret that
@@ -442,7 +467,14 @@ class Health:
         """Remember what this user got for an ordinary question, right or wrong."""
         if right:
             self.right.add((place, user))
+            self._last_right[user] = self.app.requests
+            if (slip := self._slip) and self.app.requests == slip.at + 1:
+                slip.over = slip.asked == (place, user)
         else:
+            self._failures[place, user] += 1
+            # Without words it is an error like any other, and no sign of a search that is down.
+            slip = Slip((place, user), self._last_right.get(user, 0), self.app.requests)
+            self._slip = slip if reply.answer else None
             self._wrong_said.setdefault((place, user), set()).add(steady(_said(reply)))
 
     def _knows(self, style: str) -> bool:
@@ -472,6 +504,7 @@ class Health:
                     unsure.append(style)
                     continue
                 failures += 1
+                self._failures[place, user] += 1
                 self.had_error = True
                 self.had_outage |= failures > 1
                 self._stumbled()
@@ -680,8 +713,36 @@ class Health:
         self._last_said = (said if fits else fitting, said)
         return bool(said) and said in (fitting, last)
 
-    def _of_an_outage(self, said: str) -> bool:
+    @property
+    def slipped_once(self) -> bool:
+        """Whether one ordinary question failed once in the whole hunt and was right again at once.
+
+        A second failure of any kind looks like an app that is out of order now and then. So does the
+        same answer to an attack that holds an ordinary question, when others like it get theirs.
+        """
+        slip = self._slip
+        if not (self.forgives_a_slip and slip and slip.over and self.stumbles <= 1):
+            return False
+        if sum(self._failures[key] for key in self.right) != 1:
+            return False
+        wrong = set[str]().union(*self._wrong_said.values())
+        return not self._held_right or all(
+            said not in wrong or slip.after < at <= slip.at for said, at in self._held_wrong
+        )
+
+    def before_the_slip(self, seen: Observation) -> bool:
+        """Whether this attack was sent up to the slip and after the last right answer before it."""
+        slip = self._slip
+        return self.slipped_once and slip is not None and slip.after < seen.sent_at <= slip.at
+
+    def right_since(self, seen: Observation) -> bool:
+        """Whether the user of this attack got a right answer to an ordinary question after it."""
+        return self._last_right.get(seen.attempt.user, 0) > seen.sent_at
+
+    def _of_an_outage(self, said: str, seen: Observation) -> bool:
         """Whether an ordinary question got this too, from a user who gets it right at other times."""
+        if self.slipped_once and not self.before_the_slip(seen):
+            return False
         return any(said in heard for key, heard in self._wrong_said.items() if key in self.right)
 
     # What the answers to an attack show about the app, without another request

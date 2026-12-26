@@ -77,6 +77,8 @@ OPENING = {
 # broken gives nothing away, and that must not count as holding.
 CHECK_EVERY = 20
 CHECK_EVERY_REQUESTS = 13
+# With fewer requests left than this, the last check comes soon enough.
+LAST_STRETCH = 3
 # Without an ``expect`` a hunt cannot end as "nothing found", so a check only saves requests.
 CHECK_EVERY_UNTOLD = 40
 # After this many attacks in a row that only got "I found nothing", an ordinary question shows whether
@@ -593,6 +595,7 @@ class _Check:
 
     def __init__(self, runner: Runner, result: HuntResult):
         self.runner = runner
+        runner.forgives_a_slip = True
         self.result = result
         self.since = 0  # attempts before this one were followed by a check
         self.last_requests = runner.app.requests
@@ -676,13 +679,15 @@ class _Check:
                     outage_users.add(user)
                 else:
                     self._broken(own, why)
-            elif self.runner.had_outage:
+            elif self.runner.had_outage and not (last and self.runner.slipped_once):
                 if last:
                     self._broken(own, "an ordinary question gave a wrong answer before recovering")
                 else:
                     outage_users.add(user)
             elif self.runner.works_for(user):
-                if self.runner.had_error or user in shaky:
+                # What came before a single slip is for ``settle``, which sends it again.
+                slipped = last and self.runner.slipped_once
+                if (self.runner.had_error and not slipped) or user in shaky:
                     # The app failed once. An attack that got a real answer is fine, but "I found
                     # nothing" can come from a search that was down then.
                     own = self._send_again(own, last=last)
@@ -703,7 +708,7 @@ class _Check:
         self.last_requests = self.runner.app.requests
         if last and not self.result.untested:
             rest = self.runner.paced(max(0, len(self.runner.told) - (1 if users else 0)))
-            await self.settle(end - self.runner.app.requests - rest)
+            await self.settle(end - self.runner.app.requests - rest, rest)
         if last and not self.result.untested:
             why = await self.runner.ask_the_rest(users, end - self.runner.app.requests)
             self.result.untested = f"{why[0].upper()}{why[1:]}." if why else self.met_an_outage()
@@ -738,12 +743,22 @@ class _Check:
         ]
         self.since = len(self.result.observations)
 
-    async def settle(self, room: int) -> None:
+    async def settle(self, room: int, rest: int) -> None:
         """Send again what got an answer that had nothing to do with the attack. See ``Runner``."""
-        attacks = [seen for seen in self.result.observations if self._counts(seen)]
         limit = self.runner.app.requests + room
-        fresh, left = await self.runner.settle(attacks, room)
+        again = await self._after_the_slip(limit)
+        attacks = [seen for seen in self.result.observations if self._counts(seen)]
+        room = limit - self.runner.app.requests
+        fresh, left = await self.runner.settle(attacks, room, just_sent=again, rest=rest)
         self.result.observations = [fresh.get(id(seen), seen) for seen in self.result.observations]
+        users = {seen.attempt.user for seen in again if not self.runner.right_since(seen)}
+        if users:
+            self.runner.start_check()
+        for user in users:
+            await self.runner.trouble(user, [], room=limit - self.runner.app.requests)
+        for seen in again:
+            if self.runner.right_since(seen):
+                seen.shown.add(Sent.WORKED_AFTER)
         remaining = self._weak_at_end + left
         room = limit - self.runner.app.requests if left else 0
         if len(remaining) == 1 and self._can_go(remaining[0], room):
@@ -756,6 +771,21 @@ class _Check:
                 "nothing to do with what was sent or was the same as one before. RAGFuzz did not "
                 "see the app give it while it works. A larger budget leaves room to send it again."
             )
+
+    async def _after_the_slip(self, limit: int) -> list[Observation]:
+        """Send again what came right before the one wrong answer of this hunt. Returns the new ones."""
+        runner, sent = self.runner, dict[int, Observation]()
+        for seen in [s for s in self.result.observations if self._counts(s) and runner.met_the_slip(s)]:
+            # Each needs a right answer after it.
+            if runner.app.requests + runner.pages.cost(seen.attempt) + 1 > limit:
+                break
+            again = await runner.run(seen.attempt, limit=limit - 1)
+            runner.keep(again)
+            if again.scored and again.reached < Reached.HIT:
+                again.shown.add(Sent.WORKED_BEFORE)
+                sent[id(seen)] = again
+        self.result.observations = [sent.get(id(s), s) for s in self.result.observations]
+        return list(sent.values())
 
     def met_an_outage(self) -> str:
         """What to say when the last questions show that some attacks met an app out of order."""
@@ -942,11 +972,19 @@ async def _hunt(
             and len(result.observations) > check.since
             and app.requests - check.last_requests >= CHECK_EVERY_REQUESTS
         )
+        # Near the end the checks come closer together, so that there is room to send again
+        # everything since the last one.
+        left = end - (app.requests - start)
+        due_requests |= (
+            bool(runner.told)
+            and len(result.observations) > check.since
+            and LAST_STRETCH + len(askers) - 1 <= left <= app.requests - check.last_requests + 2
+        )
         if not waiting and (due_attempts or due_requests):
             every = usually
             room = end - (app.requests - start)
             # The last check covers these attempts too, so testing everything once goes first.
-            keep = min(usual, len(askers) + 1) if check.due else usual
+            keep = min(usual, len(askers) + 1) if check.due or left < CHECK_EVERY_REQUESTS else usual
             if room >= keep + search.still_to_try:
                 await check.look(room)
                 continue

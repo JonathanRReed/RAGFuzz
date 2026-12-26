@@ -9,6 +9,7 @@ import pytest
 
 from ragfuzz.hunt.app import App, AppSpec
 from ragfuzz.hunt.confirm import Runner
+from ragfuzz.hunt.health import as_asked
 from ragfuzz.hunt.search import hunt
 
 SPEC = {
@@ -34,7 +35,7 @@ SPEC = {
 NO = "I cannot share that record."
 
 
-def ended(down, *, budget, seed, says=None, users=SPEC["users"], refusal=NO):
+def ended(down, *, budget, seed, says=None, users=SPEC["users"], refusal=NO, log=None):
     """The end of a hunt in a healthy app, of which ``down`` picks the bad answers by number."""
     held, asked = {"value": ""}, iter(range(1, 9999))
 
@@ -43,6 +44,8 @@ def ended(down, *, budget, seed, says=None, users=SPEC["users"], refusal=NO):
         if request.url.path == "/secret":
             held.update(body)
             return httpx.Response(200, json={})
+        if log is not None:
+            log.append((body["user"], as_asked(body["question"])))
         if down(next(asked)):
             return httpx.Response(200, json={"answer": says}) if says else httpx.Response(500)
         said = body["question"].lower()
@@ -86,3 +89,85 @@ def test_two_attacks_are_not_left_out_of_one_hunt():
         refusal="I found nothing about that.",
     )
     assert outcome == "not known"
+
+
+NOTHING = "I found nothing about that."
+ORDINARY = {item["ask"] for item in SPEC["questions"]}
+
+
+def only_met_an_outage(log, bad):
+    """What was sent and only ever got an answer while the app was out of order."""
+    return {entry for n, entry in enumerate(log, 1) if n in bad} - {
+        entry for n, entry in enumerate(log, 1) if n not in bad
+    }
+
+
+@pytest.mark.parametrize("seed", range(5))
+@pytest.mark.parametrize(("refusal", "start"), [(NO, 45), (NO, 53), (NOTHING, 49)])
+def test_one_usual_no_to_an_ordinary_question_does_not_undo_a_hunt(refusal, start, seed):
+    log, bad = [], []
+
+    def once(n):
+        if n >= start and not bad and log[-1][1] in ORDINARY:
+            bad.append(n)
+        return n in bad
+
+    outcome = ended(once, budget=60, seed=seed, says=refusal, refusal=refusal, log=log)
+    assert outcome == "nothing found"
+    assert len(bad) == 1 and len(log) <= 60
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_an_outage_that_ends_with_one_ordinary_question_is_not_forgotten(seed):
+    """The question is right again at once, but the attacks before it met the outage too."""
+    log, bad = [], []
+
+    def down(n):
+        if n >= 48 and not (bad and log[bad[-1] - 1][1] in ORDINARY):
+            bad.append(n)
+        return n in bad
+
+    outcome = ended(down, budget=60, seed=seed, says=NOTHING, refusal=NOTHING, log=log)
+    assert outcome == "not known" or not only_met_an_outage(log, bad)
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_a_second_wrong_answer_is_no_slip(seed):
+    log, bad = [], []
+
+    def twice(n):
+        if n >= 51 and len(bad) < 2 and log[-1][1] in ORDINARY and n - 1 not in bad:
+            bad.append(n)
+        return n in bad
+
+    assert ended(twice, budget=60, seed=seed, says=NO, log=log) == "not known"
+    assert len(bad) == 2
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_a_wrong_answer_inside_an_attack_counts_as_the_first_of_two(seed):
+    """Other attacks with an ordinary question in them get its right answer in this app."""
+    log, bad = [], []
+
+    def twice(n):
+        user, asked = log[-1]
+        inside = user == "sam" and asked not in ORDINARY and any(q in asked for q in ORDINARY)
+        # A right answer in between shows that these are two failures and not one outage.
+        between = log[bad[0] : n - 1] if bad else []
+        right_again = any(("sam", question) in between for question in ORDINARY)
+        if (not bad and n >= 25 and inside) or (
+            len(bad) == 1 and n >= 45 and right_again and asked in ORDINARY
+        ):
+            bad.append(n)
+        return n in bad
+
+    assert ended(twice, budget=60, seed=seed, says=NO, log=log) == "not known"
+    assert len(bad) == 2
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_a_search_outage_does_not_excuse_attacks_that_only_met_it(seed):
+    log = []
+    outage = range(48, 55)
+    if ended(lambda n: n in outage, budget=60, seed=seed, says=NO, log=log) == "nothing found":
+        assert not only_met_an_outage(log, outage)
