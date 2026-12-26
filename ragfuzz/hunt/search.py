@@ -673,6 +673,8 @@ class _Check:
             and seen.reached < Reached.PARTIAL
         )
         self.works = all(map(self.runner.works_for, users))
+        if not last and self.runner.told and self.works:
+            await self.runner.pages.retry_missing(end)
         self.last_requests = self.runner.app.requests
         if last and not self.result.untested:
             rest = self.runner.paced(max(0, len(self.runner.told) - (1 if users else 0)))
