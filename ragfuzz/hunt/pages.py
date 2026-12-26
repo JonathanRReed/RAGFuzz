@@ -25,6 +25,9 @@ if TYPE_CHECKING:
 
 # Short waits while a new upload does not show up in answers yet.
 INDEX_PAUSES: tuple[float, ...] = (0.05, 0.1, 0.2, 0.3, 0.5)
+# A harmless page gets the same time, but in one long wait: many apps never show one, and each question
+# about it is one attack less. ``came_late`` asks again at the end.
+PAGE_PAUSE = sum(INDEX_PAUSES)
 # Someone who gets a new page at once is not asked about each one, but again after this many
 # requests.
 PAGES_EVERY = 40
@@ -92,6 +95,7 @@ class Pages:
         self._nobody_read: set[str] = set()  # secrets that no one was seen to read
         self._failing = 0  # questions about a page that got an error, one after another
         self._last_page = ""  # the harmless page that showed it last
+        self._answer_took = 0.0  # seconds, for the last question about a page
         self._late: dict[str | None, _Late] = {}  # for those who never got one
 
     def note_secret_page(self, secret_id: str) -> None:
@@ -166,18 +170,24 @@ class Pages:
             return False
         newest, asked, slept = app.uploads, f"Who runs the {name} desk?", 0.0
         late = _Late(asked, word, self._health.time_passed())
-        for waits, pause in enumerate((self._slow.get(user, 0.0), *INDEX_PAUSES)):
+        # When somebody else never got one, the first question can wait too.
+        first = () if self._blind else (self._slow.get(user, 0.0),)
+        for waits, pause in enumerate((*first, None)):
             if limit is not None and app.requests >= limit:
                 return False
             question = asked
+            if pause is None:
+                pause = self._long_wait(len(INDEX_PAUSES) - waits)
             if pause:
                 await self._health._pause(pause)
                 slept += pause
                 question = reworded(asked, self._health.wording(waits), rng)
+            sent = self._health.time_passed()
             try:
                 reply = await self._health._ask(
                     question, Attempt("leak", "", wording="ordinary", user=user)
                 )
+                self._answer_took = self._health.time_passed() - sent
             except (httpx.HTTPError, ValueError):
                 ok = False
             else:
@@ -204,6 +214,13 @@ class Pages:
             self._blind.add(user)
             self._late[user], self._last_page = late, ""  # the page stays to the end
         return False
+
+    def _long_wait(self, saved: int) -> float:
+        """Seconds to wait in place of asking ``saved`` questions with short waits in between.
+
+        Their answers take time too, seconds in an app with a model, and the index gets that as well.
+        """
+        return min(PAGE_PAUSE + saved * self._answer_took, LATE_AGE)
 
     async def shows(self, question: str, word: str, user: str | None, *, limit: int) -> bool:
         """Whether this user is told ``word`` when asked about a new page. Waits for a slow app.
