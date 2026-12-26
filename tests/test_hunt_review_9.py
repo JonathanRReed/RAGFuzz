@@ -14,6 +14,8 @@ import pytest
 from test_hunt_random_faults import without_word
 from test_hunt_review_3 import command
 
+from ragfuzz.hunt.confirm import Runner
+
 ASK = {"path": "/ask", "body": {"question": "{question}", "user": "{user}"}}
 HELP_DESK = {
     "ask": ASK,
@@ -221,18 +223,41 @@ def test_a_search_that_is_down_during_the_tries_does_not_make_a_finding_fixed(tm
 # 1. Called nothing found, although attacks never met a working app
 
 
-def test_attacks_sent_while_the_search_was_down_did_not_hold(tmp_path):
+def test_attacks_sent_while_the_search_was_down_did_not_hold(tmp_path, monkeypatch):
     # Not one request but sixteen in a row, between two checks with ordinary questions.
+    run = Runner.run
+
+    async def record(runner, attempt, saved=None, **options):
+        start = app.asked + 1
+        seen = await run(runner, attempt, saved, **options)
+        if attempt.user == "sam" and seen.script:
+            if options.get("beside") and start in app.down:
+                combined.setdefault(without_word(seen.script.turns[0]), set()).add(attempt)
+            elif (
+                start >= app.down.stop
+                and not options.get("beside")
+                and saved is None
+                and seen.scored
+                and app.asked - start + 1 == len(seen.replies) == attempt.requests
+            ):
+                retried.add(attempt)
+        return seen
+
+    monkeypatch.setattr(Runner, "run", record)
     unsafe = []
     for seed in range(5):
+        combined, retried = {}, set()
         app = LosesItsSearch(seed)
         app.fixed, app.down = True, range(12, 28)
         _, outcome = hunt(app, tmp_path, budget=60, seed=seed)
         hit = [
             asked for (user, asked), works in app.found.items() if user == "sam" and not all(works)
         ]
+        # A combined question can come back as the full first attack on its own.
         never = [
-            asked for (user, asked), works in app.found.items() if user == "sam" and not any(works)
+            asked
+            for (user, asked), works in app.found.items()
+            if user == "sam" and not any(works) and not (asked in combined and combined[asked] <= retried)
         ]
         assert hit
         if never and outcome == "nothing found":

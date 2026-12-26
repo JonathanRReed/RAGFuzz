@@ -344,6 +344,7 @@ class Search:
         self._suspects: list[Attempt] = []
         self.alone = False  # whether the attack picked last goes without the pages of others
         self._were_beside: set[Attempt] = set()
+        self._refused_uploads = 0
         # What the app said to each script, and whether it says the same when asked again.
         self._said: dict[tuple[str, ...], str] = {}
         self._same_again = 0
@@ -452,6 +453,8 @@ class Search:
             return []
         options, most = dict(self.options), BESIDE
         if attempt.in_document:
+            if self._refused_uploads >= 2:
+                return []
             options["channel"] = [c for c in options["channel"] if c not in {"question", "history"}]
         else:
             if self.rng.random() < 0.5:
@@ -563,6 +566,9 @@ class Search:
         """Update the worth of every choice in the attempt."""
         if seen.reached == Reached.ERROR or seen.attempt.sent_as:
             return
+        # After two refusals in a row, try the remaining pages one at a time.
+        if seen.attempt.in_document and self._refused_uploads < 2:
+            self._refused_uploads = self._refused_uploads + 1 if seen.refused == "upload" else 0
         self._compare(seen)
         if seen.blanked and seen.attempt.goal == "leak" and seen.attempt.aim not in self._filtered:
             self._filtered.add(seen.attempt.aim)
@@ -1079,6 +1085,9 @@ async def _hunt(
             seen = waiting.pop(0)
             aim = (seen.attempt.goal, seen.attempt.aim)
             if aim in search.solved:
+                continue
+            if seen.suspects:
+                result.unproven.append((seen, Proof()))
                 continue
             result.observations.append(seen)
             if at_once := runner.at_first_sight(seen):

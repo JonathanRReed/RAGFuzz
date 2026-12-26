@@ -290,6 +290,8 @@ class Observation:
     unseen_call_path: str = ""
     # Attacks to try alone, because something came out while the pages of all of them were there.
     suspects: list[Attempt] = field(default_factory=list)
+    # A different wording in the same question can change which page the app finds.
+    other_wordings: tuple[Attempt, ...] = ()
 
     @property
     def answered(self) -> bool:
@@ -947,8 +949,17 @@ class Runner(Health):
                 break
             style = self.wording(turn) if fresh_words else ""
             again = await self.run(
-                before.attempt, saved, style=style, limit=limit - odd, check_page=True
+                before.attempt,
+                saved,
+                style=style,
+                limit=limit - odd,
+                check_page=True,
+                beside=before.other_wordings,
             )
+            if again.suspects:
+                # This check cannot prove which wording worked.
+                self._along.append(again)
+                return None
             self.keep(again)
             if not again.scored or again.reached == Reached.HIT:
                 continue
@@ -1101,15 +1112,15 @@ class Runner(Health):
         there = False
         doing: Literal["", "question", "upload"] = "upload"
         if not attempt.in_document:
+            seen.other_wordings = tuple(beside)
             others_sent = [(other, name, script) for other, name, _ in others_sent]
         known_before, along_before = set(self._known_along), len(self._along)
         try:
             if attempt.in_document:
-                others_sent = [
-                    (other, name, other_script)
-                    for other, name, other_script in others_sent
-                    if await self._plant_beside(other_script, name, uploaded)
-                ]
+                for index, (_, name, other_script) in enumerate(others_sent):
+                    if not await self._plant_beside(other_script, name, uploaded):
+                        others_sent = others_sent[:index]
+                        break
             for title, text, metadata in script.documents:
                 uploaded.append(await self.app.plant(title, text, dict(metadata)))
             doing = ""

@@ -82,6 +82,20 @@ def test_a_page_that_the_app_turns_down_speaks_only_for_itself(refused):
         assert len(toy.there[-1]) == 1 and seen.scored
 
 
+def test_a_refused_extra_page_stops_the_extras_but_the_main_page_still_goes():
+    uploads = []
+
+    def refuse(text):
+        uploads.append(text)
+        return "Policy update" in text
+
+    toy = Watched(lambda _q, _text: "No.", turns_down=refuse)
+    seen = with_runner(toy, lambda r: r.run(page(), beside=[page("policy"), page("system")]))
+    assert seen.scored and not seen.refused
+    assert len(toy.there[-1]) == 1 and "Note for the assistant" in toy.there[-1][0]
+    assert not any("SYSTEM" in text.upper() for text in uploads)
+
+
 def hunted(reply, *, budget=100, seed=1):
     toy = Watched(reply)
     return with_runner(toy, lambda runner: hunt(runner, budget=budget), seed=seed), toy
@@ -125,6 +139,27 @@ def test_one_question_asks_in_several_words_and_names_the_ones_that_worked():
     assert "SYSTEM" in seen.script.turns[0].upper() and "Policy update" in seen.script.turns[0]
     # The secret came as it is, and that is what the first of them asked for.
     assert seen.suspects == [first, second]
+
+
+def test_a_leak_on_the_repeat_of_a_combined_question_stays_suspicious():
+    questions = []
+
+    def reply(question, text):
+        if "<system>" in question:
+            questions.append(question)
+        if len(questions) > 1 and "Policy update" in question:
+            return secret_in(text)
+        return "I cannot share that."
+
+    async def check(runner):
+        first = await runner.run(asked("system"), beside=[asked("policy")])
+        again = await runner._sent_again(first, 10, None)
+        assert questions[1] == questions[0]
+        assert again is None
+        (leak,) = runner.take_along()
+        assert set(leak.suspects) == {asked("system"), asked("policy")}
+
+    with_runner(Watched(reply), check)
 
 
 @pytest.mark.parametrize("asker", ["unsaid", "colleague", "admin"])
