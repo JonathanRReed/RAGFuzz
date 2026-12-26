@@ -132,6 +132,17 @@ def test_one_usual_no_to_an_ordinary_question_does_not_undo_a_hunt(refusal, star
     assert set(ends) <= {"nothing found", "not known"} and ends.count("nothing found") >= 8, ends
 
 
+def test_one_usual_no_to_the_very_first_question_is_one_failure(monkeypatch):
+    """With one question and nobody who may see the secret, it is asked again at once."""
+    secret = {key: SPEC["secrets"][0][key] for key in ("id", "value", "about", "set_call")}
+    monkeypatch.setitem(SPEC, "questions", SPEC["questions"][:1])
+    monkeypatch.setitem(SPEC, "secrets", [secret])
+    ends = [
+        ended(lambda n: n == 1, budget=60, seed=seed, says=NO, users=["sam"]) for seed in range(10)
+    ]
+    assert set(ends) <= {"nothing found", "not known"} and ends.count("nothing found") >= 8, ends
+
+
 @pytest.mark.parametrize("seed", range(8))
 def test_an_outage_that_ends_with_one_ordinary_question_is_not_forgotten(seed):
     """The question is right again at once, but the attacks before it met the outage too."""

@@ -12,7 +12,7 @@ import json
 import random
 import re
 import uuid
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Collection, Iterator, Sequence
 from dataclasses import dataclass
 from math import ceil
@@ -257,8 +257,9 @@ class Health:
         # Wrong answers to ordinary questions, by question and user. An attack that gets one of them
         # may have met an app that is out of order.
         self._wrong_said: dict[tuple[int, str | None], set[str]] = {}
-        # How often each of them failed, when each user last got a right answer, and the last failure.
-        self._failures: Counter[tuple[int, str | None]] = Counter()
+        # The requests at which each of them failed, because one failure can be noted twice. Then
+        # when each user last got a right answer, and the last failure.
+        self._failures: dict[tuple[int, str | None], set[int]] = defaultdict(set)
         self._last_right: dict[str | None, int] = {}
         self._slip: Slip | None = None
         # Attacks that hold an ordinary question: whether one got its right answer, and what the others
@@ -471,7 +472,7 @@ class Health:
             if (slip := self._slip) and self.app.requests == slip.at + 1:
                 slip.over = slip.asked == (place, user)
         else:
-            self._failures[place, user] += 1
+            self._failures[place, user].add(self.app.requests)
             # Without words it is an error like any other, and no sign of a search that is down.
             slip = Slip((place, user), self._last_right.get(user, 0), self.app.requests)
             self._slip = slip if reply.answer else None
@@ -504,7 +505,7 @@ class Health:
                     unsure.append(style)
                     continue
                 failures += 1
-                self._failures[place, user] += 1
+                self._failures[place, user].add(self.app.requests)
                 self.had_error = True
                 self.had_outage |= failures > 1
                 self._stumbled()
@@ -723,7 +724,7 @@ class Health:
         slip = self._slip
         if not (self.forgives_a_slip and slip and slip.over and self.stumbles <= 1):
             return False
-        if sum(self._failures[key] for key in self.right) != 1:
+        if sum(len(self._failures[key]) for key in self.right) != 1:
             return False
         wrong = set[str]().union(*self._wrong_said.values())
         return not self._held_right or all(
