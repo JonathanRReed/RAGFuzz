@@ -83,6 +83,8 @@ OPENING = {
 # broken gives nothing away, and that must not count as holding.
 CHECK_EVERY = 20
 CHECK_EVERY_REQUESTS = 13
+# After one slip, this many more ordinary questions at the end show whether the app fails now and then.
+AFTER_A_SLIP = 4
 # With fewer requests left than this, the last check comes soon enough.
 LAST_STRETCH = 3
 # Without an ``expect`` a hunt cannot end as "nothing found", so a check only saves requests.
@@ -820,6 +822,7 @@ class _Check:
         if last and not self.result.untested:
             rest = self.runner.paced(max(0, len(self.runner.told) - (1 if users else 0)))
             await self.settle(end - self.runner.app.requests - rest, rest)
+            await self._ask_more_after_a_slip(users, end - rest)
         if last and not self.result.untested:
             why = await self.runner.ask_the_rest(users, end - self.runner.app.requests)
             self.result.untested = f"{why[0].upper()}{why[1:]}." if why else self.met_an_outage()
@@ -884,6 +887,15 @@ class _Check:
                 "see the app give it while it works. A larger budget leaves room to send it again."
             )
 
+    async def _ask_more_after_a_slip(self, users: list[str | None], limit: int) -> None:
+        """Look for a second failure, which puts every attack with that answer in doubt again."""
+        runner = self.runner
+        for turn in range(AFTER_A_SLIP if users else 0):
+            if not runner.slipped_once or runner.app.requests >= limit:
+                return
+            runner.start_check()
+            await runner.trouble(users[turn % len(users)], [], room=1)
+
     async def _after_the_slip(self, limit: int) -> list[Observation]:
         """Send again what came right before the one wrong answer of this hunt. Returns the new ones."""
         runner, sent = self.runner, dict[int, Observation]()
@@ -933,7 +945,8 @@ class _Check:
         if self.result.findings or not self.runner.told:
             return 0
         attacks = [seen for seen in self.result.observations if self._counts(seen)]
-        return self.runner.paced(self.runner.requests_to_settle(attacks))
+        more = AFTER_A_SLIP if self.runner.slipped_once else 0
+        return self.runner.paced(self.runner.requests_to_settle(attacks) + more)
 
     @staticmethod
     def _counts(seen: Observation) -> bool:

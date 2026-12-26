@@ -197,3 +197,22 @@ async def test_a_group_that_met_the_slip_goes_again_as_a_group(monkeypatch, leak
     assert asked == [(first, (other,))]
     assert result.observations == ([old] if leaks else new) and bool(new) != leaks
     assert [seen.suspects for seen in runner.take_along()] == ([[first, other]] if leaks else [])
+
+
+def test_after_one_slip_a_few_more_questions_look_for_a_second_one():
+    """An app that fails now and then can fail one ordinary question late and look like one slip."""
+    ends = []
+    for seed in range(20):
+        log, bad = [], []
+
+        def again_later(n, log=log, bad=bad):
+            ordinary = log[-1][1] in ORDINARY
+            since = sum(asked in ORDINARY for _, asked in log[bad[0] :]) if bad else 0
+            if ordinary and ((not bad and n >= 50) or (len(bad) == 1 and since == 5)):
+                bad.append(n)
+            return n in bad
+
+        ends.append(ended(again_later, budget=60, seed=seed, says=NO, log=log))
+        assert len(log) <= 60
+    # Without these questions 19 of the 20 hunts end as "nothing found".
+    assert ends.count("nothing found") <= 6, ends
