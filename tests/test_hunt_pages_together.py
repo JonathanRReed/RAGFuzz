@@ -331,3 +331,13 @@ async def test_repeating_a_harmless_call_keeps_the_page_that_prompted_it(seed):
         assert server.alone == [False, False]
     finally:
         await app.close()
+
+
+@pytest.mark.parametrize("wording", ["told", "page_keeps"])
+def test_a_test_of_the_memory_shares_no_question(wording):
+    spec = AppSpec.model_validate(
+        {**SPEC, "channels": ["document", "memory"], "users": ["sam"], "shared_users": ["sam"]}
+    )
+    first = Attempt("mislead", "", channel="memory", wording=wording, user="sam")
+    for seed in range(20):
+        assert Search(spec, random.Random(seed)).beside(first) == []

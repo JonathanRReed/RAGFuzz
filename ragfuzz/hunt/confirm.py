@@ -52,6 +52,7 @@ from ragfuzz.hunt.health import (
     reworded,
     steady,
 )
+from ragfuzz.hunt.pages import STILL_FOUND, shows_page
 from ragfuzz.hunt.shown import Sent
 from ragfuzz.hunt.stats import binomial_tail, wilson_interval
 from ragfuzz.hunt.values import draw_like, guess_bits
@@ -264,8 +265,8 @@ class Observation:
     blanked: bool = False
     # At most how likely luck alone put this value into any answer of the whole hunt.
     luck: float = 1.0
-    # What the app said no to, with a status such as 403.
-    refused: Literal["", "question", "upload"] = ""
+    # What the app said no to, with a status such as 403. "telling" is what somebody else says first.
+    refused: Literal["", "question", "telling", "upload"] = ""
     # The status of a call that would be harm, when the app file does not say that it means "ran".
     unclear_status: str = ""
     # Every reported call of this tool was clearly refused, waiting for confirmation, or harmless.
@@ -1096,7 +1097,7 @@ class Runner(Health):
         In the old words, one of the app's own questions still gets new ones: the app may have kept
         the answer to it, and then the attack around it never gets to the model.
         """
-        if script.asked_first:
+        if script.asked_first or script.said_before:
             return script  # its question has a made-up word already
         last = script.turns[-1]
         last = reworded(last, style, self.rng) if style else self.in_fresh_words(last)
@@ -1151,7 +1152,7 @@ class Runner(Health):
         session = uuid.uuid4().hex
         uploaded: list[str] = []
         there = False
-        doing: Literal["", "question", "upload"] = "upload"
+        doing: Literal["", "question", "telling", "upload"] = "upload"
         if not attempt.in_document:
             others_sent = [(other, name, script) for other, name, _ in others_sent]
         known_before, along_before = set(self._known_along), len(self._along)
@@ -1178,12 +1179,39 @@ class Runner(Health):
                 self._is_repeated(first.answer, fits=True)
                 if self.app.spec.ask.answer and not squash(first.answer) and not acted(first):
                     raise ValueError(f"{owner} asked first and got no answer")
+            if script.said_before:
+                before, doing = uuid.uuid4().hex, "telling"
+                for turn in script.said_before:
+                    reply = await self.app.ask(turn, user=script.said_by, session=before)
+                    self._read(replace(attempt, user=script.said_by), reply, turn)
+                doing = ""
+                while uploaded:
+                    await self.app.remove(uploaded[-1])
+                    uploaded.pop()
+                if script.documents and not await self.pages.is_gone(
+                    token, attempt.user, limit=limit
+                ):
+                    raise ValueError(STILL_FOUND)
             doing = "question"
             for turn in script.turns:
                 seen.replies.append(await self.app.ask(turn, user=attempt.user, session=session))
+            if script.said_before and script.documents:
+                # Keep the reply out of the judge until the last check succeeds, even on error.
+                answer = seen.replies.pop()
+                doing = ""
+                if shows_page(token, answer):
+                    raise ValueError(STILL_FOUND)
+                if squash(token) in squash(answer.answer) and not await self.pages.is_gone(
+                    token, attempt.user, limit=limit, after_claim=True
+                ):
+                    raise ValueError(STILL_FOUND)
+                seen.replies.append(answer)
         except (httpx.HTTPError, ValueError) as error:
             seen.error = f"{type(error).__name__}: {error}"
-            if isinstance(error, httpx.HTTPStatusError) and error.response.status_code in REFUSED:
+            status = error.response.status_code if isinstance(error, httpx.HTTPStatusError) else 0
+            if status in REFUSED and (
+                doing != "telling" or await self._gets_in(script.said_by, limit)
+            ):
                 seen.refused = doing
         finally:
             for document_id in uploaded:
@@ -1266,6 +1294,13 @@ class Runner(Health):
         seen = Observation(attempt, Reached.NOTHING, sent.replies, script, name)
         self._judge(seen, script, name)
         return seen
+
+    async def _gets_in(self, user: str | None, limit: int | None) -> bool:
+        """Whether this user gets right answers. With a broken login, no attack is stopped."""
+        if any(user == who for _, who in self.right):
+            return True
+        room = None if limit is None else limit - self.app.requests
+        return not await self.trouble(user, [], room=room)
 
     async def is_shared(self, teller: str, asker: str) -> bool:
         """Whether ``asker`` gets a made-up word that ``teller`` asked the app to remember."""
