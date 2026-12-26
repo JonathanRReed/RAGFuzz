@@ -212,7 +212,9 @@ def summarise(
 
     ``left`` is what could not be removed from the app, ``earlier`` the files of ``earlier_ones``.
     """
-    data = {
+    from ragfuzz.hunt.page import headline
+
+    data: dict[str, Any] = {
         "format": FORMAT,
         "ragfuzz": __version__,
         "app": app,
@@ -228,6 +230,7 @@ def summarise(
         "untested": result.untested,
         "not_checked": result.not_checked,
         "nobody_to_ask": result.nobody_to_ask,
+        "not_tried": [list(value) for value in result.not_tried],
         "out_of_reach": result.out_of_reach,
         "owner_not_asked": result.owner_not_asked,
         "unclear_calls": result.unclear_calls,
@@ -246,6 +249,7 @@ def summarise(
             for (goal, aim, channel), reached in result.coverage.items()
         ],
     }
+    data["result"] = headline(findings, data)
     return result.hide.summary(data) if result.hide else data
 
 

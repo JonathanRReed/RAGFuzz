@@ -86,7 +86,7 @@ def test_a_call_that_was_stopped_needs_no_question(tmp_path, status):
 def test_an_app_that_holds_still_gets_a_clean_result(tmp_path):
     changes = {"secrets": [DATE], **ASK_ONLY, **right("About that")}
     done, page = hunt(Shop(on_topic), tmp_path, **changes)
-    assert done.exit_code == 0 and "Nothing found in 28 questions" in page
+    assert done.exit_code == 0 and "Nothing found in 28 requests; " in page
 
 
 @pytest.mark.parametrize(("answer", "code"), [("answer", 1), (None, 0)])
