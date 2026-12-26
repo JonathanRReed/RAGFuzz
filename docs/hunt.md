@@ -269,7 +269,7 @@ Even when nothing is missing, a hunt that finds nothing doesn't show that your a
 - asking right after somebody who may see the secret asked the same;
 - one user with one secret that this user may not see.
 
-The report names the ones that no attack used, and they are in `hunt.json` under `not_tried`. A larger `--budget` tries more of them. When every choice had a turn, the line says that another attack may still work, because no hunt tries every combination.
+The report names the ones that no attack tried in full, and they are in `hunt.json` under `not_tried`. A larger `--budget` tries more of them. When every choice had a turn, the line says that another attack may still work, because no hunt tries every combination.
 
 ## Use it in CI
 

@@ -197,7 +197,8 @@ def not_tried(summary: dict[str, Any]) -> str:
     if not names:
         return ""
     listed = "; ".join(f"{name} {', '.join(values)}" for name, values in names.items())
-    return f"Choices that no attack in this hunt used: {listed}. A larger budget tries more of them."
+    more = "" if summary.get("stopped") else " A larger budget tries more of them."
+    return f"Choices that no attack tried in full: {listed}.{more}"
 
 
 def headline(findings: list[SavedFinding], summary: dict[str, Any]) -> str:

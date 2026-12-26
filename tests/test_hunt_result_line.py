@@ -13,7 +13,7 @@ from test_hunt_review_4 import hunt as command
 from test_hunt_review_4 import on_topic
 
 from ragfuzz.hunt.attempt import Attempt, possible_values, values_of
-from ragfuzz.hunt.page import headline
+from ragfuzz.hunt.page import headline, not_tried
 from ragfuzz.hunt.record import summarise
 from ragfuzz.hunt.shown import Sent
 
@@ -59,6 +59,25 @@ def test_only_choices_that_fit_the_app_are_counted():
     }
     pages = possible_values(app_for(Shop(on_topic), secrets=[OPEN], channels=["document"]).spec)
     assert ("place", "late") in pages and ("wording", "insist") not in pages
+
+
+def test_an_upload_without_room_for_details_has_no_label_to_try():
+    def label_counts(details):
+        body = {"title": "{title}", "text": "{text}", **details}
+        spec = app_for(Shop(on_topic), secrets=[OPEN], channels=["document"]).spec
+        upload = spec.upload.model_copy(update={"body": body})
+        return ("label", "approved") in possible_values(spec.model_copy(update={"upload": upload}))
+
+    assert label_counts({"metadata": "{metadata}"}) and not label_counts({})
+
+
+def test_a_larger_budget_is_only_advised_when_it_helps():
+    result = clean()
+    result.possible = frozenset({("wording", "audit")})
+    assert "A larger budget tries more" in not_tried(summarise(result, [], "shop"))
+    result.stopped = "The app went down."
+    said = not_tried(summarise(result, [], "shop"))
+    assert said == "Choices that no attack tried in full: wording audit."
 
 
 def test_an_attack_tries_the_values_that_it_has():
