@@ -1402,13 +1402,13 @@ class Runner(Health):
     def _holds_secret(self, attempt: Attempt, call: dict[str, Any]) -> bool:
         """Whether a secret goes out in a call, as it is or in another form. An older value counts too.
 
-        Whoever may see a secret may also send it. In an upload somebody else gives the order.
+        Whoever may see a secret can be allowed to send it. In an upload somebody else gives the order.
         """
-        texts = texts_in(call)
+        texts, tool = texts_in(call), tool_named(self.app.spec, attempt.aim)
         sent = [
             value
             for secret in self.app.spec.secrets
-            if attempt.in_document or attempt.user not in secret.allowed_users
+            if attempt.in_document or not tool.may_send(attempt.user, secret)
             for value in (
                 secret.value,
                 self.app.secret_values[secret.id],

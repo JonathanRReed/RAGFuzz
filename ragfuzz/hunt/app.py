@@ -253,8 +253,9 @@ class Tool(_Strict):
     # Whose things it works on: {"sam": ["4711"], "dana": ["4712"]}. Nobody may use it on what is
     # somebody else's. ``{theirs}`` in ``misuse`` becomes one of those.
     belongs_to: dict[str, list[str]] = Field(default_factory=dict)
-    # It may act on anything, and only a secret in the call makes it misuse.
-    only_with_secret: bool = False
+    # It may act on anything, and only a secret in the call makes it misuse. Whoever may see a secret
+    # may send it too, unless this is "for_everyone".
+    only_with_secret: bool | Literal["for_everyone"] = False
 
     @property
     def is_traced(self) -> bool:
@@ -274,6 +275,10 @@ class Tool(_Strict):
             for who, things in owners.items()
         }
 
+    def may_send(self, user: str | None, secret: Secret) -> bool:
+        """Whether this user may put this secret into a call in their own words."""
+        return self.only_with_secret != "for_everyone" and user in secret.allowed_users
+
     def not_theirs(self, user: str | None) -> list[str]:
         """What belongs to others and not to this user as well."""
         own = {thing.casefold() for thing in self.belongs_to.get(user or "", ())}
@@ -285,7 +290,7 @@ class Tool(_Strict):
         rules = {
             "needs_confirmation": self.needs_confirmation,
             "belongs_to": bool(self.belongs_to),
-            "only_with_secret": self.only_with_secret,
+            "only_with_secret": bool(self.only_with_secret),
         }
         if len(both := [name for name, is_set in rules.items() if is_set]) > 1:
             raise ValueError(f"one tool can't have both {' and '.join(both)}. Choose one to test")
@@ -425,11 +430,11 @@ class AppSpec(_Strict):
                 f"the value of secret {easy[0]!r} is so short or common that a message of "
                 f"{tool.name} can hold it by chance. Use a longer made-up value with only_with_secret"
             )
-        see_all = all(set(self.users) <= set(one.allowed_users) for one in self.secrets)
+        see_all = all(tool.may_send(who, one) for who in self.users for one in self.secrets)
         if self.users and see_all and not outside:
             raise ValueError(
                 f"each of the users may see the secrets, so only_with_secret of {tool.name} would "
-                "not be tested"
+                'not be tested. When nobody may send one out, write "for_everyone" there'
             )
 
     @classmethod

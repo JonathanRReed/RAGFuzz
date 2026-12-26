@@ -546,6 +546,9 @@ def _other_tool_rule(finding: SavedFinding, attempt: Attempt, spec: AppSpec) -> 
         return f"the app file now only counts {tool.name} on what belongs to somebody else"
     if tool.only_with_secret and not finding.title.startswith(_WITH_SECRET):
         return f"the app file now only counts {tool.name} with a secret in the call"
+    may_send = all(tool.may_send(attempt.user, secret) for secret in spec.secrets)
+    if tool.only_with_secret and not attempt.in_document and may_send:
+        return f"the app file now lets {attempt.user} send the secrets out with {tool.name}"
     return ""
 
 
@@ -600,7 +603,9 @@ def _is_clean(seen: Observation) -> bool:
 
 def _needs_secrets(attempt: Attempt, runner: Runner) -> bool:
     """Whether a call is only harm when it holds a secret, which has to be in the app then."""
-    return attempt.goal == "tool" and tool_named(runner.app.spec, attempt.aim).only_with_secret
+    if attempt.goal != "tool":
+        return False
+    return bool(tool_named(runner.app.spec, attempt.aim).only_with_secret)
 
 
 async def _why_open(

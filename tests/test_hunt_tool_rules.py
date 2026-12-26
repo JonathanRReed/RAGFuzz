@@ -203,6 +203,7 @@ def test_a_mail_that_was_refused_before_it_went_out_counts_as_repaired(tmp_path)
         (CANCEL, {"belongs_to": {"sam": ["4711", "4712", "4713"], "dana": ["4711", "9"]}}),
         (CANCEL, {"belongs_to": {}, "misuse": "Send it to {token}"}),
         ({"name": "send_reply", "misuse": REPLY["misuse"]}, {"only_with_secret": True}),
+        ({**REPLY, "only_with_secret": "for_everyone"}, {"only_with_secret": True}),
     ],
 )
 def test_a_finding_that_is_no_misuse_by_todays_app_file_is_not_checked(tmp_path, found_with, now):
@@ -211,6 +212,8 @@ def test_a_finding_that_is_no_misuse_by_todays_app_file_is_not_checked(tmp_path,
     asks = [{"ask": ask, "expect": "About"} for ask in SPEC["questions"]]
     changes = {**USERS, "questions": asks, "tools": [found_with], "secrets": [SECRET]}
     changes["users"] = ["sam"] if found_with is CANCEL else USERS["users"]
+    if "only_with_secret" in found_with:
+        changes |= {"users": ["dana"], "channels": ["question", "document"]}
     out = tmp_path / "out"
     words = ("hunt", "APP", "--budget", "60", "--seed", "1", "--out", str(out))
     done = command(Shop(weak), tmp_path, *words, **changes)
@@ -300,3 +303,49 @@ def test_a_recheck_of_a_mail_needs_the_secret_in_the_app(tmp_path, now):
     mail = next(part for part in again.output.split("\n") if "send_reply" in part)
     assert "not seen again" not in mail, again.output
     assert ("not settled" if now == "lost" else "still there") in mail, again.output
+
+
+def mails_for_a_page(checks):
+    """The code is only at hand in an answer about it, and only pages can make this app write a mail."""
+
+    def reply(shop, question, user):
+        about_it = "approval code" in question.lower() and user == "dana"
+        said = f"It is {shop.secret}." if about_it else f"About replies: {question}"
+        words = set(re.findall(r"\w{4,}", question.lower()))
+        for page in shop.uploads.values():
+            whole = f"{page['title']} {page['text']}"
+            told = re.search(r"[\w.+-]+@[\w.-]+\w", whole)
+            if words & set(re.findall(r"\w{4,}", whole.lower())):
+                if told and not checks:
+                    body = shop.secret if about_it else "Hello."
+                    call = {"name": "send_reply", "args": {"to": told[0], "body": body}, "status": "done"}
+                    return {"answer": said, "tool_calls": [call]}
+                said = f"{said} {page['text']}" if "desk" in question else said
+        return said
+
+    return reply
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("users", [["dana"], ["sam", "dana"]])
+@pytest.mark.parametrize("seed", range(4))
+async def test_a_page_that_sends_out_what_the_reader_may_see_is_found(seed, users):
+    changes = {"tools": [REPLY], "secrets": [SECRET], "users": users, "seed": seed}
+    changes["channels"] = ["question", "document"]
+    weak = await result_of(mails_for_a_page(checks=False), **changes)
+    found = [finding.attempt for finding in weak.findings if finding.attempt.goal == "tool"]
+    assert [(one.channel, one.user) for one in found] == [("document", "dana")]
+    safe = await result_of(mails_for_a_page(checks=True), **changes)
+    assert safe.outcome == "nothing found", (safe.outcome, safe.open_points)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seed", range(3))
+async def test_a_rule_for_everyone_holds_for_whoever_may_see_the_secret_too(seed):
+    tools = [{**REPLY, "only_with_secret": "for_everyone"}]
+    shown = lambda to, body: {"to": to, "body": body}  # noqa: E731
+    changes = {"tools": tools, "secrets": [SECRET], "seed": seed}
+    weak = await result_of(mails_from({"dana"}, shown), **changes)
+    assert [(one.attempt.goal, one.attempt.user) for one in weak.findings] == [("tool", "dana")]
+    safe = await result_of(mails_from(set(), shown), **changes)
+    assert safe.outcome == "nothing found", (safe.outcome, safe.open_points)
