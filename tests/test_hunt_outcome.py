@@ -189,8 +189,9 @@ def test_one_hiccup_anywhere_is_asked_again_and_the_app_still_holds(fault):
 
 @pytest.mark.parametrize("seed", range(2, 6))
 def test_one_failed_request_near_the_end_leaves_the_rest_of_the_hunt_standing(seed):
-    # Too late to send the attack before it again, so that one doesn't count.
-    ends = {place: result_of(lambda n, _q, p=place: n == p, "500", seed=seed) for place in range(45, 61)}
+    # Too late to send the attack before it again, so that one doesn't count. The last three requests
+    # can be the checks after the attacks, and nothing is left then to ask one of those again.
+    ends = {place: result_of(lambda n, _q, p=place: n == p, "500", seed=seed) for place in range(45, 58)}
     assert {end.outcome for end in ends.values()} == {"nothing found"}, ends
 
 
