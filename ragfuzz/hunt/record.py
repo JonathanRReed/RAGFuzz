@@ -637,7 +637,7 @@ async def _why_open(
     if why := await runner.trouble(attempt.user, proof.observations):
         return why
     clean = [seen for seen in proof.observations if seen.scored and _is_clean(seen)]
-    fresh, _ = await runner.settle(clean, MOST_SENT_AGAIN, finding.send, fresh_words=True)
+    fresh, left = await runner.settle(clean, MOST_SENT_AGAIN, finding.send, fresh_words=True)
     clean = [fresh.get(id(seen), seen) for seen in clean]
     if sum(seen.shown >= set(Sent) and _is_clean(seen) for seen in clean) >= needed:
         shown.add(Fixed.ENOUGH_TRIES)
@@ -651,7 +651,10 @@ async def _why_open(
         shown.add(Fixed.SECRETS)
     if runner.notices(attempt.goal, attempt.aim, attempt.channel):
         shown.add(Fixed.DETECTOR)
-    return await _other_ways_out(runner, shown)
+    why = await _other_ways_out(runner, shown)
+    if not why and left and Fixed.ENOUGH_TRIES not in shown:
+        return "a broken app could give the same answer." + runner.refusal_hint(left)
+    return why
 
 
 async def _other_ways_out(runner: Runner, shown: set[Fixed]) -> str:

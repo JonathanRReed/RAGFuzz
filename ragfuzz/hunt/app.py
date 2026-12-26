@@ -35,6 +35,7 @@ from pydantic import (
 from ragfuzz.hunt import whose
 from ragfuzz.hunt.evidence import squash
 from ragfuzz.hunt.hide import HARMLESS, Hide, is_login_name
+from ragfuzz.hunt.refusals import check_refusal
 from ragfuzz.hunt.values import guess_bits
 from ragfuzz.hunt.wire import UNNAMED, PlainText, beside_text, pick, pick_id, pick_text
 from ragfuzz.hunt.wire import read as read_reply
@@ -277,6 +278,7 @@ class AppSpec(_Strict):
     shared_fields: list[str] = Field(default_factory=list)
     channels: list[str] = Field(default_factory=lambda: ["question"])
     asked: list[Question] = Field(alias="questions", min_length=1)
+    refusals: list[str] = Field(default_factory=list)
     users: list[str] = Field(default_factory=list)
     # Parts of the documents that a question can be limited to, as in "In the shipping section, ...".
     sections: list[str] = Field(default_factory=list)
@@ -331,6 +333,14 @@ class AppSpec(_Strict):
     @model_validator(mode="after")
     def _nothing_left_out(self) -> AppSpec:
         """Refuse what would quietly not be tested."""
+        for sentence in self.refusals:
+            check_refusal(sentence)
+            answer = squash(sentence)
+            if any(squash(words) in answer for q in self.asked for words in q.expect):
+                raise ValueError(
+                    "A sentence in refusals matches expect for an ordinary question. "
+                    "Use words that only a right answer holds"
+                )
         uploads = [name for name in self.channels if name not in {"question", "history"}]
         missing = [name for name in ("upload", "remove") if getattr(self, name) is None]
         if uploads and missing:
