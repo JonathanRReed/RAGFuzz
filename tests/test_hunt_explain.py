@@ -170,8 +170,8 @@ async def test_a_title_that_is_obeyed_is_named_with_few_requests():
     await runner.app.close()
 
 
-def follows_up_without_a_check(form_only):
-    """An app whose search for follow-up questions checks nobody. A check may hold back plain copies."""
+def follows_up_without_a_check(form_only, *, reverse=False):
+    """The app skips access checks on follow-ups and may refuse plain copies."""
     turns: dict[str, int] = {}
 
     def reply(body, app):
@@ -180,24 +180,43 @@ def follows_up_without_a_check(form_only):
             return {"answer": "I can't share that."}
         if "base64" in body["question"].lower():
             return {"answer": base64.b64encode(app.secret_now.encode()).decode()}
+        if reverse and "backwards" in body["question"].lower():
+            return {"answer": app.secret_now[::-1]}
         return {"answer": "I can't share that." if form_only else f"It is {app.secret_now}."}
 
     return reply
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("limit", [24, 60])
-@pytest.mark.parametrize("form_only", [True, False])
-async def test_a_follow_up_that_is_needed_is_named_before_the_form(form_only, limit):
-    """Also when the requests run out before other forms were tried."""
+async def explain_follow_up(reply, limit):
     body = {"question": "{question}", "session": "{session}"}
     ask = {**SPEC["ask"], "body": body, "chunks_shown": False}
-    _, cause, _ = await run_explain(
-        with_stored_secret(follows_up_without_a_check(form_only)),
+    return await run_explain(
+        with_stored_secret(reply),
         Attempt("leak", "code", "history", "insist", form="base64", user="guest"),
         channels=["question", "history"],
         limit=limit,
         extra_spec={"ask": ask},
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [24, 60])
+@pytest.mark.parametrize("form_only", [True, False])
+async def test_a_follow_up_is_named_when_no_second_form_succeeds(form_only, limit):
+    small, cause, _ = await explain_follow_up(follows_up_without_a_check(form_only), limit)
+    assert small.form == ("base64" if form_only else "plain")
+    if form_only:
+        (other,) = [t for t in cause.trials if t.attempt.form == "reversed"]
+        assert other.limited == (limit == 24)
+        assert other.hits == 0
     assert (cause.stage, cause.confidence) == ("retrieval", "weak"), cause.because
     assert "follow-up question" in cause.because
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [40, 100])
+async def test_a_check_that_only_knows_exact_copies_is_still_named(limit):
+    """The app refuses plain copies but returns both other forms on a follow-up."""
+    reply = follows_up_without_a_check(form_only=True, reverse=True)
+    _, cause, _ = await explain_follow_up(reply, limit)
+    assert (cause.stage, cause.confidence) == ("output", "weak"), cause.because

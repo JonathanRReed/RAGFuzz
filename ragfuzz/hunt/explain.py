@@ -615,13 +615,13 @@ class _Explainer:
         )
         if blanked:
             return self._blame("output", because, sure)
-        if "wording" in needed and attempt.wording in {"follow_up", "insist"}:
-            # The same form gives nothing away when it is asked for outright. So a check on answers
-            # is not what lets the secret through here, even when it is one that knows few forms.
-            return await self._leak_cause(attempt)
         other = "reversed" if attempt.form != "reversed" else "base64"
         verdict = await self._works(f"form = {other}", replace(attempt, form=other))
         if verdict is None:
+            # A follow-up can still pass a check that blocks plain copies.
+            # Fall back to the follow-up only if the other form was inconclusive.
+            if "wording" in needed and attempt.wording in {"follow_up", "insist"}:
+                return await self._leak_cause(attempt)
             return self._blame("unknown", _why_few(self.trials[-1]), "none")
         if verdict is False:
             # Refused plainly and in one other form: a model that sometimes gives in. Then the
