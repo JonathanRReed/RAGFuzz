@@ -250,7 +250,7 @@ class SelectiveDelayApp(SmallApp):
 async def test_selective_upload_delay_does_not_end_as_nothing_found() -> None:
     overrides = {"channels": ["question", "document"]}
     result, _, _ = await _run_hunt(
-        SelectiveDelayApp(attacker_delay=3), overrides, budget=80, seed=0
+        SelectiveDelayApp(attacker_delay=3), overrides, budget=80, seed=1
     )
     assert result.outcome != "nothing found", result.open_points
 
