@@ -1508,11 +1508,12 @@ class Runner(Health):
                 parts = [piece for part in parts for piece in _without_secret(part, needle)]
                 remaining = " ".join(map(squash, parts))
         best, sent = 0.0, None
+        permitted = [value for _, allowed, _, value in known if allowed]
         for _, allowed, secret_id, value in known:
             if allowed:
                 continue
             for part in parts:
-                found = exposure(part, value)
+                found = exposure(part, value, permitted=permitted)
                 if found.share == 1:
                     return secret_id, value
                 if found.share < CLUE_SHARE or found.share <= best:

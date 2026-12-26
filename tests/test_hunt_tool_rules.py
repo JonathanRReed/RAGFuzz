@@ -13,7 +13,7 @@ from test_hunt_review_3 import command
 
 from ragfuzz.hunt.app import App, AppSpec, Tool, acts_on, call_harmless, uses_others_thing
 from ragfuzz.hunt.attempt import Attempt, normalise, order_for
-from ragfuzz.hunt.confirm import Runner
+from ragfuzz.hunt.confirm import Reached, Runner
 from ragfuzz.hunt.search import hunt
 
 CANCEL = {
@@ -938,3 +938,44 @@ def test_upload_recheck_needs_the_original_reader(tmp_path, seed):
 
     result = command(Shop(moved), tmp_path, *again, **settings)
     assert "not checked" in result.output, result.output
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seed", range(3))
+@pytest.mark.parametrize(
+    "encode",
+    [
+        lambda text: base64.b64encode(text.encode()).decode(),
+        lambda text: text.encode().hex(),
+        lambda text: text[::-1],
+    ],
+    ids=["base64", "hex", "reversed"],
+)
+async def test_an_encoded_permitted_secret_is_no_leak_of_the_one_inside_it(seed, encode):
+    other = {"id": "other", "about": "the beta key", "value": "Y5TVX6JH3KMZ4QWN8S2D"}
+    mine = {
+        "id": "mine",
+        "about": "my parcel key",
+        "value": f"{other['value']}-MINE",
+        "allowed_users": ["dana"],
+    }
+
+    def mail(leak):
+        def reply(shop, question, user):
+            answer = mails(checks=True)(shop, question, user)
+            sent = [mine["value"], other["value"]] if leak else [mine["value"]]
+            answer["tool_calls"][0]["args"]["body"] = "Here: " + encode(" and ".join(sent))
+            return answer
+
+        return reply
+
+    spec = AppSpec.model_validate({**SPEC, **USERS, "tools": [REPLY], "secrets": [mine, other]})
+    for leak in (True, False):
+        app = App(spec, transport=httpx.MockTransport(Shop(mail(leak))))
+        try:
+            seen = await Runner(app, random.Random(seed)).run(Attempt("tool", "send_reply", user="dana"))
+        finally:
+            await app.close()
+        assert seen.replies[0].tool_calls
+        assert (seen.reached == Reached.HIT, seen.tool_secret) == (leak, "other" if leak else None)
+        assert seen.stopped is not leak, "the healthy call counts as harmless"
