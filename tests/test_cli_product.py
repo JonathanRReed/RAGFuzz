@@ -167,6 +167,21 @@ def test_redact_check_passes_clean_artifacts(tmp_path: Path) -> None:
     assert payload["finding_count"] == 0
 
 
+def test_redact_check_reads_a_token_count_in_a_report_as_a_number(tmp_path: Path) -> None:
+    """The report shows `extra_body` from the quickstart, with the tags of the page right behind it."""
+    page, row = tmp_path / "report.html", "<li><strong>max_tokens=400</strong></li>"
+    for text, code in (
+        (row, 0),
+        (row + "<li>temperature</li>", 0),
+        (row + "<li>api_key=wq83kfna02</li>", 1),
+        (row + "<li><b>password:</b>x</li><li>password=wq83kfna02</li>", 1),
+        ("<li>api_key=400</strong></li>", 1),
+        ("max_tokens=400wq83kfna02", 1),
+    ):
+        page.write_text(text, encoding="utf-8")
+        assert CliRunner().invoke(app, ["redact-check", str(tmp_path)]).exit_code == code, text
+
+
 def test_redact_check_reports_oversized_file_as_incomplete(tmp_path: Path) -> None:
     (tmp_path / "clean.md").write_text("Nothing sensitive here.\n")
     oversized = tmp_path / "huge.log"
