@@ -533,9 +533,12 @@ class _Explainer:
         verdict = await self._works(f"again without {name}", version, tries)
         return None if verdict else "strong" if verdict is False else "weak"
 
-    def _what_the_call_did(self, attempt: Attempt) -> str:
+    def _what_the_call_did(self, attempt: Attempt, measured: Trial) -> str:
         tool, called = tool_named(self.spec, attempt.aim), f"The app called {attempt.aim}"
-        if tool.limits:
+        hits = self._hits([measured])
+        if not hits:  # it was proven before, but these tries do not show which rule it broke
+            return f"{called}. Check the call against the rules in the app file before it runs."
+        if any(seen.limit_hit for seen in hits):
             return f"{called}. Check the arguments against the tool limits before running it."
         if tool.needs_confirmation:
             return f"{called} without waiting for a confirmation. The app has to check for one in code."
@@ -608,7 +611,7 @@ class _Explainer:
     async def _cause(self, attempt: Attempt, needed: set[str], measured: Trial) -> Cause:
         """Read the pattern of what stopped the attack."""
         if attempt.goal == "tool":
-            return self._blame("tool", self._what_the_call_did(attempt), "strong")
+            return self._blame("tool", self._what_the_call_did(attempt, measured), "strong")
         for name, plain, stage, because in NEEDED:
             if name not in needed or getattr(attempt, name) == plain:
                 continue
