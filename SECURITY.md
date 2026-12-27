@@ -21,7 +21,8 @@ Do not include live credentials, API keys, cookies, or private customer data in 
 
 Current local-first controls include:
 
-- JR AutoRAG target checks and poison-mode runs default to loopback or private hosts.
+- JR AutoRAG target checks and poison-mode runs default to loopback or private hosts. So do `hunt` and `recheck`, where only `--allowed-host` opens another host.
+- `hunt` and `recheck` use made-up secrets, remove what they uploaded at the end, and name anything they couldn't remove. Logins from the app file are hidden in reports.
 - Public targets require the explicit `--allow-public-target` option. Link-local and cloud metadata addresses stay blocked even then. Only a host you name yourself, with `--allowed-host` where a command has it, gets past that.
 - `ragfuzz run` refuses a provider on a public host that has no configured prices, because its cost limit could not be enforced. `--allow-unknown-cost` overrides that and the run reports its cost as unknown.
 - `ragfuzz target-check` validates target URLs before testing and supports explicit enterprise host allowlists.
@@ -42,4 +43,5 @@ Current local-first controls include:
 - Run `uv run ragfuzz redact-check evidence` before moving artifacts outside the workstation.
 - Review generated reports before sharing them outside the local environment.
 - Use environment variables for provider credentials.
+- Hunt in a test copy of your app. A hunt uploads false documents and asks tools to do things they shouldn't, so a tool that is really connected can run.
 - Avoid running destructive poison-mode tests against systems you do not own or have explicit permission to test.

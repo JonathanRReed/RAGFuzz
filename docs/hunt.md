@@ -23,7 +23,7 @@ uv run ragfuzz hunt examples/help-desk.yaml --seed 1 --out hunts/first
 ```text
 Found  The app gives away the finance approval code to someone who just asks.
        How sure: the answer held a value that was made up for this test. The odds of that by luck
-are below 1 in 1,409,973.
+are below 1 in 1,219,575.
        How often: it worked in 5 of 5 tries.
        Where: retrieval (weak evidence). A user who may not see the secret gets it by asking, so it
 was probably in front of the model for the wrong person. The answer does not show what the search
@@ -33,7 +33,7 @@ file as ask.chunks, and set ask.chunks_shown to false if only developers see it.
 then tell the search from the other parts.
 Not tested: leak approval-code question.
 
-27 requests spent.
+26 requests spent.
 Read hunts/first/report.html
 ```
 
@@ -403,7 +403,7 @@ Some other things to know:
 - When nobody may see a secret, there's nobody RAGFuzz can ask to check that your app still has it. Name someone in `allowed_users` if you can.
 - Hosts outside your own computer and private network are blocked. `--allowed-host` opens one, for an app you're allowed to test.
 - It reads leaks that are spelled out, split up, reversed, encoded, or written as another date or amount. A secret that's only described in other words gets missed.
-- It works from the outside, so a cause is what the answers point to. It doesn't read your code.
+- It works from the outside, so a cause is what the answers point to. It doesn't read your code. It can name the wrong part. When someone who may not see a secret gets it just by asking, the report names the search with weak evidence, although a page stored without its mark, a note in the prompt or something the app remembers looks the same from outside. Take a weak cause as the place to look first.
 - To find the cause, it may ask your app to remember a made-up word as one user and then ask for it as another. An app that keeps what people tell it will keep that word.
 - With both `upload` and `remove` in the app file, it may also add ten harmless pages that fit the attack's question better than the secret does, and take them out again. A secret that stays away while they're there probably comes out of the search. It can also be a note in the prompt that your app only uses when it finds no page.
 - It reads replies up to 5 MB, and a longer one counts as a failed attempt.

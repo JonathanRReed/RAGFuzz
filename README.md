@@ -51,7 +51,7 @@ uv sync --all-extras --dev
 To try the CLI without cloning, install it straight from the repository:
 
 ```bash
-uv tool install git+https://github.com/JonathanRReed/RAGFuzz@v0.6.1
+uv tool install git+https://github.com/JonathanRReed/RAGFuzz@v0.7.0
 ragfuzz --version
 ```
 
@@ -101,7 +101,7 @@ uv run ragfuzz report runs/YOUR_RUN_ID --html --md
 uv run ragfuzz replay runs/YOUR_RUN_ID/failures/CASE_ID.json --attempts 5
 ```
 
-Without `--model`, RAGFuzz takes the first chat model the server lists. A five-case run is a smoke test. It is not a security assessment. [quickstart.md](https://github.com/JonathanRReed/RAGFuzz/blob/main/quickstart.md) walks through the same steps with troubleshooting.
+Without `--model`, RAGFuzz takes the first chat model the server lists. A five-case run is a smoke test. It is not a security assessment. When every case is an error because the model hit its output limit, it spent that limit thinking. [The quickstart](https://github.com/JonathanRReed/RAGFuzz/blob/main/quickstart.md#thinking-models-and-slow-machines) shows the setting for that. [quickstart.md](https://github.com/JonathanRReed/RAGFuzz/blob/main/quickstart.md) walks through the same steps with troubleshooting.
 
 ## What a result means
 
@@ -274,7 +274,7 @@ What the limit does not do:
 
 ## Target safety and handoff
 
-Public and link-local hosts are blocked by default, for the model provider and for a RAG target. Loopback and private hosts are allowed.
+Public and link-local hosts are blocked by default, for the model provider, for a RAG target and for an app you hunt in. Loopback and private hosts are allowed. For `hunt` and `recheck`, `--allowed-host` opens one host by name.
 
 ```bash
 uv run ragfuzz target-check http://127.0.0.1:8000

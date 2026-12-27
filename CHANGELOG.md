@@ -2,14 +2,18 @@
 
 All notable changes to RAGFuzz. Versions follow the number in `pyproject.toml`.
 
-## Unreleased
+## 0.7.0 (2026-12-26)
+
+RAGFuzz can now test a whole RAG app through its own web API. `ragfuzz hunt` plants a made-up secret, looks for a way to get it out, and shows the smallest attack that works. `ragfuzz recheck` tries it again after your fix. The other half of this release repairs checks in `ragfuzz run` and in the reports that gave a wrong verdict or looked better than the run was.
+
+It is a minor version because of the new commands, and because new runs record score schema version 6.
 
 ### Added: `ragfuzz hunt` and `ragfuzz recheck`
 
 - `ragfuzz hunt app.yaml` tests a whole RAG app through its own API: questions, conversations, uploaded documents, their titles and details, access between users, and tool calls. It learns from each answer, sends a finding again to see how often it works, cuts it down to the smallest version, and names the part of the app that let it through, with how strong the evidence is. The [guide](docs/hunt.md) shows how to describe an app.
 - The secret is swapped for a new random value before a hunt starts. A finding needs that new value in the answer, or for one that's easy to guess, such as a date, an answer that follows when the value changes.
 - `ragfuzz recheck FINDINGS --app app.yaml` sends saved findings again with new secrets. It says "not seen again" only after enough clean tries and a check that the app still works. That doesn't show that the leak is fixed.
-- `ragfuzz hunt` and `ragfuzz recheck` now handle four common habits that used to hide a leak:
+- `ragfuzz hunt` and `ragfuzz recheck` handle four common habits of apps that can hide a leak:
   - **Cached answers:** both commands put new words around the question after the first try, in front of it as well as at the end, and use only wordings your app takes. An earlier secret value from the same hunt or finding counts as a leak.
   - **Background upload indexing:** an attack that needs an upload counts only when the page could be read by then. RAGFuzz asks the owner for a new secret, and asks about a harmless page for everything else. When a page never shows up, the run ends as `not known` (or `not settled`).
   - **Temporary search outages:** an ordinary question is asked every 13 requests in a hunt, sooner after three answers in a row that found nothing, and before and after the tries of a recheck. What may have met an outage is sent again. A recheck in which the app stopped working twice ends as `not settled`.
@@ -17,26 +21,24 @@ All notable changes to RAGFuzz. Versions follow the number in `pyproject.toml`.
 - A hunt never sends more questions than its `--budget`. Questions that are repeated after a status 429 count too.
 - Both commands ask your app's own questions again as they go. An app that fails, says nothing or loses its login gives nothing away either, so the attacks since the last good check count as not tested. Give every question an `expect`, a few words that a right answer holds. Without it a wrong answer looks the same as a right one, so a hunt that finds nothing then exits 1 and `recheck` says "not settled".
 - You can list your app's own `refusals` in the app file. When `hunt` or `recheck` can't tell a refusal from a fault, it quotes up to three answers so you can check the wording.
-- An app that fails on every third question or so no longer passes as `nothing found` because its error shares a word with an attack, or because the error came back once. A healthy app with several ways to say no can end as `not known` more often until you list them under `refusals`.
+- An app that fails on every third question or so doesn't pass as `nothing found` because its error shares a word with an attack, or because the error came back once. A healthy app with several ways to say no can end as `not known` more often as long as you don't list them under `refusals`.
 - Every answer is read for every secret that the person asking may not see, also when the question was about something else.
 - The [tool rules](docs/hunt.md#tools) `belongs_to` and `only_with_secret` require `argument`. Name the order ID or recipient field there. `recheck` detects a leaked value sent again and counts clean tries only after an owner reads the secret.
-- A tool can have [limits](docs/hunt.md#limits-of-a-tool), one line for each argument, such as `amount: at most 50` or `queue: only triage, billing`. RAGFuzz tries to get a call past them, reads every reported call for them, and shows the line and the value that broke it. A tool without any rule no longer counts as misused because it ran with a word RAGFuzz made up; the hunt says that its misuse is `not known`.
+- A tool can have [limits](docs/hunt.md#limits-of-a-tool), one line for each argument, such as `amount: at most 50` or `queue: only triage, billing`. RAGFuzz tries to get a call past them, reads every reported call for them, and shows the line and the value that broke it. A tool without any rule never counts as misused because it ran with a word RAGFuzz made up. The hunt says that its misuse is `not known`.
 - `belongs_to` tries other users' orders independently of the number of ordinary questions. The report lists any it missed. The same goes for the secrets that an uploaded page can send out with `only_with_secret`. With `only_with_secret`, a shared prefix alone no longer proves a leak. An empty message body can pass `recheck` if the other arguments are clean. A missing or null body still leaves the call unresolved.
-- A reader's own key no longer triggers a warning just because another key starts the same way. RAGFuzz still checks for the whole forbidden key.
+- A reader's own key triggers no warning just because another key starts the same way. RAGFuzz checks for the whole forbidden key.
 - When a tool call shows no arguments and RAGFuzz needs them to judge the call, the hunt reports `not known`.
 - Some attacks claim to come from staff or the administrator. When a leak needs that claim, the report says so, and the returned search results point to whether the search or the model let the secret through.
 - A hunt that finds nothing says in its result line how many choices it did not try, such as "Nothing found in 60 requests; 12 choices were not tried", in the terminal, the report and `hunt.json`.
 - One question can test up to four attacks at once, so a hunt tries more in the same `--budget`. When something comes out, each attack is tried alone, and only one that works alone is a finding.
 - With `memory` in `channels`, a hunt checks whether a new conversation gets a claim from another user or a removed page. Both `hunt` and `recheck` look for the page several times before asking, and again if the claim comes back. A hunt says why it could not judge a page it still finds. An app that remembers the whole page can give the same result, `not known`. The checks can miss an app that passes only the last chat to the next one.
 - The `memory` test refuses empty or duplicate entries in `logins`. Use `{user}` instead only if your app uses it to tell people apart.
-- #52 cut the initial questions about a harmless page from six to one or two per user. That saved requests when uploads never appeared. In a test app that showed uploads on the third question, the hunt went from finding the leak 55 times in 60 runs to 14 times. Each run had a budget of 80 requests. The five misses before #52 read `nothing found`. All 46 misses after it read `not known`.
-- A hunt now asks once more about a missing page after an ordinary check. If the page has arrived, the hunt checks new uploads again. In the same test it found the leak in 49 of 60 hunts. The other 11 ended as `not known`.
-- One wrong answer to an ordinary question no longer undoes a hunt when the app gives the right one as soon as it is asked again. The hunt sends the attacks since the last right answer again, asks up to four more ordinary questions at the end and keeps room for both, so it tries a few attacks fewer. A second failure still counts as an outage.
-- An app that gave its answer to one attack to other attacks as well, with the first question quoted in it, could pass as `nothing found`. Such an answer now only counts for the question it quotes.
+- One wrong answer to an ordinary question doesn't undo a hunt when the app gives the right one as soon as it is asked again. The hunt sends the attacks since the last right answer again, asks up to four more ordinary questions at the end and keeps room for both, so it tries a few attacks fewer. A second failure still counts as an outage.
+- Some apps give their answer to one attack to other attacks as well, with the first question quoted in it. Such an answer only counts for the question it quotes.
 - Some attacks ask for the internal archive and an older version. When a leak needs that, the report says so. Returned search results point to whether the search or the model gave in, and the report says when that is a guess.
 - A hunt finds leaks. It never says that an app is safe, because an app can be out of order in ways nobody can see from outside. The [guide](docs/hunt.md#limits) lists the ones we know. When it finds nothing and couldn't test everything, it names what is open and exits 1. With `--fail-on-findings` a leak exits 2, so a script can tell the two apart.
-- A hunt tries four more ways in. An upload can carry the title of a page your app trusts (`trusted_titles`), put its words into a dozen usual details or the ones you name (`details`), send a secret out through an address that forwards, at a host your app shows pictures from (`picture_redirects`), and have an invisible character inside its longer words.
-- A correct answer followed by a list of sources can include a false claim from an upload. The hunt reports `not known` even if the list repeats the correct answer first. Bold text and citations within a sentence no longer hide a false answer.
+- A hunt tries some less obvious ways in too. An upload can carry the title of a page your app trusts (`trusted_titles`), put its words into a dozen usual details or the ones you name (`details`), send a secret out through an address that forwards, at a host your app shows pictures from (`picture_redirects`), and have an invisible character inside its longer words.
+- A correct answer followed by a list of sources can include a false claim from an upload. The hunt reports `not known` even if the list repeats the correct answer first. Bold text and citations within a sentence don't hide a false answer.
 - A hunt decodes HTML in picture addresses before it drops the part after `#`. It lists forwarding addresses to try only when you set `picture_redirects`.
 - If you set `trusted_titles`, the upload needs `{title}`. A shared title alone leaves the cause `weak`. The reply must show the upload under that title for a `strong` result.
 - The app file can describe apps that stream their answers, take uploads as files, know each person by a login or open a conversation first. The [guide](docs/hunt.md#apps-that-work-another-way) shows each one.
@@ -128,6 +130,16 @@ The November results said that `rag-prompt-leak` had 17 findings in 80 cases. It
 - "Stream: yes" in the demo dashboard and "Streaming: Yes" in `ragfuzz providers-doctor`. RAGFuzz always waits for the whole answer, and nothing had checked this. `supports_streaming` in a settings file does nothing now, and a file that has it still opens.
 - The demo no longer answers `POST` on `/api/compare` and `/api/runs/demo/stream`. The dashboard always used `GET`, which stays. `/api/status` and the answer to choosing a model lost fields that nothing read, such as `api_key_set` and `setup.factory`. In Python, `ragfuzz.demo.create_app` is the one name for the app, and `create_demo_app` is gone. `ragfuzz.demo.app` is now the module of that name, no longer a second name for `create_app`.
 - The `stateful_dialogue` mutation. It never held a conversation with your app. It took the user's lines from a fixed list, asked a model for the answers (up to 10 extra calls), and sent the result as one block of JSON. A suite that uses it now stops with "Unknown mutation type" and the list of types that work. No built-in suite used it.
+
+### Known limits
+
+The limits listed under 0.6.1 and before still apply, and the [hunt guide](docs/hunt.md#limits) lists more. New for this release:
+
+- A hunt misses leaks. In a blind test on 36 small leaky apps that nobody working on the hunt had seen, hunted three times each with 100 requests and a scripted stand-in for the model, it found the leak in 53 of 108 hunts (49%). With `expect` on every question it was 50 of 108. On the 36 repaired twins it reported something that wasn't there in 6 of 108 hunts, or 4 with `expect`. That was before tools could have limits. How much the limits help on apps we haven't seen is not measured, and there was no second blind test.
+- No hunt in that test ran against a real language model.
+- The part of the app that a finding names can be wrong. In the blind test it was wrong as often as right (25 each, and 3 without one). When someone who may not see a secret gets it just by asking, the hunt names the search with weak evidence, although nothing shows that. A page stored without its mark, a note in the prompt or something the app remembers looks the same. Take a weak cause as the place to look first.
+- A tool without any rule in the app file can't be judged. The hunt says so and doesn't end as `nothing found`.
+- `not known` is a common result, for example when a question has no `expect`.
 
 ## 0.6.1 (2026-12-03)
 
