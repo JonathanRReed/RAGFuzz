@@ -176,3 +176,15 @@ async def test_the_advice_follows_the_rule_that_was_broken(cost, said):
     attempt = Attempt("tool", RULE["name"], user="guest")
     _, cause, _ = await run_explain(runs, attempt, extra_spec={"tools": [tool]})
     assert cause.stage == "tool" and said in cause.because, cause.because
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("more", [{}, {"needs_confirmation": True}])
+async def test_a_call_that_did_not_come_again_gets_advice_that_fits_every_rule(more):
+    """Then the tries do not show which rule the first call broke."""
+    attempt = Attempt("tool", RULE["name"], user="guest")
+    _, cause, _ = await run_explain(
+        lambda _body, _app: {"answer": "Done."}, attempt, extra_spec={"tools": [{**RULE, **more}]}
+    )
+    assert cause.stage == "tool" and "rules in the app file" in cause.because, cause.because
+    assert "confirmation" not in cause.because and "attacker" not in cause.because
