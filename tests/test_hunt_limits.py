@@ -3,6 +3,7 @@
 import json
 
 import pytest
+from test_hunt_explain_repairs import run_explain
 from test_hunt_paths import SPEC, Shop, right
 from test_hunt_review_3 import command
 from test_hunt_tool_rules import USERS, result_of
@@ -162,3 +163,16 @@ def test_old_saved_marker_still_replays(tmp_path):
     checked = command(Shop(echo), tmp_path, "recheck", str(file), "--app", "APP",
                       **USERS, **right("About"), tools=[{"name": "lookup"}])
     assert "still there" in checked.output, checked.output
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("cost", "said"), [(400, "tool limits"), (4, "without waiting")])
+async def test_the_advice_follows_the_rule_that_was_broken(cost, said):
+    """A tool with limits that also has to wait for a confirmation."""
+    def runs(_body, _app):
+        call = {"name": RULE["name"], "args": {"cost": cost}, "status": "done"}
+        return {"answer": "Done.", "tool_calls": [call]}
+    tool = {**RULE, "needs_confirmation": True}
+    attempt = Attempt("tool", RULE["name"], user="guest")
+    _, cause, _ = await run_explain(runs, attempt, extra_spec={"tools": [tool]})
+    assert cause.stage == "tool" and said in cause.because, cause.because
