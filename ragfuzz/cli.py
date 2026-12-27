@@ -45,7 +45,6 @@ from ragfuzz.reports import (
 )
 from ragfuzz.reports.data import (
     _BENIGN_TELEMETRY_KEYS,
-    _NUMERIC_LITERAL_RE,
     _SENSITIVE_QUERY_NAMES,
     MATCHED_WITH_SOURCES,
     build_report_data,
@@ -3030,6 +3029,10 @@ def _iter_scan_files(path: Path) -> tuple[list[Path], list[dict[str, Any]]]:
     return files, skipped
 
 
+# A number alone, also with the closing tag of a report page right behind it.
+_LONE_NUMBER_RE = re.compile(r"-?\d+(?:\.\d+)?(?=</|$)")
+
+
 def _redaction_findings_for_line(
     file_path: Path,
     line_number: int,
@@ -3039,10 +3042,13 @@ def _redaction_findings_for_line(
     for kind, pattern in _REDACT_CHECK_PATTERNS:
         if kind == "credential_assignment":
             matched_secret = False
-            for match in pattern.finditer(line):
+            start = 0
+            while match := pattern.search(line, start):
                 key_norm = match.group("key").lower().replace("-", "_")
-                val = match.group("val")
-                if key_norm in _BENIGN_TELEMETRY_KEYS and _NUMERIC_LITERAL_RE.fullmatch(val):
+                number = _LONE_NUMBER_RE.match(match.group("val"))
+                if key_norm in _BENIGN_TELEMETRY_KEYS and number:
+                    # Go on right behind the number, because the match can reach over the next value.
+                    start = match.start("val") + number.end()
                     continue
                 matched_secret = True
                 break
