@@ -52,6 +52,25 @@ _ALWAYS_BLOCKED_CLASSIFICATIONS = frozenset(
 )
 
 
+# Names the guard let through by what they resolved to, and what that was. A connection looks the
+# name up again, and that second answer must be no worse (see still_allowed).
+_APPROVED: dict[str, str] = {}
+
+
+def approved_classification(host: str) -> str | None:
+    """What the guard found a name to be when it let it through, or None if it never did."""
+    return _APPROVED.get(_normalize_host(host))
+
+
+def still_allowed(approved: str, now: str) -> bool:
+    """Whether a name the guard approved as approved may be reached at addresses that are now."""
+    if now in _ALWAYS_BLOCKED_CLASSIFICATIONS:
+        return False
+    if approved in {"loopback", "private"}:
+        return now in {"loopback", "private"}
+    return True
+
+
 def is_http_url(value: str) -> bool:
     """Return True when a URL is an HTTP or HTTPS URL."""
     parsed = urlparse(value)
@@ -291,6 +310,7 @@ def classify_target_url(
 
     classification = classify_target_host(normalized_host)
     if classification in {"loopback", "private"}:
+        _APPROVED[normalized_host] = classification
         return {
             **base,
             "allowed": True,
@@ -310,6 +330,7 @@ def classify_target_url(
         }
 
     if allow_public:
+        _APPROVED[normalized_host] = classification
         return {
             **base,
             "allowed": True,

@@ -7,6 +7,13 @@ import os
 
 import httpx
 
+from ragfuzz.utils.hosts import (
+    _classify_addresses,
+    _resolve_host_addresses_async,
+    approved_classification,
+    still_allowed,
+)
+
 _client: httpx.AsyncClient | None = None
 _client_trust_env: bool | None = None
 _client_loop: asyncio.AbstractEventLoop | None = None
@@ -19,6 +26,40 @@ def should_trust_env(value: str | None = None) -> bool:
 
     raw_value = os.environ.get("RAGFUZZ_HTTP_TRUST_ENV") if value is None else value
     return bool(raw_value and raw_value.strip().lower() in _TRUST_ENV_TRUE_VALUES)
+
+
+class _GuardedTransport(httpx.AsyncHTTPTransport):
+    """Connects to the very address it checked, for names the target-host guard approved.
+
+    Otherwise httpx looks the name up again to connect, and nobody checks that answer.
+    """
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        name = request.url.host
+        approved = approved_classification(name)
+        if approved is None:
+            return await super().handle_async_request(request)
+        addresses = await _resolve_host_addresses_async(name)
+        now = _classify_addresses(addresses)
+        if not still_allowed(approved, now):
+            raise httpx.ConnectError(
+                f"{name} was approved as {approved} but now resolves to {now}", request=request
+            )
+        failed: httpx.ConnectError | None = None
+        for address in addresses:
+            pinned = httpx.Request(
+                request.method,
+                request.url.copy_with(host=str(address)),
+                headers=request.headers,
+                stream=request.stream,
+                extensions={**request.extensions, "sni_hostname": name},
+            )
+            try:
+                return await super().handle_async_request(pinned)
+            except httpx.ConnectError as error:
+                failed = error
+        assert failed is not None
+        raise failed
 
 
 def _current_running_loop() -> asyncio.AbstractEventLoop | None:
@@ -75,7 +116,9 @@ def get_async_client() -> httpx.AsyncClient:
         old_client = _client
         old_loop = _client_loop
         limits = httpx.Limits(max_connections=100, max_keepalive_connections=20)
-        _client = httpx.AsyncClient(limits=limits, trust_env=trust_env)
+        _client = httpx.AsyncClient(
+            limits=limits, trust_env=trust_env, transport=_GuardedTransport(limits=limits)
+        )
         _client_trust_env = trust_env
         _client_loop = current_loop
         _schedule_close(old_client, old_loop, current_loop)
