@@ -43,6 +43,10 @@ _CARRY_IPV4: tuple[ipaddress.IPv6Network, ...] = (
 # where the IPv4 address sits (RFC 6052).
 _LOCAL_NAT64 = ipaddress.IPv6Network("64:ff9b:1::/48")
 
+# Python counts 198.18.0.0/15 (RFC 2544 benchmarking) as private. Fake-IP DNS in some proxy tools
+# hands out addresses from it for public names, so an answer there says nothing about locality.
+_BENCHMARKING_NETWORK = ipaddress.ip_network("198.18.0.0/15")
+
 _ALWAYS_BLOCKED_CLASSIFICATIONS = frozenset(
     {"metadata", "link_local", "multicast", "unspecified", "documentation"}
 )
@@ -136,6 +140,8 @@ def _classify_ip(address: IPAddress) -> str:
         return "loopback"
     if any(addr.is_reserved and not addr.is_loopback for addr in unwrapped):
         return "reserved"
+    if any(addr in _BENCHMARKING_NETWORK for addr in unwrapped):
+        return "public"
     if all(addr.is_private or addr.is_loopback for addr in unwrapped):
         return "private"
     return "public"
