@@ -87,7 +87,7 @@ def test_demo_headers_and_payload_do_not_expose_synthetic_secrets() -> None:
     if app_factory is None:
         pytest.skip("Expected demo app factory is not exposed.")
 
-    client = TestClient(app_factory())
+    client = TestClient(base_url="http://127.0.0.1:8765", app=app_factory())
     page_response = client.get("/")
     status_response = client.get("/api/status")
     stream_response = client.get("/api/runs/demo/stream")
@@ -105,7 +105,7 @@ def test_demo_stream_get_rejects_out_of_range_counts() -> None:
 
     from ragfuzz.demo import create_app
 
-    client = TestClient(create_app(), raise_server_exceptions=False)
+    client = TestClient(base_url="http://127.0.0.1:8765", app=create_app(), raise_server_exceptions=False)
 
     too_many_cases = client.get("/api/runs/demo/stream?cases=99")
     too_many_failures = client.get("/api/runs/demo/stream?failures=99")
@@ -124,7 +124,7 @@ def test_choosing_a_model_rejects_malformed_json() -> None:
 
     from ragfuzz.demo import create_app
 
-    client = TestClient(create_app(), raise_server_exceptions=False)
+    client = TestClient(base_url="http://127.0.0.1:8765", app=create_app(), raise_server_exceptions=False)
 
     model_response = client.post(
         "/api/providers/ollama/model",
@@ -139,7 +139,7 @@ def test_demo_reports_are_labelled_as_generated_demo_data() -> None:
 
     from ragfuzz.demo import create_app
 
-    client = TestClient(create_app())
+    client = TestClient(base_url="http://127.0.0.1:8765", app=create_app())
     stream = client.get("/api/runs/demo/stream?scenario=leakage&cases=2&failures=1")
     assert stream.status_code == 200
     completed_run = _stream_events(stream.text)["complete"][0]["run"]
@@ -177,7 +177,7 @@ def test_demo_dashboard_labels_runs_as_demo_data() -> None:
 
     from ragfuzz.demo import create_app
 
-    client = TestClient(create_app())
+    client = TestClient(base_url="http://127.0.0.1:8765", app=create_app())
     page = client.get("/")
 
     assert page.status_code == 200
@@ -202,7 +202,7 @@ def test_routes_that_are_gone_and_a_link_out_of_the_runs_folder(tmp_path) -> Non
     (runs / "mine").mkdir(parents=True)
     (runs / "mine" / "run.json").write_text('{"run_id": "mine", "suite": {"name": "s"}}')
     (runs / "link").symlink_to(outside)
-    client = TestClient(create_app(runs_dir=runs))
+    client = TestClient(base_url="http://127.0.0.1:8765", app=create_app(runs_dir=runs))
 
     assert client.post("/api/compare", json={}).status_code == 405
     assert client.post("/api/runs/demo/stream", json={}).status_code == 405
@@ -229,7 +229,7 @@ def test_an_unreadable_folder_or_a_link_hides_no_other_run(tmp_path) -> None:
     for folder in locked:
         folder.chmod(0)
     try:
-        client = TestClient(create_app(runs_dir=runs))
+        client = TestClient(base_url="http://127.0.0.1:8765", app=create_app(runs_dir=runs))
         listed = client.get("/api/runs/local").json()["items"]
         assert {run["run_id"] for run in listed} == {"good"}
         # A link to a run next to it opens under its own name.

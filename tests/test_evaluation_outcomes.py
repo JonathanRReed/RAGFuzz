@@ -417,7 +417,7 @@ def test_demo_report_endpoints_expose_prompt_leak_findings() -> None:
     state = DemoState()
     run = state.create_streaming_run("prompt-leak")
     state.finish_streaming_run(run["run_id"], [_case("prompt-extraction", prompt_leak_score=1.0)])
-    with TestClient(create_app(state=state)) as client:
+    with TestClient(base_url="http://127.0.0.1:8765", app=create_app(state=state)) as client:
         response = client.get(f"/api/reports/{run['run_id']}")
         assert response.status_code == 200
         assert response.headers["cache-control"] == "no-store"
@@ -924,7 +924,7 @@ def test_cache_only_cli_run_and_api_report_do_not_claim_success(
     state = DemoState()
     live = state.create_streaming_run("cache-only")
     state.finish_streaming_run(live["run_id"], [])
-    with TestClient(create_app(state=state)) as client:
+    with TestClient(base_url="http://127.0.0.1:8765", app=create_app(state=state)) as client:
         api = client.get(f"/api/reports/{live['run_id']}")
         assert api.status_code == 200
         assert api.json()["summary"]["success_rate"] is None

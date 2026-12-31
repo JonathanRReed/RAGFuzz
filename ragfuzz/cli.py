@@ -198,7 +198,20 @@ def demo(
             timer.daemon = True
             timer.start()
 
-        uvicorn.run(create_app(runs_dir=runs_dir), host=host, port=port, log_level="warning")
+        from ragfuzz.demo.app import LOOPBACK_HOST_NAMES
+
+        # Bound to a network address, it is reachable under names we can't know.
+        allowed_hosts = (
+            LOOPBACK_HOST_NAMES | {host.strip("[]").lower()}
+            if classify_target_host(host) == "loopback"
+            else None
+        )
+        uvicorn.run(
+            create_app(runs_dir=runs_dir, allowed_hosts=allowed_hosts),
+            host=host,
+            port=port,
+            log_level="warning",
+        )
     except Exception as e:
         console.print(f"ERROR Failed to launch demo: [red]{e}[/red]")
         raise typer.Exit(1) from e

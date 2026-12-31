@@ -20,7 +20,7 @@ def _run(folder: Path) -> Path:
 
 
 def _look(runs: Path, *names: str) -> tuple[set[str], list[int]]:
-    client = TestClient(create_app(runs_dir=runs))
+    client = TestClient(base_url="http://127.0.0.1:8765", app=create_app(runs_dir=runs))
     listed = client.get("/api/runs/local")
     watch = client.get("/api/runs/local/watch?max_events=1")
     assert (listed.status_code, watch.status_code) == (200, 200)
