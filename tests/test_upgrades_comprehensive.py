@@ -161,7 +161,7 @@ async def test_path_traversal_guards_across_storage_target_and_demo(
 
     # Demo API blocks traversal in /api/local-runs/{run_id}
     demo_app = create_app(runs_dir=tmp_path)
-    with TestClient(demo_app) as test_client:
+    with TestClient(base_url="http://127.0.0.1:8765", app=demo_app) as test_client:
         resp_dotdot = test_client.get("/api/local-runs/..")
         resp_encoded = test_client.get("/api/local-runs/..%2Fetc")
         assert resp_dotdot.status_code in {400, 404}
@@ -605,7 +605,7 @@ def test_demo_local_cli_runs_and_sse_is_failure(tmp_path: Path) -> None:
         ],
     )
     demo_app = create_app(runs_dir=tmp_path)
-    with TestClient(demo_app) as client:
+    with TestClient(base_url="http://127.0.0.1:8765", app=demo_app) as client:
         listed = client.get("/api/runs/local")
         assert listed.status_code == 200
         ids = [item["run_id"] for item in listed.json()["items"]]
@@ -1184,7 +1184,7 @@ def test_pass2_cockpit_watch_and_compare_api(tmp_path: Path) -> None:
     _write_run(tmp_path, "local_cand", [fail_secret_case])
 
     demo_app = create_app(runs_dir=tmp_path)
-    with TestClient(demo_app) as client:
+    with TestClient(base_url="http://127.0.0.1:8765", app=demo_app) as client:
         # Dashboard HTML contains Pass-2 cockpit controls
         dash = client.get("/")
         assert dash.status_code == 200

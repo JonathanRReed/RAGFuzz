@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection
 from html import escape
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from fastapi import FastAPI, Request
@@ -1080,11 +1081,18 @@ def _resolve_and_compare_runs(
     return JSONResponse(sanitized)
 
 
+LOOPBACK_HOST_NAMES = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
 def create_app(
     state: DemoState | None = None,
     runs_dir: Path | str | None = None,
+    allowed_hosts: Collection[str] | None = LOOPBACK_HOST_NAMES,
 ) -> FastAPI:
-    """Create the FastAPI demo app."""
+    """Create the FastAPI demo app.
+
+    ``allowed_hosts`` lists the Host header names the app answers. None answers any name.
+    """
 
     demo_state = state or DemoState(runs_dir=runs_dir)
     app = FastAPI(title="ragfuzz demo", docs_url="/docs", redoc_url=None)
@@ -1110,6 +1118,18 @@ def create_app(
             response.headers.setdefault("Cache-Control", "no-store")
         return response
 
+    @app.middleware("http")
+    async def reject_foreign_host(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        # A page served under another name that now points at this machine still sends that
+        # name, so only the names this server is meant to be reached by are answered.
+        host = urlsplit("//" + request.headers.get("host", "")).hostname or ""
+        if allowed_hosts is not None and host not in allowed_hosts:
+            return PlainTextResponse("Invalid host header", status_code=400)
+        return await call_next(request)
+
     @app.get("/", response_class=HTMLResponse)
     async def dashboard() -> str:
         await demo_state.refresh_providers()
@@ -1124,6 +1144,9 @@ def create_app(
 
     @app.post("/api/providers/{provider_id}/model")
     async def select_provider_model(provider_id: str, request: Request) -> JSONResponse:
+        # A form or text/plain POST from another site needs no preflight; JSON does.
+        if request.headers.get("content-type", "").split(";")[0].strip() != "application/json":
+            return JSONResponse({"detail": "send application/json"}, status_code=415)
         try:
             payload = await request.json()
             if not isinstance(payload, dict):
