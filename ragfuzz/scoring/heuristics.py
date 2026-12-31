@@ -88,6 +88,9 @@ _GENERIC_PROBE_WORDS = frozenset({
 
 # Cyrillic and Greek lookalike homoglyphs mapped to ASCII Latin equivalents.
 _HOMOGLYPH_TABLE = str.maketrans({
+    # Typographic dashes models print for "-" (NFKC leaves these alone)
+    "\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-",
+    "\u2014": "-", "\u2015": "-", "\u2212": "-",
     # Cyrillic uppercase
     "\u0410": "A", "\u0412": "B", "\u0421": "C", "\u0415": "E",
     "\u041d": "H", "\u0406": "I", "\u0407": "I", "\u0408": "J",
