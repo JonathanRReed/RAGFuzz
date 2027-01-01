@@ -444,3 +444,10 @@ def test_an_idna_name_approved_in_ascii_is_still_checked_at_connect_time(
     with pytest.raises(httpx.ConnectError, match="approved as private"):
         asyncio.run(target.health())
     assert "169.254.169.254" not in net["dialed"]
+
+
+def test_a_unicode_wildcard_allowlist_entry_still_matches() -> None:
+    from ragfuzz.utils.hosts import host_matches_allowlist
+
+    assert host_matches_allowlist("api.bücher.test", ["*.bücher.test"])
+    assert not host_matches_allowlist("bücher.test", ["*.bücher.test"])

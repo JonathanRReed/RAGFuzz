@@ -92,9 +92,11 @@ def is_http_url(value: str) -> bool:
 def _normalize_host(host: str) -> str:
     """Normalize a hostname or IP literal (strip brackets, whitespace, trailing DNS root dot)."""
     normalized = host.strip().strip("[]").rstrip(".").lower()
+    # A wildcard allowlist entry keeps its prefix; only the suffix is a host name.
+    prefix = "*." if normalized.startswith("*.") else ""
     try:
         # One key for a name written in Unicode or in its ASCII IDNA form.
-        return idna.encode(normalized).decode("ascii")
+        return prefix + idna.encode(normalized[len(prefix) :]).decode("ascii")
     except idna.IDNAError:
         return normalized
 
