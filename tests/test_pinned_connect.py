@@ -11,7 +11,7 @@ import ipaddress
 import socket
 import threading
 from collections.abc import Iterator
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from typing import Any
 
 import httpcore
@@ -148,3 +148,207 @@ def test_an_allowlisted_name_is_left_to_the_operator(net: dict[str, Any], server
     assert is_allowed_target_url(url, allowed_hosts=["operator-named.test"])
     target = JRAutoRAGTarget(target_id="t", base_url=url, request_timeout=5.0)
     assert asyncio.run(target.health()) == {"status": "ok"}
+
+
+# --- Review follow-ups. Same rules as above: synthetic DNS, and only 127.0.0.1 is ever dialed. ---
+
+
+class _KeepAliveServer:
+    """Plain HTTP/1.1 server that keeps connections open and counts accepted connections."""
+
+    protocol = "HTTP/1.1"
+
+    def __init__(self) -> None:
+        self.connections = 0
+        self.hosts: list[str] = []
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = outer.protocol
+
+            def do_GET(self) -> None:  # noqa: N802
+                outer.hosts.append(self.headers.get("Host", ""))
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, *args: Any) -> None:
+                _ = args
+
+        class Server(ThreadingHTTPServer):
+            daemon_threads = True
+
+            def get_request(self) -> Any:
+                outer.connections += 1
+                return super().get_request()
+
+        self.httpd = Server(("127.0.0.1", 0), Handler)
+        self.port = self.httpd.server_port
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+
+@pytest.fixture
+def keepalive_server() -> Iterator[_KeepAliveServer]:
+    s = _KeepAliveServer()
+    yield s
+    s.httpd.shutdown()
+
+
+def test_environment_proxy_is_still_used_when_trust_env_is_on(
+    net: dict[str, Any], keepalive_server: _KeepAliveServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ragfuzz.utils import close_client
+
+    proxy = keepalive_server
+    net["dns"]["proxied.test"] = ["10.9.9.9"]
+    url = f"http://proxied.test:{proxy.port + 1}/"
+    assert is_allowed_target_url(url)
+    for name in (
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{proxy.port}")
+    monkeypatch.setenv("RAGFUZZ_HTTP_TRUST_ENV", "true")
+
+    async def call() -> httpx.Response:
+        try:
+            return await get_async_client().get(url)
+        finally:
+            await close_client()
+
+    response = asyncio.run(call())
+    assert response.status_code == 200
+    assert proxy.hosts == [f"proxied.test:{proxy.port + 1}"]
+    assert "10.9.9.9" not in net["dialed"]
+
+
+def test_names_on_the_same_address_do_not_share_a_connection(
+    net: dict[str, Any], keepalive_server: _KeepAliveServer
+) -> None:
+    from ragfuzz.utils import close_client
+
+    net["dns"]["one.test"] = ["127.0.0.1"]
+    net["dns"]["two.test"] = ["127.0.0.1"]
+    port = keepalive_server.port
+    assert is_allowed_target_url(f"http://one.test:{port}")
+    assert is_allowed_target_url(f"http://two.test:{port}")
+
+    async def call() -> None:
+        client = get_async_client()
+        try:
+            assert (await client.get(f"http://one.test:{port}/")).status_code == 200
+            assert (await client.get(f"http://one.test:{port}/")).status_code == 200
+            assert keepalive_server.connections == 1  # same name reuses its connection
+            assert (await client.get(f"http://two.test:{port}/")).status_code == 200
+        finally:
+            await close_client()
+
+    asyncio.run(call())
+    assert keepalive_server.connections == 2
+    assert keepalive_server.hosts == [
+        f"one.test:{port}",
+        f"one.test:{port}",
+        f"two.test:{port}",
+    ]
+
+
+def test_a_public_name_that_stops_resolving_raises_connect_error(net: dict[str, Any]) -> None:
+    from ragfuzz.utils import close_client
+
+    net["dns"]["gone.test"] = ["8.8.4.4"]
+    url = "https://gone.test"
+    assert is_allowed_target_url(url, allow_public=True)
+    net["dns"]["gone.test"] = []
+
+    async def call() -> None:
+        try:
+            await get_async_client().get(url)
+        finally:
+            await close_client()
+
+    with pytest.raises(httpx.ConnectError):
+        asyncio.run(call())
+    assert net["dialed"] == []
+
+
+def test_a_silent_first_address_falls_back_to_the_next(
+    net: dict[str, Any], server: _Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ragfuzz.utils import close_client
+
+    def resolve_both(host: Any, *args: Any, **kwargs: Any) -> list[Any]:
+        _ = (args, kwargs)
+        name = host.decode() if isinstance(host, bytes) else str(host)
+        if name == "two-addrs.test":
+            return [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 0))
+                for ip in ("10.0.0.1", "127.0.0.1")
+            ]
+        ip = name if name != "localhost" else "127.0.0.1"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 0))]
+
+    stub_dial = AnyIOBackend.connect_tcp
+
+    async def dial(self: AnyIOBackend, host: str, port: int, *args: Any, **kwargs: Any) -> Any:
+        if host == "10.0.0.1":
+            net["dialed"].append(host)
+            raise httpcore.ConnectTimeout("test network: 10.0.0.1 does not answer")
+        return await stub_dial(self, host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve_both)
+    monkeypatch.setattr(AnyIOBackend, "connect_tcp", dial)
+    url = f"http://two-addrs.test:{server.port}/"
+    assert is_allowed_target_url(url)
+
+    async def call() -> httpx.Response:
+        try:
+            return await get_async_client().get(url)
+        finally:
+            await close_client()
+
+    assert asyncio.run(call()).status_code == 200
+    assert net["dialed"] == ["10.0.0.1", "127.0.0.1"]
+
+
+def test_a_slow_lookup_is_bounded_by_the_connect_timeout(
+    net: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    from ragfuzz.utils import close_client
+
+    net["dns"]["slow.test"] = ["127.0.0.1"]
+    url = "http://slow.test:8000/"
+    assert is_allowed_target_url(url)
+    fast = socket.getaddrinfo
+
+    def slow(host: Any, *args: Any, **kwargs: Any) -> list[Any]:
+        name = host.decode() if isinstance(host, bytes) else str(host)
+        if name == "slow.test":
+            time.sleep(0.5)
+        return fast(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", slow)
+
+    async def call() -> None:
+        try:
+            await get_async_client().get(url, timeout=httpx.Timeout(5.0, connect=0.05))
+        finally:
+            await close_client()
+
+    async def timed() -> float:
+        started = time.monotonic()
+        with pytest.raises(httpx.ConnectTimeout):
+            await call()
+        return time.monotonic() - started
+
+    # Measured inside the loop: asyncio.run() waits at exit for the resolver thread to finish.
+    assert asyncio.run(timed()) < 0.4

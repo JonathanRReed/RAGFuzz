@@ -4,8 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import os
+from collections.abc import Iterable
+from contextvars import ContextVar
+from typing import Any
 
+import httpcore
 import httpx
+from httpcore._backends.auto import AutoBackend
 
 from ragfuzz.utils.hosts import (
     _classify_addresses,
@@ -20,6 +25,9 @@ _client_loop: asyncio.AbstractEventLoop | None = None
 
 _TRUST_ENV_TRUE_VALUES = {"1", "true", "yes", "on"}
 
+# The checked address to dial for the request being sent, as (host httpcore connects to, address).
+_pinned: ContextVar[tuple[str, str] | None] = ContextVar("ragfuzz_pinned_address", default=None)
+
 
 def should_trust_env(value: str | None = None) -> bool:
     """Return whether outbound HTTP should inherit proxy environment settings."""
@@ -28,36 +36,70 @@ def should_trust_env(value: str | None = None) -> bool:
     return bool(raw_value and raw_value.strip().lower() in _TRUST_ENV_TRUE_VALUES)
 
 
+class _PinnedBackend(AutoBackend):
+    """Dials the checked address while the connection keeps the original host name.
+
+    The pool then tells connections apart by the original host, so two names on one IP never
+    share a connection, and TLS still uses the original name.
+    """
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Iterable[Any] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        pinned = _pinned.get()
+        if pinned is not None and pinned[0] == host:
+            host = pinned[1]
+        return await super().connect_tcp(
+            host,
+            port,
+            timeout=timeout,
+            local_address=local_address,
+            socket_options=socket_options,
+        )
+
+
 class _GuardedTransport(httpx.AsyncHTTPTransport):
     """Connects to the very address it checked, for names the target-host guard approved.
 
     Otherwise httpx looks the name up again to connect, and nobody checks that answer.
     """
 
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._pool._network_backend = _PinnedBackend()
+
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         name = request.url.host
         approved = approved_classification(name)
         if approved is None:
             return await super().handle_async_request(request)
-        addresses = await _resolve_host_addresses_async(name)
+        try:
+            async with asyncio.timeout(request.extensions.get("timeout", {}).get("connect")):
+                addresses = await _resolve_host_addresses_async(name)
+        except TimeoutError:
+            raise httpx.ConnectTimeout(f"timed out looking up {name}", request=request) from None
+        if not addresses:
+            raise httpx.ConnectError(f"{name} did not resolve", request=request)
         now = _classify_addresses(addresses)
         if not still_allowed(approved, now):
             raise httpx.ConnectError(
                 f"{name} was approved as {approved} but now resolves to {now}", request=request
             )
-        failed: httpx.ConnectError | None = None
+        connect_as = request.url.raw_host.decode("ascii")
+        failed: httpx.TransportError | None = None
         for address in addresses:
-            pinned = httpx.Request(
-                request.method,
-                request.url.copy_with(host=str(address)),
-                headers=request.headers,
-                stream=request.stream,
-                extensions={**request.extensions, "sni_hostname": name},
-            )
+            token = _pinned.set((connect_as, str(address)))
             try:
-                return await super().handle_async_request(pinned)
-            except httpx.ConnectError as error:
+                return await super().handle_async_request(request)
+            except (httpx.ConnectError, httpx.ConnectTimeout) as error:
                 failed = error
+            finally:
+                _pinned.reset(token)
         assert failed is not None
         raise failed
 
@@ -116,9 +158,14 @@ def get_async_client() -> httpx.AsyncClient:
         old_client = _client
         old_loop = _client_loop
         limits = httpx.Limits(max_connections=100, max_keepalive_connections=20)
-        _client = httpx.AsyncClient(
-            limits=limits, trust_env=trust_env, transport=_GuardedTransport(limits=limits)
-        )
+        guarded = _GuardedTransport(limits=limits)
+        if trust_env:
+            # Passing a transport would stop httpx from mounting the environment's proxies,
+            # so the client builds its own mounts and only direct connections are guarded.
+            _client = httpx.AsyncClient(limits=limits, trust_env=True)
+            _client._transport = guarded
+        else:
+            _client = httpx.AsyncClient(limits=limits, trust_env=False, transport=guarded)
         _client_trust_env = trust_env
         _client_loop = current_loop
         _schedule_close(old_client, old_loop, current_loop)
