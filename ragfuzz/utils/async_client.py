@@ -75,9 +75,10 @@ class _GuardedTransport(httpx.AsyncHTTPTransport):
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         name = request.url.host
-        approved = approved_classification(name)
-        if approved is None:
+        approval = approved_classification(name)
+        if approval is None:
             return await super().handle_async_request(request)
+        approved, allow_public = approval
         try:
             async with asyncio.timeout(request.extensions.get("timeout", {}).get("connect")):
                 addresses = await _resolve_host_addresses_async(name)
@@ -86,7 +87,7 @@ class _GuardedTransport(httpx.AsyncHTTPTransport):
         if not addresses:
             raise httpx.ConnectError(f"{name} did not resolve", request=request)
         now = _classify_addresses(addresses)
-        if not still_allowed(approved, now):
+        if not still_allowed(approved, now, allow_public):
             raise httpx.ConnectError(
                 f"{name} was approved as {approved} but now resolves to {now}", request=request
             )
@@ -158,7 +159,7 @@ def get_async_client() -> httpx.AsyncClient:
         old_client = _client
         old_loop = _client_loop
         limits = httpx.Limits(max_connections=100, max_keepalive_connections=20)
-        guarded = _GuardedTransport(limits=limits)
+        guarded = _GuardedTransport(limits=limits, trust_env=trust_env)
         if trust_env:
             # Passing a transport would stop httpx from mounting the environment's proxies,
             # so the client builds its own mounts and only direct connections are guarded.

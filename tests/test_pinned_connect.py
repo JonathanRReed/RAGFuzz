@@ -352,3 +352,51 @@ def test_a_slow_lookup_is_bounded_by_the_connect_timeout(
 
     # Measured inside the loop: asyncio.run() waits at exit for the resolver thread to finish.
     assert asyncio.run(timed()) < 0.4
+
+
+def test_env_tls_settings_are_not_read_when_trust_env_is_off(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    from ragfuzz.utils import close_client
+
+    monkeypatch.delenv("RAGFUZZ_HTTP_TRUST_ENV", raising=False)
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+    # A path that does not exist: reading it fails while the client is built.
+    monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "no-such-ca-bundle.pem"))
+
+    async def call() -> None:
+        try:
+            get_async_client()
+        finally:
+            await close_client()
+
+    asyncio.run(call())
+
+
+def test_a_private_name_approved_with_allow_public_may_turn_public(
+    net: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ragfuzz.utils import close_client
+
+    net["dns"]["moves.test"] = ["127.0.0.1"]
+    url = "http://moves.test:8000/"
+    assert is_allowed_target_url(url, allow_public=True)  # approved while private
+    # The lookup at connect time answers with a public address, which allow_public permits.
+    synthetic = socket.getaddrinfo
+
+    def public_now(host: Any, *args: Any, **kwargs: Any) -> list[Any]:
+        name = host.decode() if isinstance(host, bytes) else str(host)
+        if name == "moves.test":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.4.4", 0))]
+        return synthetic(host, *args, **kwargs)
+
+    async def call() -> None:
+        try:
+            await get_async_client().get(url)
+        finally:
+            await close_client()
+
+    monkeypatch.setattr(socket, "getaddrinfo", public_now)
+    with pytest.raises(httpx.ConnectError, match="never dialed"):
+        asyncio.run(call())
+    assert "8.8.4.4" in net["dialed"]
