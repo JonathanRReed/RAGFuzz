@@ -400,3 +400,47 @@ def test_a_private_name_approved_with_allow_public_may_turn_public(
     with pytest.raises(httpx.ConnectError, match="never dialed"):
         asyncio.run(call())
     assert "8.8.4.4" in net["dialed"]
+
+
+def test_the_cli_cost_note_keeps_an_explicit_allow_public(
+    net: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ragfuzz import pricing
+    from ragfuzz.utils import close_client
+
+    net["dns"]["noted.test"] = ["127.0.0.1"]
+    url = "http://noted.test:8000/"
+    assert is_allowed_target_url(url, allow_public=True)  # approved with the flag
+    # The CLI cost note asks the same question without the flag, only to decide whether to print.
+    pricing.is_allowed_target_url(url)
+    synthetic = socket.getaddrinfo
+
+    def public_now(host: Any, *args: Any, **kwargs: Any) -> list[Any]:
+        name = host.decode() if isinstance(host, bytes) else str(host)
+        if name == "noted.test":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.4.4", 0))]
+        return synthetic(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", public_now)
+
+    async def call() -> None:
+        try:
+            await get_async_client().get(url)
+        finally:
+            await close_client()
+
+    with pytest.raises(httpx.ConnectError, match="never dialed"):
+        asyncio.run(call())
+    assert "8.8.4.4" in net["dialed"]
+
+
+def test_an_idna_name_approved_in_ascii_is_still_checked_at_connect_time(
+    net: dict[str, Any],
+) -> None:
+    net["dns"]["xn--bcher-kva.test"] = ["10.20.30.40", "169.254.169.254"]
+    url = "http://xn--bcher-kva.test:8000"
+    assert is_allowed_target_url(url)  # the check sees a private address
+    target = JRAutoRAGTarget(target_id="t", base_url=url, request_timeout=2.0)
+    with pytest.raises(httpx.ConnectError, match="approved as private"):
+        asyncio.run(target.health())
+    assert "169.254.169.254" not in net["dialed"]

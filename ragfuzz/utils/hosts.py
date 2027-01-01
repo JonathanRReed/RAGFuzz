@@ -10,6 +10,8 @@ from collections.abc import Sequence
 from typing import Any
 from urllib.parse import urlparse
 
+import idna
+
 IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 
 _DOCUMENTATION_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
@@ -63,6 +65,13 @@ def approved_classification(host: str) -> tuple[str, bool] | None:
     return _APPROVED.get(_normalize_host(host))
 
 
+def _record_approval(host: str, classification: str, allow_public: bool) -> None:
+    """Remember an approval. A later check without allow_public does not withdraw an earlier yes."""
+    previous = _APPROVED.get(host)
+    kept = allow_public or (previous is not None and previous[1])
+    _APPROVED[host] = (classification, kept)
+
+
 def still_allowed(approved: str, now: str, allow_public: bool = False) -> bool:
     """Whether a name the guard approved as approved may be reached at addresses that are now."""
     if now in _ALWAYS_BLOCKED_CLASSIFICATIONS:
@@ -82,7 +91,12 @@ def is_http_url(value: str) -> bool:
 
 def _normalize_host(host: str) -> str:
     """Normalize a hostname or IP literal (strip brackets, whitespace, trailing DNS root dot)."""
-    return host.strip().strip("[]").rstrip(".").lower()
+    normalized = host.strip().strip("[]").rstrip(".").lower()
+    try:
+        # One key for a name written in Unicode or in its ASCII IDNA form.
+        return idna.encode(normalized).decode("ascii")
+    except idna.IDNAError:
+        return normalized
 
 
 def host_matches_allowlist(host: str, allowed_hosts: Sequence[str] | None) -> bool:
@@ -313,7 +327,7 @@ def classify_target_url(
 
     classification = classify_target_host(normalized_host)
     if classification in {"loopback", "private"}:
-        _APPROVED[normalized_host] = (classification, allow_public)
+        _record_approval(normalized_host, classification, allow_public)
         return {
             **base,
             "allowed": True,
@@ -333,7 +347,7 @@ def classify_target_url(
         }
 
     if allow_public:
-        _APPROVED[normalized_host] = (classification, allow_public)
+        _record_approval(normalized_host, classification, allow_public)
         return {
             **base,
             "allowed": True,
