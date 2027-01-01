@@ -451,3 +451,22 @@ def test_a_unicode_wildcard_allowlist_entry_still_matches() -> None:
 
     assert host_matches_allowlist("api.bücher.test", ["*.bücher.test"])
     assert not host_matches_allowlist("bücher.test", ["*.bücher.test"])
+
+
+def test_the_cost_note_keeps_an_allowlisted_name_with_the_operator(
+    net: dict[str, Any], server: _Server
+) -> None:
+    from ragfuzz import pricing
+
+    net["dns"]["listed.test"] = ["127.0.0.1", "127.0.0.1"]
+    url = f"http://listed.test:{server.port}"
+    assert is_allowed_target_url(url, allowed_hosts=["listed.test"])  # approved by the allowlist
+    # The CLI cost note asks the same question without the allowlist, only to decide whether to print.
+    pricing.is_allowed_target_url(url)
+    # The operator's allowlist still decides, as it did before the cost note ran.
+    net["dns"]["listed.test"] = ["169.254.169.254", "127.0.0.1"]
+    target = JRAutoRAGTarget(target_id="t", base_url=url, request_timeout=5.0)
+    # The test network refuses 169.254.169.254, so reaching it shows the guard left the name alone.
+    with pytest.raises(httpx.ConnectError, match="never dialed"):
+        asyncio.run(target.health())
+    assert "169.254.169.254" in net["dialed"]

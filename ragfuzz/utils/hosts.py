@@ -68,6 +68,8 @@ def approved_classification(host: str) -> tuple[str, bool] | None:
 def _record_approval(host: str, classification: str, allow_public: bool) -> None:
     """Remember an approval. A later check without allow_public does not withdraw an earlier yes."""
     previous = _APPROVED.get(host)
+    if previous is not None and previous[0] == "allowlisted":
+        return
     kept = allow_public or (previous is not None and previous[1])
     _APPROVED[host] = (classification, kept)
 
@@ -320,6 +322,8 @@ def classify_target_url(
 
     normalized_host = _normalize_host(host)
     if host_matches_allowlist(normalized_host, allowed_list):
+        # Allowlisted names are left to the operator, also when a later check omits the allowlist.
+        _APPROVED[normalized_host] = ("allowlisted", True)
         return {
             **base,
             "allowed": True,

@@ -76,7 +76,7 @@ class _GuardedTransport(httpx.AsyncHTTPTransport):
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         name = request.url.host
         approval = approved_classification(name)
-        if approval is None:
+        if approval is None or approval[0] == "allowlisted":
             return await super().handle_async_request(request)
         approved, allow_public = approval
         try:
